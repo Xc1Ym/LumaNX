@@ -92,7 +92,7 @@ def worker_recipe(kind):
         'rewrite':{},
         'capture':{},
         'decode':{},
-        'split':{'derived.py':('detect_sources','oodle_decoder')},
+        'split':{'derived.py':('detect_sources','oodle_decoder','registered_shader_profile')},
         'shaders':{'build.py':('ShaderProgress',),'derived.py':('validate_tables',)},
         'host':{'build.py':('compile_host',)},
     }
@@ -179,7 +179,7 @@ class Graph:
         script=self.source/'scripts/build_ipa_from_nsp.py'
         functions={'unpack':('extract',),'dlc':('extract_aoc',),'profile':('derive_profile','provisional_prep'),
             'rewrite':('rewrite',),'capture':('capture_glslc','capture_shaders','capture_vk'),
-            'decode':('decode_ue_shaders',),'split':('split_shaders',),
+            'decode':('decode_ue_shaders',),'split':('split_shaders','derive_profile'),
             'shaders':('build_shaders','build_vk_shaders','build_gl_shaders'), 'host':('build_mac_host',)}
         self.recipes={k:dict(upstream=python_recipe(script,v),worker=worker_recipe(k)) for k,v in functions.items()}
         self.group_keys={k:hash_value(v) for k,v in self.groups.items()}

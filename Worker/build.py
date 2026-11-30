@@ -284,7 +284,7 @@ def install(c,root,repo,gp,key,host,romfs,modules,shader,aoc=None,font=None):
     cp(modules,'modules'); cp(shader,'shaders'); cp(aoc,'aoc')
     clone(host,stage/'dmhost'); os.chmod(stage/'dmhost',0o755)
     (stage/'profile').mkdir()
-    for name in ['shader_map.tsv','pso_manifest.tsv']:
+    for name in ('shader_map.tsv', 'pso_manifest.tsv', 'pso_manifest.tsv.gz'):
         if gp.table(name).exists(): clone(gp.table(name),stage/'profile'/name)
     chain=chain_of(repo,gp)
     own=read(root/'identity.json',{}).get('preparation',{}).get('mode')=='derived'
@@ -427,17 +427,30 @@ def build(c,target='macos'):
                         validate_shaders(sh/'ios',gp,repo)
                 st.run('转换并编译 Vulkan 着色器',[sh/'vk']+([sh/'ios'] if target=='ios' else []),vulkan_shaders,milestone='shaders')
             else:
-                from derived import detect_sources, oodle_decoder, romfs_source, dlc_sources
+                from derived import TABLES, detect_sources, oodle_decoder, romfs_source, dlc_sources, registered_shader_profile
                 sources_info=detect_sources(up,repo,selected,gp)
                 if st.graph: st.graph.decoder=any(sources_info.get(k,(False,))[0] for k in ('oodle_packs','ue_legacy'))
                 if sources_info.get('ue_decode',(False,))[0]:
                     st.run('解码游戏着色器',[selected/'ue_shaders'],lambda:up.decode_ue_shaders(repo,dirs,gp.get('package'),patched,root,env,logs,gp))
+                split_params = signature(up.split_shaders).parameters
+                split_outputs = [sh/'pkg']
+                split_dirs = list(dirs.values())
+                split_options = {}
+                if 'write_tables' in split_params and not gp.table('shader_map.tsv').is_file():
+                    gp = registered_shader_profile(up, root, repo, env, gp, selected)
+                    if st.graph: st.graph.profile = gp
+                    split_dirs = [selected]
+                    split_outputs.extend(gp.table(name) for name in (*TABLES, 'pso_pairs.tsv', 'geo_pairs.tsv'))
+                    split_options['write_tables'] = True
                 oodle=oodle_decoder(up,repo,root,env,gp,patched,sources_info)
                 # Keep the old split API for external engines without decoder support.
-                decoder={'oodle':oodle} if oodle else {}
-                if 'dlc_roms' in signature(up.split_shaders).parameters:
-                    decoder['dlc_roms']=dlc_sources(aoc)
-                st.run('提取并核对着色器',[sh/'pkg'],lambda:up.split_shaders(sys.executable,repo,[romfs_source(d) for d in dirs.values()]+[d/'glslc_capture' for d in dirs.values() if (d/'glslc_capture').exists()],[d/'ExeFS/main' for d in dirs.values()],sh/'pkg',env,logs,gp,**decoder),milestone='extract')
+                if oodle: split_options['oodle'] = oodle
+                if 'dlc_roms' in split_params: split_options['dlc_roms'] = dlc_sources(aoc)
+                roms = [romfs_source(d) for d in split_dirs] + [d/'glslc_capture' for d in split_dirs if (d/'glslc_capture').exists()]
+                mains = [d/'ExeFS/main' for d in split_dirs]
+                st.run('提取并核对着色器', split_outputs,
+                       lambda: up.split_shaders(sys.executable, repo, roms, mains, sh/'pkg', env, logs, gp, **split_options),
+                       milestone='extract')
                 def shaders():
                     up.PROG.stage('iOS shaders' if target=='ios' else 'Mac shaders',poll=ShaderProgress(gp,repo,sh/'ios' if target=='ios' else sh/'cache'))
                     try: c.run([sys.executable,repo/'dm/gfx/tools/dmsh_build.py',sh/'pkg',sh/'cache'],logs/'dmsh_build.log',dict(env,IOSOUT=str(sh/'ios')) if target=='ios' else env)
@@ -473,6 +486,8 @@ def migrate(c):
         g=c.game()
         if g['id']!='01007EF00011E000': raise Failure('首版迁移仅支持已有《旷野之息》Mac 构建目录。')
         c.begin('验证迁移来源',1,4); root,repo,env,up,gp,key=prepare(c,g)
+        if not gp.table('shader_map.tsv').is_file():
+            raise Failure('当前引擎在准备时生成着色器映射，无法校验旧构建的映射。请使用“准备游戏”重新构建。')
         src=Path(c.r['path']).resolve(); app=src/'ZeldaBreathOfTheWild.app/Contents/Resources'
         old=src/(g['id']+'_build'); m=read(src/'mac-work/build-manifest.json',{})
         chain=chain_of(repo,gp)
