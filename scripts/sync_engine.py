@@ -63,6 +63,7 @@ def patch_sdk_compatibility(root):
 
 def patch_ci_compatibility(root):
     """Keep upstream host tests valid on GitHub's virtual Apple Silicon Macs."""
+    patch_dyld_tests(root/'dm/host/tests')
     path = root/'dm/host/tests/t_save_sync.c'
     if not path.exists(): return
     text = path.read_text()
@@ -76,6 +77,48 @@ def patch_ci_compatibility(root):
     if text.count(old) != 1:
         raise RuntimeError('Upstream save-sync CI interface changed: '+str(path))
     path.write_text(text.replace(old, fixed))
+
+
+def patch_dyld_tests(tests):
+    # The shared-cache reservation differs across systems. Check that the
+    # census counts system mappings and that the region report specifically
+    # classifies the cache address the running process received from dyld.
+    changes = {
+        't_crash_diag.m': {
+            'sgb < 10.0': 'sgb <= 0.0',
+        },
+        't_memstat.m': {
+            'sys_mib >= 10240': 'saw_shared_cache',
+            '#include <stdio.h>': '#include <stdio.h>\n#include <mach/mach.h>\n#include <mach-o/dyld_images.h>',
+            'unsigned long long sys_mib = 0;': (
+                'int saw_shared_cache = 0;\n'
+                '        task_dyld_info_data_t dyld_info = {0};\n'
+                '        mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;\n'
+                '        uintptr_t cache = 0;\n'
+                '        if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&dyld_info, &count) == KERN_SUCCESS\n'
+                '                && dyld_info.all_image_info_addr) {\n'
+                '            const struct dyld_all_image_infos *images = (const void *)(uintptr_t)dyld_info.all_image_info_addr;\n'
+                '            cache = images->sharedCacheBaseAddress;\n'
+                '        }'),
+            'if (strcmp(cols[2], "system") == 0) sys_mib += strtoull(cols[1], NULL, 10);': (
+                'if (cache && strcmp(cols[2], "system") == 0) {\n'
+                '                        uint64_t start = strtoull(cols[0], NULL, 16);\n'
+                '                        uint64_t length = strtoull(cols[1], NULL, 10) << 20;\n'
+                '                        if (start <= cache && cache - start < length) saw_shared_cache = 1;\n'
+                '                    }'),
+        },
+    }
+    for name, replacements in changes.items():
+        path = tests/name
+        if not path.is_file(): continue
+        text = path.read_text()
+        threshold = next(iter(replacements))
+        if threshold not in text: continue
+        if any(text.count(old) != 1 for old in replacements):
+            raise RuntimeError('Upstream shared-cache test interface changed: '+str(path))
+        for old, new in replacements.items():
+            text = text.replace(old, new)
+        path.write_text(text)
 
 
 def patch_metalfx_compatibility(root):

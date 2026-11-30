@@ -120,7 +120,7 @@ int main(void) { @autoreleasepool {
         if (fp) sscanf(fp, " file %lf", &fgb);
         if (sp) sscanf(sp, " system %lf", &sgb);
         checks++;
-        if (sgb < 10.0) { failed++; fprintf(stderr, "census dyld shared cache classified as system: got %.2f GB\n", sgb); }
+        if (sgb <= 0.0) { failed++; fprintf(stderr, "census dyld shared cache classified as system: got %.2f GB\n", sgb); }
         checks++;
         if (fgb < 0.0 || fgb >= 2.0) { failed++; fprintf(stderr, "census file not inflated by dyld shared cache: got %.2f GB\n", fgb); }
     }
