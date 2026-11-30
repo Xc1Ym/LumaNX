@@ -3980,6 +3980,30 @@
     "en": "Choose a folder on the NAS"
   },
   {
+    "source": "校验后移除本地运行文件。游戏直接从 NAS 加载资源。存档、启动程序副本和构建缓存保留在 Mac。",
+    "en": "After verification, the game reads its assets from the NAS. Saves, a small launch executable, and build caches stay on your Mac."
+  },
+  {
+    "source": "包括托管源文件（%@）",
+    "en": "Include managed source files (%@)"
+  },
+  {
+    "source": "将托管源文件移至 NAS",
+    "en": "Move managed sources to NAS"
+  },
+  {
+    "source": "未来的构建将在 Mac 上运行，并从此游戏已登记的 NAS 目录读取源文件。",
+    "en": "Future builds run on this Mac and read source files from the game's registered NAS location."
+  },
+  {
+    "source": "托管源文件已移至 NAS。",
+    "en": "Managed source files moved to the NAS."
+  },
+  {
+    "source": "源文件位于 NAS",
+    "en": "Sources on NAS"
+  },
+  {
     "source": "游戏已移至 NAS，可直接启动。",
     "en": "Game moved to the NAS and ready to launch."
   },
@@ -4310,6 +4334,18 @@
   {
     "source": "请先退出游戏或等待当前任务结束，再准备联机引擎。",
     "en": "Quit the running game or wait for the current task to finish before preparing the online engine."
+  },
+  {
+    "source": "读取",
+    "en": "Read"
+  },
+  {
+    "source": "写入",
+    "en": "Write"
+  },
+  {
+    "source": "传输",
+    "en": "Transfer"
   },
   {
     "source": "Nextendo 根证书校验失败，请重新安装 LumaNX。",

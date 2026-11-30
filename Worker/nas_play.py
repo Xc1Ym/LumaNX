@@ -13,6 +13,7 @@ import uuid
 from core import Failure, atomic, clone, contained, read
 from recovery import game_root, inventory
 from runtime_archive import _copy, _space
+import managed_sources
 
 
 CODE_ERROR = 'The local NAS game code could not be verified. Publish the runtime again from a trusted local build.'
@@ -164,8 +165,9 @@ def publishable_slot(c, game_id):
     return local, None
 
 
-def finish_publish(c, current, source):
+def finish_publish(c, catalog, candidates, current, source):
     c.begin('Release local compiled game space', 4, 4)
+    managed_sources.remove_local_copies(c, catalog, candidates)
     if current.is_symlink():
         if current.resolve() != source:
             raise Failure('The active runtime changed. The local runtime was kept.')
@@ -182,8 +184,10 @@ def publish(c):
         game = next((row for row in catalog['games'] if row['id'] == c.r.get('gameId')), None)
         if game is None: raise Failure('游戏未登记在当前游戏库中。')
         share = share_folder(c, c.r.get('archiveRoot'))
+        include_sources = c.r.get('includeManagedSources') is True
 
         c.job['archiveRoot'] = str(share)
+        c.job['includeManagedSources'] = include_sources
         atomic(c.jobpath, c.job)
         prior = game.get('nasRuntime', {})
         old_release = prior.get('localRelease')
@@ -197,15 +201,17 @@ def publish(c):
             if (not prior_current.exists() and not prior_current.is_symlink()) or prior_current.resolve() == pending:
                 remote, data, manifest = authenticated_runtime(prior)
                 prepare_local_code(c, game['id'], prior, remote, data, manifest)
+                candidates = move_sources(c, game, share) if include_sources else {}
                 c.check()
                 c.save_catalog(catalog)
-                finish_publish(c, prior_current, pending)
+                finish_publish(c, catalog, candidates, prior_current, pending)
                 return {'path': str(remote), 'savesKeptLocal': True}
         current = local / 'current'
         if not current.is_symlink() or not current.exists():
             raise Failure('Prepare a local runtime before publishing it to the NAS.')
         source = contained(local / 'releases', current.resolve(strict=True))
         validate_runtime(source)
+        candidates = move_sources(c, game, share) if include_sources else {}
         identifier = uuid.uuid4().hex
         destination = share / game['id']
         if destination.is_symlink():
@@ -230,7 +236,7 @@ def publish(c):
             raise Failure(CODE_ERROR)
         _space(destination, expected)
         entry.update({key: manifest[key] for key in ('internalVersion', 'retailVersion', 'retailVersionSource',
-                                                     'nextendoEngineVersion') if key in manifest})
+                                                     'nextendoEngineVersion', 'engine', 'offlineEngine') if key in manifest})
         if slot:
             entry['slot'] = slot
         previous = prior.get('id')
@@ -263,8 +269,30 @@ def publish(c):
             # NAS archives are user data. Only retire the superseded local cache.
             with suppress(Failure, OSError):
                 shutil.rmtree(local_code(c, game['id'], previous))
-        finish_publish(c, current, source)
+        finish_publish(c, catalog, candidates, current, source)
         return {'path': str(remote), 'savesKeptLocal': True}
+
+
+def move_sources(c, game, share):
+    c.begin('Copy and verify managed sources on the NAS')
+    return managed_sources.publish(c, game, share)
+
+
+def publish_sources(c):
+    with c.lock('execution'), c.lock():
+        catalog = c.catalog()
+        game = next((row for row in catalog['games'] if row['id'] == c.r.get('gameId')), None)
+        if not game or not game.get('nasRuntime'):
+            raise Failure('Move the playable runtime to the NAS first.')
+        remote, _, manifest = authenticated_runtime(game['nasRuntime'])
+        if manifest.get('gameId') != game['id']:
+            raise Failure('The playable NAS runtime belongs to another game.')
+        share = share_folder(c, str(remote.parent.parent))
+        candidates = move_sources(c, game, share)
+        c.check()
+        c.save_catalog(catalog)
+        managed_sources.remove_local_copies(c, catalog, candidates)
+        return {'path': str(share/'managed-sources'/game['id'])}
 
 
 def launch_paths(c, game, current):
