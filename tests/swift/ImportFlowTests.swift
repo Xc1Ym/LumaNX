@@ -1,8 +1,10 @@
 import XCTest
+import CryptoKit
+import NextendoCore
 @testable import LumaNX
 
 @MainActor final class ImportFlowTests: XCTestCase {
-    private func fixture(toolchainReady: Bool = true) throws -> (URL, Store) {
+    private func fixture(toolchainReady: Bool = true, catalogService: NextendoCatalogService? = nil) throws -> (URL, Store) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("lumanx-flow-"+UUID().uuidString)
         let resources = root.appendingPathComponent("resources")
         let worker = resources.appendingPathComponent("Worker")
@@ -13,11 +15,12 @@ import XCTest
         // This transport fixture exercises Store's real process/event/queue handling.
         // It never reads commercial games, keys, or invokes a compiler.
         try #"""
-import json, pathlib, sys
+import json, pathlib, sys, time
 r=json.loads(pathlib.Path(sys.argv[2]).read_text())
 root=pathlib.Path(r['resources']).parent
 with (root/'operations.jsonl').open('a') as f:
-    f.write(json.dumps({'operation':r['operation'],'gameId':r.get('gameId'),'paths':r.get('paths'),'confirmed':r.get('confirmed'),'engineDir':r.get('engineDir'),'gameLanguage':r.get('gameLanguage'),'outputPath':r.get('outputPath')})+'\n')
+    f.write(json.dumps({'operation':r['operation'],'gameId':r.get('gameId'),'paths':r.get('paths'),'confirmed':r.get('confirmed'),'engineDir':r.get('engineDir'),'onlineEngineDir':r.get('onlineEngineDir'),'network':r.get('network'),'gameLanguage':r.get('gameLanguage'),'outputPath':r.get('outputPath'),'combinedRebuild':r.get('combinedRebuild')})+'\n')
+state='completed'
 if r['operation']=='catalog':
     result=json.loads((root/'catalog.json').read_text())
 elif r['operation']=='scanImport':
@@ -41,12 +44,23 @@ elif r['operation']=='prepareEngine':
     if (root/'automatic-engine.json').exists() and json.loads((root/'automatic-engine.json').read_text()):
         (root/'engine-initialized').write_text('fixture ready')
     result={}
+elif r['operation']=='build':
+    kind='online' if r.get('network')=='nextendo' else 'offline'
+    control=root/(kind+'-build-state')
+    result={}
+    if control.exists():
+        deadline=time.monotonic()+5
+        while control.read_text()=='hold' and time.monotonic()<deadline:
+            time.sleep(.02)
+        state=control.read_text()
+        if state=='completed':
+            (root/(kind+'-runtime')).write_text('refreshed')
 else:
     result={}
-print(json.dumps({'schema':1,'taskId':r['taskId'],'type':'result','state':'completed','result':result}),flush=True)
+print(json.dumps({'schema':1,'taskId':r['taskId'],'type':'result','state':state,'result':result}),flush=True)
 """#.write(to:worker.appendingPathComponent("main.py"),atomically:true,encoding:.utf8)
         try JSONSerialization.data(withJSONObject:toolchainReady,options:.fragmentsAllowed).write(to:root.appendingPathComponent("tools.json"))
-        let store = Store(privateRoot:root.appendingPathComponent("private"),resources:resources)
+        let store = Store(privateRoot:root.appendingPathComponent("private"),resources:resources,catalogService:catalogService)
         store.checks = [.init(name:"Fixture tools",ok:true,message:"fixture")]
         store.environmentReportComplete = true
         store.preferences.library = root.appendingPathComponent("中文 游戏库").path
@@ -81,6 +95,169 @@ print(json.dumps({'schema':1,'taskId':r['taskId'],'type':'result','state':'compl
         try await waitUntil {store.importReview != nil}
         let review = try XCTUnwrap(store.importReview)
         store.confirmImport(review,paths:Set(review.entries.map(\.path)),prepare:store.prepareAfterImport)
+    }
+    private struct CatalogResponse: NextendoHTTPClient {
+        let response: NextendoHTTPResponse
+        func send(_ request: URLRequest) async throws -> NextendoHTTPResponse { response }
+    }
+    private func nextendoCatalog(titles:[String], version:String = "12.0.0") throws -> NextendoCatalogService {
+        let key=Curve25519.Signing.PrivateKey()
+        let date=ISO8601DateFormatter()
+        let now=Date()
+        let rows: [[String:Any]] = titles.map {id in
+            ["title_ids":[id],"enabled":true,"required_capabilities":["versions.exact.v1"],
+             "versions":["policy":"exact","accepted":[version]]]
+        }
+        let payload=try JSONSerialization.data(withJSONObject:[
+            "document_type":"game_catalog","schema_version":1,"revision":1,
+            "issued_at":date.string(from:now.addingTimeInterval(-60)),
+            "expires_at":date.string(from:now.addingTimeInterval(600)),"games":rows
+        ])
+        let envelope=try JSONSerialization.data(withJSONObject:[
+            "key_id":"catalog-key-1","payload":payload.base64EncodedString(),
+            "signature":try key.signature(for:payload).base64EncodedString()
+        ])
+        return NextendoCatalogService(http:CatalogResponse(response:.init(data:envelope,statusCode:200)),
+                                     cacheURL:nil,verifier:.init(publicKey:key.publicKey.rawRepresentation))
+    }
+
+    private func rebuildFixture() async throws -> (URL, Store, Game) {
+        let id = "0400486024DEC000"
+        let (root,store) = try fixture(catalogService:nextendoCatalog(titles:[id],version:"1.1.1"))
+        store.preferences.onlineEngineDir = root.appendingPathComponent("nextendo").path
+        var entry = game(id,ready:true)
+        entry["name"] = "The Legend of Zelda: Ocarina of Time"
+        entry["sourceKind"] = "nup"
+        entry["onlineReady"] = true
+        entry["onlinePreparation"] = ["version":"1.1.1","issues":[]]
+        entry["packages"] = [["titleId":id,"baseId":id,"version":131072,"type":"update","name":"Fixture",
+                              "display":"1.1.1","path":"fixture.nup","size":1,"sha256":"fixture","builds":[:]]]
+        try configure(root,games:[entry],imports:[])
+        store.refresh()
+        await store.checkNextendoCatalog()?.value
+        try await waitUntil {store.games.first?.id == id}
+        return (root,store,try XCTUnwrap(store.games.first))
+    }
+
+    private func builds(_ root: URL) -> [[String:Any]] {
+        operations(root).filter{$0["operation"] as? String == "build"}
+    }
+
+    private func rebuildResult(_ state: String, mode: String, root: URL) throws {
+        try state.write(to:root.appendingPathComponent(mode+"-build-state"),atomically:true,encoding:.utf8)
+    }
+
+    func testCombinedRebuildDefaultsToOfflineThenOnlineAndWaitsForSuccess() async throws {
+        let (root,store,game) = try await rebuildFixture()
+        XCTAssertEqual(store.rebuildOptions(for:game).choices,[.both,.onlineOnly])
+        XCTAssertTrue(builds(root).isEmpty)
+        try rebuildResult("hold",mode:"offline",root:root)
+        try rebuildResult("completed",mode:"online",root:root)
+        store.prepareAgain(game,choice:.both)
+        try await waitUntil {self.builds(root).count == 1}
+        XCTAssertEqual(builds(root).first?["combinedRebuild"] as? Bool,true)
+        XCTAssertNil(builds(root).first?["network"] as? String)
+        XCTAssertEqual(store.tasks.filter{$0.operation=="build"}.count,1)
+        try rebuildResult("completed",mode:"offline",root:root)
+        try await waitUntil {self.builds(root).count == 2 && !store.executionBusy}
+        XCTAssertEqual(builds(root).last?["network"] as? String,"nextendo")
+        XCTAssertTrue(FileManager.default.fileExists(atPath:root.appendingPathComponent("offline-runtime").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath:root.appendingPathComponent("online-runtime").path))
+        await cleanup(root,store)
+    }
+
+    func testOnlineOnlyLeavesOfflineBuildAndUnavailableChoicesDoNotStart() async throws {
+        let (root,store,game) = try await rebuildFixture()
+        store.games[0].buildMissing = ["Offline build unavailable"]
+        XCTAssertEqual(store.rebuildOptions(for:store.games[0]).choices,[.onlineOnly])
+        store.prepareAgain(game,choice:.both)
+        XCTAssertTrue(builds(root).isEmpty)
+        try "existing".write(to:root.appendingPathComponent("offline-runtime"),atomically:true,encoding:.utf8)
+        try rebuildResult("completed",mode:"online",root:root)
+        store.prepareAgain(game,choice:.onlineOnly)
+        try await waitUntil {self.builds(root).count == 1 && !store.executionBusy}
+        XCTAssertEqual(builds(root).first?["network"] as? String,"nextendo")
+        XCTAssertEqual(try String(contentsOf:root.appendingPathComponent("offline-runtime"),encoding:.utf8),"existing")
+        store.games[0].buildMissing = []
+        store.games[0].onlinePreparation?.issues = ["Online build unavailable"]
+        XCTAssertEqual(store.rebuildOptions(for:store.games[0]).choices,[.offlineOnly])
+        store.prepareAgain(game,choice:.onlineOnly)
+        XCTAssertEqual(builds(root).count,1)
+        try rebuildResult("completed",mode:"offline",root:root)
+        store.prepareAgain(game,choice:.offlineOnly)
+        try await waitUntil {self.builds(root).count == 2 && !store.executionBusy}
+        XCTAssertNil(builds(root).last?["network"] as? String)
+        await cleanup(root,store)
+    }
+
+    func testOfflineFailureOrCancellationStopsCombinedRebuildAndRetryKeepsScope() async throws {
+        for state in ["failed","cancelled"] {
+            let (root,store,game) = try await rebuildFixture()
+            try rebuildResult(state,mode:"offline",root:root)
+            store.prepareAgain(game,choice:.both)
+            try await waitUntil {!store.executionBusy && store.tasks.contains{$0.operation=="build" && $0.state==state}}
+            XCTAssertEqual(builds(root).count,1)
+            let task = try XCTUnwrap(store.tasks.first{$0.operation=="build"})
+            XCTAssertEqual(task.combinedRebuild,true)
+            try rebuildResult("completed",mode:"offline",root:root)
+            store.retry(task)
+            try await waitUntil {self.builds(root).count == 3 && !store.executionBusy}
+            XCTAssertEqual(builds(root).last?["network"] as? String,"nextendo")
+            await cleanup(root,store)
+        }
+    }
+
+    func testOnlineFailureKeepsPriorRuntimeAndRetriesOnlyOnline() async throws {
+        let (root,store,game) = try await rebuildFixture()
+        let online = root.appendingPathComponent("online-runtime")
+        try "existing".write(to:online,atomically:true,encoding:.utf8)
+        try rebuildResult("completed",mode:"offline",root:root)
+        try rebuildResult("failed",mode:"online",root:root)
+        store.prepareAgain(game,choice:.both)
+        try await waitUntil {!store.executionBusy && store.tasks.contains{$0.network=="nextendo" && $0.state=="failed"}}
+        XCTAssertEqual(try String(contentsOf:online,encoding:.utf8),"existing")
+        XCTAssertEqual(try String(contentsOf:root.appendingPathComponent("offline-runtime"),encoding:.utf8),"refreshed")
+        try rebuildResult("completed",mode:"online",root:root)
+        store.retry(try XCTUnwrap(store.tasks.first{$0.network=="nextendo" && $0.state=="failed"}))
+        try await waitUntil {self.builds(root).count == 3 && !store.executionBusy}
+        XCTAssertEqual(builds(root).compactMap{$0["network"] as? String},["nextendo","nextendo"])
+        await cleanup(root,store)
+    }
+
+    func testEngineChangeAfterOfflineSuccessReportsBlockedOnlineRebuild() async throws {
+        let (root,store,game) = try await rebuildFixture()
+        try rebuildResult("hold",mode:"offline",root:root)
+        store.prepareAgain(game,choice:.both)
+        try await waitUntil {self.builds(root).count == 1}
+        store.preferences.onlineEngineDir = root.appendingPathComponent("different-nextendo").path
+        try rebuildResult("completed",mode:"offline",root:root)
+        try await waitUntil {store.tasks.contains{$0.network=="nextendo" && $0.state=="failed"}}
+        XCTAssertEqual(builds(root).count,1)
+        XCTAssertEqual(store.error?.contains(L("离线版本已重新准备，但联机版本无法开始。")),true)
+        await cleanup(root,store)
+    }
+
+    func testPrepareAfterImportQueuesNextendoOnlyForAcceptedGameVersions() async throws {
+        let accepted="0100C2500FC20000",wrongVersion="0400000000010000",unlisted="0400000000020000"
+        let (root,store)=try fixture(catalogService:nextendoCatalog(titles:[accepted,wrongVersion]))
+        store.preferences.onlineEngineDir=root.appendingPathComponent("fixture-nextendo").path
+        let games=[accepted,wrongVersion,unlisted].map {id in
+            var entry=game(id)
+            entry["sourceKind"]="nup"
+            entry["onlinePreparation"]=["version":id==wrongVersion ? "11.2.0" : "12.0.0","issues":[]]
+            entry["packages"]=[["titleId":id,"baseId":id,"version":0,"type":"base","name":id,
+                                 "display":"12.0.0","path":"game.nup","size":1,"sha256":"fixture","builds":[:]]]
+            return entry
+        }
+        try configure(root,games:games,imports:[accepted,wrongVersion,unlisted].map {["id":$0,"duplicate":false]})
+        try await reviewAndImport([root.appendingPathComponent("fixture.nup")],store:store)
+        try await waitUntil { self.operations(root).filter{$0["operation"] as? String=="build"}.count == 4 && !store.executionBusy }
+        let builds=operations(root).filter{$0["operation"] as? String=="build"}
+        XCTAssertEqual(builds.filter{$0["network"] as? String=="nextendo"}.compactMap{$0["gameId"] as? String},[accepted])
+        let acceptedBuilds=builds.filter{$0["gameId"] as? String==accepted}
+        XCTAssertNil(acceptedBuilds.first?["network"] as? String)
+        XCTAssertEqual(acceptedBuilds.last?["onlineEngineDir"] as? String,store.preferences.onlineEngineDir)
+        await cleanup(root,store)
     }
     func testPreviewDoesNotImportUntilConfirmationAndOnlyCopiesSelection() async throws {
         let (root, store) = try fixture()

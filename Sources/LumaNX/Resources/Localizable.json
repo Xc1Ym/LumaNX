@@ -704,6 +704,78 @@
     "en": "Check & prepare again"
   },
   {
+    "source": "选择要重新准备的版本",
+    "en": "Choose what to rebuild"
+  },
+  {
+    "source": "重新准备离线和联机版本",
+    "en": "Rebuild Offline and Online"
+  },
+  {
+    "source": "仅重新准备联机版本",
+    "en": "Rebuild Online Only"
+  },
+  {
+    "source": "仅重新准备离线版本",
+    "en": "Rebuild Offline Only"
+  },
+  {
+    "source": "离线版本使用内置 nxnative 引擎。联机版本使用已配置的 Nextendo 引擎。",
+    "en": "The offline build uses the bundled nxnative engine. The online build uses your configured Nextendo engine."
+  },
+  {
+    "source": "无法重新准备离线版本。%@",
+    "en": "Offline rebuild unavailable. %@"
+  },
+  {
+    "source": "无法重新准备联机版本。%@",
+    "en": "Online rebuild unavailable. %@"
+  },
+  {
+    "source": "请在设置中完成工具链检查并选择游戏库。",
+    "en": "Complete the toolchain check and select a game library in Settings."
+  },
+  {
+    "source": "请先重新导入此游戏的源文件。",
+    "en": "Reimport this game’s source files first."
+  },
+  {
+    "source": "请先导入 prod.keys。",
+    "en": "Import prod.keys first."
+  },
+  {
+    "source": "内置引擎无法准备此游戏。",
+    "en": "The bundled engine cannot prepare this game."
+  },
+  {
+    "source": "此游戏没有可重新准备的 Nextendo 版本。",
+    "en": "This game has no Nextendo build available to rebuild."
+  },
+  {
+    "source": "游戏库或联机引擎已更改。",
+    "en": "The game library or online engine changed."
+  },
+  {
+    "source": "离线版本已重新准备。正在检查联机版本。",
+    "en": "Offline rebuild completed. Checking the online build."
+  },
+  {
+    "source": "离线版本已重新准备，但联机版本无法开始。",
+    "en": "Offline rebuild completed. The online rebuild could not start."
+  },
+  {
+    "source": "联机版本无法开始重新准备。",
+    "en": "The online rebuild could not start."
+  },
+  {
+    "source": "此游戏已有准备任务。",
+    "en": "This game already has a preparation task."
+  },
+  {
+    "source": "重新准备离线版本",
+    "en": "Rebuild offline game"
+  },
+  {
     "source": "准备运行文件",
     "en": "Prepare game"
   },
@@ -3836,6 +3908,26 @@
     "en": "Prepare games after import"
   },
   {
+    "source": "如果已设置 Nextendo 联机引擎，且目录支持此游戏和版本，也会准备联机运行版本。",
+    "en": "Also prepares online play when the Nextendo engine is configured and the catalog supports the game and version."
+  },
+  {
+    "source": "准备 Nextendo 联机",
+    "en": "Prepare Nextendo online play"
+  },
+  {
+    "source": "当前引擎缺少 Mario Kart World 1.8.0 配置。",
+    "en": "This engine is missing the Mario Kart World 1.8.0 preparation profile."
+  },
+  {
+    "source": "Mario Kart World 的 1.8.0 构建标识不匹配。",
+    "en": "The Mario Kart World executable does not match the registered 1.8.0 build."
+  },
+  {
+    "source": "请在 LumaNX 中登录 Nextendo 并验证 Mario Kart World 联机配置。",
+    "en": "Sign in to Nextendo in LumaNX to verify the Mario Kart World network configuration."
+  },
+  {
     "source": "导入所选内容",
     "en": "Import selected"
   },
@@ -3900,10 +3992,6 @@
     "en": "Choose a folder on the NAS"
   },
   {
-    "source": "校验后移除本地运行文件。游戏直接从 NAS 加载资源，存档和构建任务保留在 Mac。",
-    "en": "After verification, the local runtime is removed. The game loads assets directly from the NAS. Saves and build tasks stay on this Mac."
-  },
-  {
     "source": "游戏已移至 NAS，可直接启动。",
     "en": "Game moved to the NAS and ready to launch."
   },
@@ -3946,5 +4034,329 @@
   {
     "source": "下次启动时生效。",
     "en": "Applies on next launch."
+  },
+  {
+    "source": "Nextendo 联机（实验性）",
+    "en": "Nextendo online (experimental)"
+  },
+  {
+    "source": "客户端 ID（nxc_…）",
+    "en": "Client ID (nxc_…)"
+  },
+  {
+    "source": "取消登录",
+    "en": "Cancel sign-in"
+  },
+  {
+    "source": "登录 Nextendo",
+    "en": "Sign in to Nextendo"
+  },
+  {
+    "source": "退出 Nextendo",
+    "en": "Sign out of Nextendo"
+  },
+  {
+    "source": "选择联机引擎…",
+    "en": "Choose online engine…"
+  },
+  {
+    "source": "准备联机引擎",
+    "en": "Prepare online engine"
+  },
+  {
+    "source": "离线启动",
+    "en": "Launch Game (offline)"
+  },
+  {
+    "source": "启动选项",
+    "en": "Launch options"
+  },
+  {
+    "source": "Nextendo · 正在检查",
+    "en": "Nextendo · Checking"
+  },
+  {
+    "source": "Nextendo · 需要检查",
+    "en": "Nextendo · Check account"
+  },
+  {
+    "source": "Nextendo · 未登录",
+    "en": "Nextendo · Signed out"
+  },
+  {
+    "source": "Nextendo · 需要联机引擎",
+    "en": "Nextendo · Engine needed"
+  },
+  {
+    "source": "Nextendo · 联机就绪",
+    "en": "Nextendo · Online ready"
+  },
+  {
+    "source": "Nextendo · 已登录",
+    "en": "Nextendo · Signed in"
+  },
+  {
+    "source": "打开 Nextendo 设置",
+    "en": "Open Nextendo settings"
+  },
+  {
+    "source": "联机启动",
+    "en": "Launch online"
+  },
+  {
+    "source": "添加 Nextendo 支持",
+    "en": "Add Nextendo Support"
+  },
+  {
+    "source": "为此游戏准备 Nextendo 多人联机。复用匹配的已编译着色器，并共享现有存档。",
+    "en": "Prepares this game for Nextendo multiplayer. Reuses matching compiled shaders and shares your existing save."
+  },
+  {
+    "source": "Nextendo 目录未列出此游戏。",
+    "en": "Not listed by Nextendo."
+  },
+  {
+    "source": "Nextendo 目录已停用此游戏。",
+    "en": "Nextendo has disabled this game."
+  },
+  {
+    "source": "暂时无法验证 Nextendo 目录，请重试。",
+    "en": "The Nextendo catalog could not be verified. Try again."
+  },
+  {
+    "source": "此游戏需要当前 LumaNX 不支持的 Nextendo 功能。",
+    "en": "This game requires Nextendo features this version of LumaNX does not support."
+  },
+  {
+    "source": "Nextendo 不支持此游戏的待准备版本。",
+    "en": "Nextendo does not accept the version selected for preparation."
+  },
+  {
+    "source": "添加 Nextendo 支持前，请先导入此游戏的源文件。",
+    "en": "Import this game's source files to add Nextendo support."
+  },
+  {
+    "source": "所选联机引擎不可用，请在设置中重新选择。",
+    "en": "The selected online engine is unavailable. Choose it again in Settings."
+  },
+  {
+    "source": "正在检查联机构建条件…",
+    "en": "Checking online preparation requirements…"
+  },
+  {
+    "source": "已安装版本 %@",
+    "en": "Installed version %@"
+  },
+  {
+    "source": "Nextendo 不支持已安装版本。",
+    "en": "Nextendo does not accept the installed version."
+  },
+  {
+    "source": "待准备版本 %@",
+    "en": "Version to prepare %@"
+  },
+  {
+    "source": "准备期间将检查游戏版本。",
+    "en": "LumaNX will check the game version during preparation."
+  },
+  {
+    "source": "Nextendo 支持的版本 %@",
+    "en": "Nextendo accepts %@"
+  },
+  {
+    "source": "正在检查 Nextendo 游戏目录…",
+    "en": "Checking the Nextendo catalog…"
+  },
+  {
+    "source": "重试检查目录",
+    "en": "Retry catalog check"
+  },
+  {
+    "source": "联机版本使用独立引擎与运行文件，但与离线版本共用存档；每次准备前会自动备份。",
+    "en": "The online version has its own engine and runtime but shares saves with the offline version; saves are backed up each time it is prepared."
+  },
+  {
+    "source": "请输入在 Nextendo 开发者页面注册的客户端 ID（以 nxc_ 开头）。",
+    "en": "Enter the client ID you registered on Nextendo Developers (it starts with nxc_)."
+  },
+  {
+    "source": "无法打开登录页面，请检查默认浏览器。",
+    "en": "The sign-in page could not be opened. Check your default browser."
+  },
+  {
+    "source": "Nextendo 登录未完成，请重试。",
+    "en": "Nextendo sign-in was not completed. Try again."
+  },
+  {
+    "source": "请先在设置中登录 Nextendo。",
+    "en": "Sign in to Nextendo in Settings first."
+  },
+  {
+    "source": "尚未选择 Nextendo 联机引擎目录，请先在设置中指定。",
+    "en": "No Nextendo online engine folder is selected. Choose one in Settings."
+  },
+  {
+    "source": "所选目录不包含 Nextendo 联机引擎，请使用 scripts/fetch_online_engine.py 获取。",
+    "en": "The selected folder has no Nextendo online engine. Get it with scripts/fetch_online_engine.py."
+  },
+  {
+    "source": "无法准备 Nextendo 加密组件，请检查网络后重试。",
+    "en": "The Nextendo crypto component could not be prepared. Check the network and try again."
+  },
+  {
+    "source": "Nextendo 签名游戏目录尚未启用此游戏。",
+    "en": "The signed Nextendo catalog does not yet enable this game."
+  },
+  {
+    "source": "Nextendo 不接受游戏版本 {0}，可用版本：{1}",
+    "en": "Nextendo does not accept game version {0}. Accepted versions: {1}"
+  },
+  {
+    "source": "无法验证 Nextendo 游戏目录，请检查网络后重试。",
+    "en": "The Nextendo game catalog could not be verified. Check the network and try again."
+  },
+  {
+    "source": "无法准备 Nextendo 服务配置，请检查网络后重试。",
+    "en": "The Nextendo service profile could not be prepared. Check the network and try again."
+  },
+  {
+    "source": "Nextendo 日程数据暂不可用；游戏启动时会再次尝试。",
+    "en": "Nextendo schedule data is unavailable; the game will retry at launch."
+  },
+  {
+    "source": "Nextendo 签名补丁未通过验证，未修改任何游戏代码。",
+    "en": "The signed Nextendo patch failed verification. No game code was changed."
+  },
+  {
+    "source": "Nextendo 没有适用于此游戏构建的签名补丁。",
+    "en": "Nextendo has no signed patch for this game build."
+  },
+  {
+    "source": "Nextendo 运行文件不完整，请重新准备联机版本。",
+    "en": "The Nextendo runtime is incomplete. Prepare the online version again."
+  },
+  {
+    "source": "验证 Nextendo 游戏目录",
+    "en": "Verify the Nextendo game catalog"
+  },
+  {
+    "source": "已复用经过校验的着色器，无需重新编译。",
+    "en": "Reused verified shaders. No recompilation needed."
+  },
+  {
+    "source": "复用的着色器在复制时发生改变，请重新准备游戏。",
+    "en": "The reused shaders changed during copying. Prepare the game again."
+  },
+  {
+    "source": "准备 Nextendo 联机组件",
+    "en": "Prepare Nextendo online components"
+  },
+  {
+    "source": "Nextendo 联机目前仅支持 Mac。",
+    "en": "Nextendo online currently supports Mac only."
+  },
+  {
+    "source": "请先退出游戏或等待当前任务结束，再准备联机引擎。",
+    "en": "Quit the running game or wait for the current task to finish before preparing the online engine."
+  },
+  {
+    "source": "Nextendo 根证书校验失败，请重新安装 LumaNX。",
+    "en": "Nextendo's root certificates failed verification. Reinstall LumaNX."
+  },
+  {
+    "source": "未能读取 Nextendo 启动凭据，请重新启动游戏。",
+    "en": "Could not read the Nextendo launch credential. Start the game again."
+  },
+  {
+    "source": "Nextendo 不认识此账户。",
+    "en": "Nextendo does not recognize this account."
+  },
+  {
+    "source": "此 Nextendo 账户已停用。",
+    "en": "This Nextendo account is disabled."
+  },
+  {
+    "source": "此 Nextendo 账户已被暂停。",
+    "en": "This Nextendo account is suspended."
+  },
+  {
+    "source": "Nextendo 账户的电子邮件地址尚未验证。",
+    "en": "The e-mail address of this Nextendo account is not verified yet."
+  },
+  {
+    "source": "Nextendo 账户尚未关联 Discord，联机需要关联。",
+    "en": "This Nextendo account has no linked Discord account, which online play requires."
+  },
+  {
+    "source": "此 Nextendo 账户已在另一台设备上联机。",
+    "en": "This Nextendo account is already online on another device."
+  },
+  {
+    "source": "Nextendo 拒绝了联机。",
+    "en": "Nextendo refused online play."
+  },
+  {
+    "source": "此设备的 Nextendo 会话已在网站上撤销。请在设置中退出 Nextendo 并重新登录。",
+    "en": "This device's Nextendo session was revoked on the website. Sign out of Nextendo in Settings and sign in again."
+  },
+  {
+    "source": "此设备的 Nextendo 会话已在网站上撤销。当前凭据到期后联机将停止；请退出游戏，然后在设置中重新登录 Nextendo。",
+    "en": "This device's Nextendo session was revoked on the website. Online play stops when the current credential expires; quit the game, then sign in to Nextendo again in Settings."
+  },
+  {
+    "source": "游戏显示了错误",
+    "en": "The game showed an error"
+  },
+  {
+    "source": "打开错误说明",
+    "en": "Open error page"
+  },
+  {
+    "source": "错误代码",
+    "en": "Error code"
+  },
+  {
+    "source": "Nextendo 的错误说明页面解释了此代码。",
+    "en": "Nextendo's error page explains this code."
+  },
+  {
+    "source": "Nextendo 尚未记录此代码；错误列表中可能有类似的情况。",
+    "en": "Nextendo has not documented this code yet; the error list may have a similar case."
+  },
+  {
+    "source": "Nextendo 引擎 %@",
+    "en": "Nextendo engine %@"
+  },
+  {
+    "source": "引擎 %@",
+    "en": "Engine %@"
+  },
+  {
+    "source": "已有新版 Nextendo 引擎 %@。请使用“重新检查并准备”更新联机版本。",
+    "en": "Nextendo engine %@ is available. Use “Check & prepare again” to update the online build."
+  },
+  {
+    "source": "Nextendo 引擎可更新至 %@",
+    "en": "Nextendo engine %@ available"
+  },
+  {
+    "source": "联机版本使用较旧的 Nextendo 引擎构建。请使用“重新检查并准备”更新。",
+    "en": "The online build was made with an older Nextendo engine. Use “Check & prepare again” to update it."
+  },
+  {
+    "source": "Nextendo · 引擎可更新",
+    "en": "Nextendo · Engine update"
+  },
+  {
+    "source": "Nextendo 引擎",
+    "en": "Nextendo engine"
+  },
+  {
+    "source": "未记录",
+    "en": "Not recorded"
+  },
+  {
+    "source": "请在 LumaNX 中登录 Nextendo 并验证联机配置。",
+    "en": "Sign in to Nextendo in LumaNX to verify the network configuration."
   }
 ]
