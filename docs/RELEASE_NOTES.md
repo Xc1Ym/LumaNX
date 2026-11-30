@@ -1,15 +1,14 @@
-# LumaNX 0.4.6
+# LumaNX 0.4.7
 
 ## Changes
 
-- **Game package preparation.** Fixed an extraction error that stopped preparation of imported NSP, XCI, NSZ and XCZ packages in v0.4.5. [#56](https://github.com/Xc1Ym/LumaNX/pull/56)
-- **Task results.** The launcher reads the remaining worker output before finalizing a task, so a worker that exits immediately can still deliver its result. [#58](https://github.com/Xc1Ym/LumaNX/pull/58)
-- **Shader extraction.** The launcher validates captured NRO files and makes them available to shader extraction for games that need them to read resource archives. [#53](https://github.com/Xc1Ym/LumaNX/pull/53)
-- **Bundled nxnative update.** The engine advances from `73150dd` to `80f2749`. Prepare games again after updating to refresh their runtime and shader artifacts. [Compare upstream commits](https://github.com/seedds/nxnative/compare/73150dd93e3d3c8039a83c8ad83f5ceca2db0f05...80f27491457d507be5bbe5a1be8da3a9fb2ddd19)
+- **Bundled nxnative update.** The engine advances from `80f2749` to `cf43fe4`. The import applies SDK guards for the updated MetalFX code. [Compare upstream commits](https://github.com/seedds/nxnative/compare/80f27491457d507be5bbe5a1be8da3a9fb2ddd19...cf43fe45043c0144a7f3650f6d15ebb3934b5d87)
+- **Game preparation.** Registered NVN builds generate and verify their shader tables during preparation when the engine ships the profile without those tables. LumaNX also installs the engine's compressed pipeline prewarm list when available.
+- **Legacy Mac builds.** Use **Prepare game** when upgrading an older Breath of the Wild build to the bundled engine. Legacy migration requires an engine with a reference shader map for comparison.
 
 ## Installation and validation
 
-Download **LumaNX-0.4.6-arm64.dmg** and verify the SHA-256 shown on the GitHub release. Quit the app and active tasks before replacing the application. The application identifier and existing libraries, saves and settings are retained.
+Download **LumaNX-0.4.7-arm64.dmg** and verify the SHA-256 shown on the GitHub release. Quit the app and active tasks before replacing the application. Prepare games again to apply the new engine to their runtime and shader artifacts.
 
 Requires Apple Silicon and macOS 26+. Packages use **ad-hoc signing** and are distributed without notarization. Game preparation requires full Xcode with Metal. IPA export also requires the iOS platform and XcodeGen.
 
@@ -19,12 +18,11 @@ The release workflow runs Python and Swift regression tests, native controller a
 
 ## 中文说明
 
-- **游戏包准备。** 修复 v0.4.5 中 NSP、XCI、NSZ 和 XCZ 导入后在解包阶段失败的问题。[#56](https://github.com/Xc1Ym/LumaNX/pull/56)
-- **任务结果。** 启动器在判定任务状态前读完工作进程的输出，避免进程退出过快时丢失最终结果。[#58](https://github.com/Xc1Ym/LumaNX/pull/58)
-- **着色器提取。** 校验捕获的 NRO 文件，并在着色器提取时提供给需要用它读取资源归档的游戏。[#53](https://github.com/Xc1Ym/LumaNX/pull/53)
-- **更新内置 nxnative。** 引擎从 `73150dd` 更新至 `80f2749`。升级后请重新准备游戏，以更新运行时和着色器产物。[查看上游提交对比](https://github.com/seedds/nxnative/compare/73150dd93e3d3c8039a83c8ad83f5ceca2db0f05...80f27491457d507be5bbe5a1be8da3a9fb2ddd19)
+- **更新内置 nxnative。** 引擎从 `80f2749` 更新至 `cf43fe4`。同步时为新版 MetalFX 调用补上 SDK 兼容处理。[查看上游提交对比](https://github.com/seedds/nxnative/compare/80f27491457d507be5bbe5a1be8da3a9fb2ddd19...cf43fe45043c0144a7f3650f6d15ebb3934b5d87)
+- **游戏准备。** 如果引擎的已适配 NVN 游戏配置未附带着色器表，启动器会在准备阶段生成并校验，同时安装引擎提供的压缩管线预热清单。
+- **旧版 Mac 构建。** 如果要将已有《旷野之息》构建升级至内置引擎，请使用**准备游戏**重新构建。旧版迁移需要引擎提供可供比对的着色器映射。
 
-下载 **LumaNX-0.4.6-arm64.dmg**，按 GitHub Release 页面给出的 SHA-256 校验，退出应用及任务后替换应用。应用标识、现有游戏库、存档与设置保持兼容。
+下载 **LumaNX-0.4.7-arm64.dmg**，按 GitHub Release 页面给出的 SHA-256 校验，退出应用及任务后替换应用。重新准备游戏后，新的引擎会应用于运行时和着色器产物。
 
 要求 Apple Silicon、macOS 26 及以上。安装包采用临时签名，尚未公证。准备游戏需完整 Xcode 与 Metal，导出 IPA 另需 iOS 平台与 XcodeGen。
 
