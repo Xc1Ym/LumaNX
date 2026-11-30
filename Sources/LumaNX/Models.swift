@@ -48,6 +48,8 @@ struct Game: Codable, Identifiable {
     var archived: Bool?
     var archivePath: String?
     var playingFromNAS: Bool?
+    var sourcesOnNAS: Bool?
+    var localManagedSourceSize: Int64?
     var archiveSize: Int64?
     var restoreSize: Int64?
     var sourceKind: String?
@@ -127,6 +129,7 @@ struct TaskRecord: Codable, Identifiable {
     var importPaths: [String]?
     var nupSelections: [String:[String]]?
     var archiveRoot: String?
+    var includeManagedSources: Bool?
     var backupId: String?
     var releaseId: String?
     var libraryId: String?
@@ -136,6 +139,36 @@ struct TaskRecord: Codable, Identifiable {
     var milestones:[Milestone]?; var milestone:String?; var milestoneStarted:[String:Double]?
     var milestoneCached:[String]?
     var diagnostics: [TaskDiagnostic]?
+    /// Measured NAS transfer speed in bytes per second, smoothed; reset at each stage.
+    var transferRate: Double?
+    var transferSampleAt: Double?
+    var transferSampleDone: Double?
+    static let transferOperations: Set<String> = ["publishNAS","restoreNAS","publishNASSources","archiveGame","restoreGame"]
+    /// Worker stage names (nas_play.py, runtime_archive.py) whose bytes come from, or go to, the NAS.
+    static let readStages: Set<String> = ["Verify playable NAS runtime","Copy playable runtime back to Mac","Verify compressed NAS archive","Restore and verify compiled game locally"]
+    static let writeStages: Set<String> = ["Copy playable runtime to NAS","Compress compiled game to NAS"]
+    var measuresTransfer: Bool { unit == "B" && Self.transferOperations.contains(operation) }
+    /// Samples the byte count at most once a second; the speed is a moving average so one slow file does not swing it.
+    mutating func sampleTransfer(now: Double) {
+        guard measuresTransfer, let done, done.isFinite else { return }
+        guard let at = transferSampleAt, let before = transferSampleDone, done >= before else {
+            transferSampleAt = now; transferSampleDone = done; return
+        }
+        let seconds = now - at
+        guard seconds >= 1 else { return }
+        let instant = (done - before) / seconds
+        transferRate = transferRate.map { 0.7 * $0 + 0.3 * instant } ?? instant
+        transferSampleAt = now; transferSampleDone = done
+    }
+    mutating func resetTransfer() { transferRate = nil; transferSampleAt = nil; transferSampleDone = nil }
+    /// For example "Write 34 MB/s" (decimal megabytes, as Finder shows sizes).
+    var transferRateText: String? {
+        guard measuresTransfer, let rate = transferRate, rate.isFinite, rate > 0 else { return nil }
+        let megabytes = rate / 1_000_000
+        let amount = megabytes < 10 ? String(format: "%.1f", megabytes) : String(format: "%.0f", megabytes)
+        let direction = stage.map { Self.readStages.contains($0) ? L("读取") : Self.writeStages.contains($0) ? L("写入") : L("传输") } ?? L("传输")
+        return "\(direction) \(amount) MB/s"
+    }
     var hasWarnings: Bool { diagnostics?.contains(where:\.isWarning) == true }
     var progressFraction: Double? {
         guard let done,let total,done.isFinite,total.isFinite,total>0 else {return nil}
@@ -152,7 +185,7 @@ struct TaskRecord: Codable, Identifiable {
             if network == "nextendo" { return L("准备 Nextendo 联机") }
             if combinedRebuild == true { return L("重新准备离线版本") }
         }
-        return ["restoreNAS":L("移回此 Mac"),"publishNAS":L("移至 NAS 并直接游玩"),"scanImport":L("扫描游戏文件"),"compressAssets":L("压缩游戏资源"),"uncompressAssets":L("使用未压缩资源"),"archiveGame":L("归档到 NAS"),"restoreGame":L("恢复到本地"),"backupSave":L("备份存档"),"restoreSave":L("恢复存档"),"activateRelease":L("切换运行版本"),"listRecovery":L("读取存档备份与运行版本"),"convertFiles":L("文件转换"),"conversionKeys":L("导入转换密钥"),"catalog":L("读取游戏库"),"saveInput":L("保存映射"),"worker":L("本地任务"),"setup":L("创建游戏库"),"clean":L("清理游戏文件"),"remove":L("移出游戏库"),"diagnostics":L("导出诊断"),"exportIPA":L("生成 IPA"),"prepareEngine":L("准备引擎工具"),"import":L("导入游戏"),"build":L("准备游戏"),"migrate":L("迁移构建"),"launch":L("运行游戏"),"keys":L("导入密钥"),"preflight":L("环境检查"),"installMetal":L("安装 Metal 编译组件"),"uninstallMetal":L("卸载 Metal 编译组件")][operation] ?? operation
+        return ["publishNASSources":L("将托管源文件移至 NAS"),"restoreNAS":L("移回此 Mac"),"publishNAS":L("移至 NAS 并直接游玩"),"scanImport":L("扫描游戏文件"),"compressAssets":L("压缩游戏资源"),"uncompressAssets":L("使用未压缩资源"),"archiveGame":L("归档到 NAS"),"restoreGame":L("恢复到本地"),"backupSave":L("备份存档"),"restoreSave":L("恢复存档"),"activateRelease":L("切换运行版本"),"listRecovery":L("读取存档备份与运行版本"),"convertFiles":L("文件转换"),"conversionKeys":L("导入转换密钥"),"catalog":L("读取游戏库"),"saveInput":L("保存映射"),"worker":L("本地任务"),"setup":L("创建游戏库"),"clean":L("清理游戏文件"),"remove":L("移出游戏库"),"diagnostics":L("导出诊断"),"exportIPA":L("生成 IPA"),"prepareEngine":L("准备引擎工具"),"import":L("导入游戏"),"build":L("准备游戏"),"migrate":L("迁移构建"),"launch":L("运行游戏"),"keys":L("导入密钥"),"preflight":L("环境检查"),"installMetal":L("安装 Metal 编译组件"),"uninstallMetal":L("卸载 Metal 编译组件")][operation] ?? operation
     }
 }
 struct ToolCheck: Decodable, Identifiable {
