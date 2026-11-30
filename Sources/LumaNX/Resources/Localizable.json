@@ -4040,6 +4040,22 @@
     "en": "Nextendo online (experimental)"
   },
   {
+    "source": "高级登录设置",
+    "en": "Advanced sign-in settings"
+  },
+  {
+    "source": "使用 LumaNX 客户端 ID",
+    "en": "Using the LumaNX client ID"
+  },
+  {
+    "source": "使用默认值",
+    "en": "Use default"
+  },
+  {
+    "source": "留空可使用 LumaNX 客户端 ID。更改将在下次登录时生效。",
+    "en": "Leave blank to use the LumaNX client ID. Changes apply the next time you sign in."
+  },
+  {
     "source": "客户端 ID（nxc_…）",
     "en": "Client ID (nxc_…)"
   },

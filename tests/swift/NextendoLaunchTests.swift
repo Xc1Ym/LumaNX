@@ -10,6 +10,20 @@ import XCTest
         func remove() throws { XCTFail("Launch must not remove this fixture's credential") }
     }
 
+    func testSignInUsesBundledClientIDWithoutAnOverride() {
+        let bundled = NextendoModel.defaultClientID
+        XCTAssertTrue(NextendoModel.validClientID(bundled))
+        for override in [nil, "", " \n\t"] as [String?] {
+            XCTAssertEqual(NextendoModel.effectiveClientID(override: override), bundled)
+        }
+    }
+
+    func testSignInUsesTheStoredOverrideAndValidatesIt() {
+        XCTAssertEqual(NextendoModel.effectiveClientID(override: "  nxc_custom_dev  "), "nxc_custom_dev")
+        let invalid = NextendoModel.effectiveClientID(override: "invalid")
+        XCTAssertFalse(NextendoModel.validClientID(invalid))
+    }
+
     func testLaunchAutomaticallyUsesNextendoWhenSignedInAndOnlineReady() async throws {
         try await checkLaunch(signedIn:true,onlineReady:true,expectedOnline:true)
     }

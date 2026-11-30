@@ -3,8 +3,9 @@ import NextendoCore
 import SwiftUI
 
 /// Account state for optional Nextendo play. Tokens stay inside NextendoCore's
-/// Keychain store; only the public client ID is kept in preferences.
+/// Keychain store. Preferences can override the bundled public client ID.
 @MainActor final class NextendoModel: ObservableObject {
+    nonisolated static let defaultClientID = "nxc_KXFe9WpnaNy-"
     static let scopes = ["identity", "friends", "game.matchmaking", "presence", "nextrupees.user"]
     /// Access tokens last an hour; renew before a launch unless 50 minutes remain.
     static let launchAccessLifetime: TimeInterval = 50 * 60
@@ -20,7 +21,11 @@ import SwiftUI
     init(service: NextendoAccountService = NextendoAccountService(), open: @escaping (URL) -> Bool = { NSWorkspace.shared.open($0) }) {
         self.service = service; self.open = open
     }
-    static func validClientID(_ id: String) -> Bool {
+    nonisolated static func effectiveClientID(override: String?) -> String {
+        let id = override?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return id.isEmpty ? defaultClientID : id
+    }
+    nonisolated static func validClientID(_ id: String) -> Bool {
         id.range(of: "^nxc_[A-Za-z0-9_-]{3,128}$", options: .regularExpression) != nil
     }
     @discardableResult
@@ -93,9 +98,9 @@ import SwiftUI
             message = nil
         } catch { message = Self.describe(error) }
     }
-    func signIn(clientID: String) {
+    func signIn(clientIDOverride: String?) {
         guard !busy else { return }
-        let id = clientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let id = Self.effectiveClientID(override: clientIDOverride)
         guard Self.validClientID(id) else { message = "请输入在 Nextendo 开发者页面注册的客户端 ID（以 nxc_ 开头）。"; return }
         busy = true; signingIn = true; message = nil
         task = Task {
@@ -223,16 +228,32 @@ struct NextendoPanel: View {
     var body: some View {
         GlassPanel(title: "Nextendo 联机（实验性）", symbol: "network") {
             HStack {
-                TextField(L("客户端 ID（nxc_…）"), text: Binding(get: { store.preferences.nextendoClientID ?? "" }, set: { store.preferences.nextendoClientID = $0; store.savePreferences() }))
-                    .textFieldStyle(.roundedBorder).disabled(model.busy)
                 if model.signingIn { Button(L("取消登录"), action: model.cancel) }
-                else if model.account == nil { Button(L("登录 Nextendo")) { model.signIn(clientID: store.preferences.nextendoClientID ?? "") }.disabled(model.busy) }
+                else if model.account == nil { Button(L("登录 Nextendo")) { model.signIn(clientIDOverride: store.preferences.nextendoClientID) }.disabled(model.busy) }
                 else { Button(L("退出 Nextendo")) { Task { await model.signOut() } }.disabled(model.busy) }
             }.controlSize(.small)
             if let account = model.account {
                 Label(account.identity?.username ?? "Nextendo", systemImage: account.hasNEXCredential ? "checkmark.circle" : "exclamationmark.triangle").font(.caption)
             }
             if let message = model.message { Text(L(message)).font(.caption).foregroundStyle(.orange) }
+            DisclosureGroup(L("高级登录设置")) {
+                HStack {
+                    TextField(L("客户端 ID（nxc_…）"), text: Binding(
+                        get: { store.preferences.nextendoClientID ?? "" },
+                        set: { value in
+                            store.preferences.nextendoClientID = value.isEmpty ? nil : value
+                            store.savePreferences()
+                        }
+                    ), prompt: Text(L("使用 LumaNX 客户端 ID")))
+                    .textFieldStyle(.roundedBorder)
+                    Button(L("使用默认值")) {
+                        store.preferences.nextendoClientID = nil
+                        store.savePreferences()
+                    }.disabled(store.preferences.nextendoClientID == nil)
+                }
+                Text(L("留空可使用 LumaNX 客户端 ID。更改将在下次登录时生效。"))
+                    .font(.caption).foregroundStyle(.secondary)
+            }.controlSize(.small).disabled(model.busy)
             Divider()
             HStack {
                 Image(systemName: "folder").foregroundStyle(WorkspacePalette.accent)
