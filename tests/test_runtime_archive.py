@@ -43,9 +43,9 @@ class RuntimeArchiveTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):return fn(*args)
     def saved(self):return (self.library/'saves'/GAME/'save.dat').read_bytes()
 
-    def test_publish_nas_launch_uses_remote_assets_and_local_host_and_saves(self):
-        import build
+    def test_publish_nas_launch_uses_verified_local_code_and_remote_assets(self):
         import nas_play
+        import performance
         self.archive.mkdir()
         published = self.quiet(nas_play.publish, self.c)
         remote = Path(published['path'])
@@ -53,17 +53,27 @@ class RuntimeArchiveTests(unittest.TestCase):
         self.assertEqual(self.saved(), b'keep my save')
         self.assertTrue((remote / 'romfs/assets').is_file())
         self.assertFalse((remote / 'runtime.zip').exists())
+        (remote / 'modules/main.patched.bin').write_bytes(b'replaced! module')
+        (remote / 'dmhost').write_bytes(b'replaced! host')
+        self.c.r['recordPerformance'] = True
         captured = {}
 
         def run(args, log, env, **kwargs):
             captured.update(host=args[0], modules=args[1], env=env)
 
         with patch('toolchain.require_launch_environment'), patch.object(self.c, 'run', side_effect=run):
-            self.quiet(build.launch, self.c)
-        self.assertTrue(captured['host'].is_relative_to(self.local.resolve()))
-        self.assertEqual(captured['modules'], remote / 'modules')
+            result = self.quiet(performance.launch, self.c)
+        self.assertTrue(captured['host'].is_relative_to(self.c.private))
+        self.assertEqual(captured['host'].read_bytes(), b'synthetic host')
+        self.assertEqual(captured['modules'], captured['host'].parent / 'modules')
+        self.assertEqual((captured['modules'] / 'main.patched.bin').read_bytes(), b'synthetic module')
+        self.assertEqual((captured['modules'] / 'main.fixups.tsv').read_bytes(), b'synthetic module')
         self.assertEqual(captured['env']['DM_ROMFS'], str(remote / 'romfs'))
         self.assertEqual(captured['env']['DM_SAVE'], str(self.library.resolve() / 'saves' / GAME))
+        self.assertEqual(captured['env']['DM_MSL_DIR'], str(remote / 'shaders'))
+        report = json.loads((Path(result['performanceSession']) / 'session.json').read_text())
+        self.assertEqual(report['gameVersion'], 'v458752')
+        self.assertEqual(report['assetLocation'], str(remote / 'romfs'))
         remote.rename(remote.with_name('offline'))
         with self.assertRaisesRegex(Failure, 'offline'):
             nas_play.launch_paths(self.c, self.c.game(), self.local / 'current')
@@ -71,7 +81,71 @@ class RuntimeArchiveTests(unittest.TestCase):
         new_release.mkdir()
         current = self.local / 'current'
         current.symlink_to(new_release.relative_to(self.local), target_is_directory=True)
-        self.assertEqual(nas_play.launch_paths(self.c, self.c.game(), current), (current, current / 'dmhost'))
+        self.assertEqual(nas_play.launch_paths(self.c, self.c.game(), current),
+                         (current, current / 'dmhost', current / 'modules'))
+
+    def test_legacy_nas_launch_stages_modules_only_after_verification(self):
+        import build
+        import nas_play
+        from incremental import runtime_inventory
+
+        manifest_path = self.runtime / 'manifest.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest['artifacts'] = runtime_inventory(self.c, self.runtime)
+        atomic(manifest_path, manifest)
+        self.archive.mkdir()
+        remote = Path(self.quiet(nas_play.publish, self.c)['path'])
+        code = self.c.private / 'nas-code' / GAME / remote.name
+        old_code = self.local / 'nas-hosts' / remote.name
+        old_code.mkdir(parents=True)
+        (code / 'dmhost').rename(old_code / 'dmhost')
+        code.rename(self.root / 'unused-code')
+        fixups = remote / 'modules/main.fixups.tsv'
+        fixups.write_bytes(b'replaced! module')
+        with patch('toolchain.require_launch_environment'), patch.object(self.c, 'run') as run:
+            with self.assertRaisesRegex(Failure, 'game code could not be verified'):
+                self.quiet(build.launch, self.c)
+            run.assert_not_called()
+            self.assertFalse(code.exists())
+            fixups.write_bytes(b'synthetic module')
+            self.quiet(build.launch, self.c)
+            self.assertEqual(run.call_args.args[0], [code / 'dmhost', code / 'modules'])
+            self.assertEqual((code / 'modules/main.fixups.tsv').read_bytes(), b'synthetic module')
+            self.assertFalse((code / 'romfs').exists())
+            self.assertFalse((code / 'shaders').exists())
+
+    def test_nas_launch_refuses_modified_local_code(self):
+        import build
+        import nas_play
+
+        self.archive.mkdir()
+        remote = Path(self.quiet(nas_play.publish, self.c)['path'])
+        code = self.c.private / 'nas-code' / GAME / remote.name
+        for relative in ['dmhost', 'modules/main.gates.tsv']:
+            with self.subTest(file=relative):
+                path = code / relative
+                original = path.read_bytes()
+                path.write_bytes(b'X' * len(original))
+                with patch('toolchain.require_launch_environment'), patch.object(self.c, 'run') as run:
+                    with self.assertRaisesRegex(Failure, 'game code could not be verified'):
+                        self.quiet(build.launch, self.c)
+                    run.assert_not_called()
+                path.write_bytes(original)
+
+    def test_nas_publish_refuses_executable_bytes_that_disagree_with_manifest(self):
+        import nas_play
+        from incremental import runtime_inventory
+
+        manifest_path = self.runtime / 'manifest.json'
+        manifest = json.loads(manifest_path.read_text())
+        manifest['artifacts'] = runtime_inventory(self.c, self.runtime)
+        atomic(manifest_path, manifest)
+        (self.runtime / 'modules/main.patched.bin').write_bytes(b'replaced! module')
+        self.archive.mkdir()
+        with self.assertRaisesRegex(Failure, 'game code could not be verified'):
+            self.quiet(nas_play.publish, self.c)
+        self.assertTrue((self.local / 'current').is_symlink())
+        self.assertNotIn('nasRuntime', self.c.game())
 
     def test_failed_nas_publish_retains_active_game(self):
         import nas_play

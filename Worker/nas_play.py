@@ -3,14 +3,123 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shutil
+import stat
 import tempfile
 import uuid
 
-from core import Failure, atomic, clone, contained, read
+from core import Failure, atomic, clone, contained, digest, read
 from recovery import game_root, inventory
 from runtime_archive import _copy, _space
 
+
+CODE_ERROR = 'The local NAS game code could not be verified. Publish the runtime again from a trusted local build.'
+
+
+def published_inventory(entry, data, manifest):
+    """Use the manifest pinned in the catalog, or its locally recorded legacy inventory."""
+    try:
+        if artifacts := manifest.get('artifacts'):
+            expected = {
+                'directories': artifacts['directories'],
+                'files': {name: {'size': pair[0], 'sha256': pair[1]}
+                          for name, pair in artifacts['files'].items()},
+            }
+            expected['files']['manifest.json'] = {'size': len(data), 'sha256': entry['manifestHash']}
+        else:
+            expected = entry['artifactInventory']
+        files, directories = expected['files'], expected['directories']
+        if not isinstance(files, dict) or not isinstance(directories, list):
+            raise ValueError()
+        for name in [*directories, *files]:
+            path = PurePosixPath(name)
+            if not name or name == '.' or path.is_absolute() or '..' in path.parts or path.as_posix() != name:
+                raise ValueError()
+        return expected
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as error:
+        raise Failure('The playable NAS runtime has no valid verified file inventory.') from error
+
+
+def module_inventory(expected):
+    # Fixup, gate and auxiliary files are part of the code input too.
+    prefix = 'modules/'
+    files = {name[len(prefix):]: item for name, item in expected['files'].items() if name.startswith(prefix)}
+    directories = sorted(name[len(prefix):] for name in expected['directories'] if name.startswith(prefix))
+    if 'modules' not in expected['directories'] or 'main.patched.bin' not in files or 'dmhost' not in expected['files']:
+        raise Failure(CODE_ERROR)
+    return {'files': files, 'directories': directories}
+
+
+def verify_host(c, host, expected):
+    try:
+        mode = host.lstat().st_mode
+        if (not stat.S_ISREG(mode) or not os.access(host, os.X_OK)
+                or host.stat().st_size != expected['size']
+                or digest(host, lambda *_: c.check()) != expected['sha256']):
+            raise Failure(CODE_ERROR)
+    except OSError as error:
+        raise Failure(CODE_ERROR) from error
+
+
+def verify_modules(c, modules, expected):
+    try:
+        actual = inventory(c, modules, lambda *_: c.check())
+    except (Failure, OSError) as error:
+        raise Failure(CODE_ERROR) from error
+    if actual != expected:
+        raise Failure(CODE_ERROR)
+
+
+def copy_modules(c, source, destination, expected):
+    """Validate the staged copy before the host can see its final path."""
+    _space(destination.parent, expected)
+    try:
+        if source.is_symlink() or not source.is_dir():
+            raise Failure(CODE_ERROR)
+        for name in expected['directories']:
+            path = source / name
+            if path.is_symlink() or not path.is_dir():
+                raise Failure(CODE_ERROR)
+        for name, item in expected['files'].items():
+            path = source / name
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size != item['size']:
+                raise Failure(CODE_ERROR)
+        _copy(c, source, destination, expected)
+    except (Failure, OSError) as error:
+        raise Failure(CODE_ERROR) from error
+    verify_modules(c, destination, expected)
+
+
+def local_code(c, game_id, identifier):
+    # Use the app's local data directory even if the selected library is on SMB.
+    root = c.private / 'nas-code'
+    game = root / game_id
+    code = game / identifier
+    if any(path.is_symlink() for path in (root, game, code)):
+        raise Failure(CODE_ERROR)
+    return code
+
+
+def install_code(c, code, host_source, modules_source, expected_host, expected_modules):
+    code.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with tempfile.TemporaryDirectory(prefix='.code-', dir=code.parent) as scratch:
+        stage = Path(scratch) / 'runtime'
+        stage.mkdir(mode=0o700)
+        host = stage / 'dmhost'
+        try:
+            info = host_source.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_size != expected_host['size']:
+                raise Failure(CODE_ERROR)
+            clone(host_source, host, lambda *_: c.check())
+            host.chmod(0o755)
+        except OSError as error:
+            raise Failure(CODE_ERROR) from error
+        verify_host(c, host, expected_host)
+        copy_modules(c, modules_source, stage / 'modules', expected_modules)
+        c.check()
+        stage.rename(code)
 
 
 def inventory_progress(c, expected=None, offset=0):
@@ -58,13 +167,24 @@ def publish(c):
             raise Failure('The NAS game folder must not be a symbolic link.')
         destination.mkdir(exist_ok=True)
         remote = destination / identifier
-        hosts = local / 'nas-hosts'
-        if hosts.is_symlink():
-            raise Failure('The local NAS host folder must not be a symbolic link.')
-        hosts.mkdir(exist_ok=True)
-        host = hosts / identifier / 'dmhost'
+        code = local_code(c, game['id'], identifier)
         c.begin('Inspect local runtime for NAS play', 1, 4)
         expected = inventory(c, source, inventory_progress(c))
+        data = (source / 'manifest.json').read_bytes()
+        manifest_hash = expected['files']['manifest.json']['sha256']
+        if hashlib.sha256(data).hexdigest() != manifest_hash:
+            raise Failure('Runtime verification failed. The local runtime was kept.')
+        manifest = json.loads(data)
+        entry = dict(id=identifier, path=str(remote), manifestHash=manifest_hash,
+                     version=manifest['version'], assetCompression=bool(manifest.get('assetCompression')),
+                     inputConfig=manifest.get('inputConfig', True))
+        if not manifest.get('artifacts'):
+            entry['artifactInventory'] = expected
+        published = published_inventory(entry, data, manifest)
+        modules = module_inventory(published)
+        if (published['files']['dmhost'] != expected['files']['dmhost']
+                or modules != module_inventory(expected)):
+            raise Failure(CODE_ERROR)
         _space(destination, expected)
         with tempfile.TemporaryDirectory(prefix='.publishing-', dir=destination) as scratch:
             staging = Path(scratch) / 'runtime'
@@ -75,19 +195,9 @@ def publish(c):
             if (inventory(c, staging, inventory_progress(c, expected)) != expected
                     or inventory(c, source, inventory_progress(c, expected, offset=size)) != expected):
                 raise Failure('Runtime verification failed. The local runtime was kept.')
-            # We validated the source and verified the destination byte for byte.
-            host.parent.mkdir()
-            clone(source / 'dmhost', host)
-            host.chmod(0o755)
-            c.check()
+            install_code(c, code, source / 'dmhost', source / 'modules', published['files']['dmhost'], modules)
             staging.rename(remote)
 
-        manifest = read(source / 'manifest.json')
-        entry = dict(id=identifier, path=str(remote), manifestHash=expected['files']['manifest.json']['sha256'],
-                     version=manifest['version'], assetCompression=bool(manifest.get('assetCompression')),
-                     inputConfig=manifest.get('inputConfig', True))
-        if not manifest.get('artifacts'):
-            entry['artifactInventory'] = expected
         entry.update({key: manifest[key] for key in ('internalVersion', 'retailVersion', 'retailVersionSource') if key in manifest})
         catalog = c.catalog()
         next(item for item in catalog['games'] if item['id'] == game['id'])['nasRuntime'] = entry
@@ -103,19 +213,38 @@ def publish(c):
 
 
 def launch_paths(c, game, current):
-    """Prefer a new local build. A published game uses its local host on launch."""
+    """Return the asset root, host and module directory for a launch."""
     if current.exists() or not game.get('nasRuntime'):
-        return current, current / 'dmhost'
+        return current, current / 'dmhost', current / 'modules'
     entry = game['nasRuntime']
-    remote, _, _ = authenticated_runtime(entry)
-    if not (remote / 'modules').is_dir() or not (remote / 'shaders').is_dir() or not (
+    remote, data, manifest = authenticated_runtime(entry)
+    if manifest.get('gameId') != game['id']:
+        raise Failure('The playable NAS runtime belongs to another game.')
+    if not (remote / 'shaders').is_dir() or not (
         (remote / 'romfs.img').is_file() or (remote / 'romfs').is_dir()
     ):
         raise Failure('The playable NAS runtime is incomplete. Publish the runtime again.')
-    host = contained(current.parent / 'nas-hosts', current.parent / 'nas-hosts' / entry['id'] / 'dmhost')
-    if not host.is_file():
-        raise Failure('The local NAS game host is missing. Publish the runtime again.')
-    return remote, host
+    identifier = entry.get('id')
+    if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{32}', identifier):
+        raise Failure(CODE_ERROR)
+    local = game_root(c, 'games', game['id'])
+    code = local_code(c, game['id'], identifier)
+    host, modules = code / 'dmhost', code / 'modules'
+    expected = published_inventory(entry, data, manifest)
+    expected_modules = module_inventory(expected)
+    if not code.exists():
+        # Older publications kept only dmhost beside the runtime registration.
+        old_hosts = local / 'nas-hosts'
+        old_code = old_hosts / identifier
+        old_host = old_code / 'dmhost'
+        host_source = remote / 'dmhost'
+        if not old_hosts.is_symlink() and not old_code.is_symlink() and old_host.is_file():
+            host_source = old_host
+        install_code(c, code, host_source, remote / 'modules', expected['files']['dmhost'], expected_modules)
+    else:
+        verify_host(c, host, expected['files']['dmhost'])
+        verify_modules(c, modules, expected_modules)
+    return remote, host, modules
 
 
 def authenticated_runtime(entry):
@@ -145,21 +274,7 @@ def restore_local(c):
         source, data, manifest = authenticated_runtime(entry)
         if manifest.get('gameId') != game['id']:
             raise Failure('The playable NAS runtime belongs to another game.')
-        artifacts = manifest.get('artifacts')
-        if artifacts:
-            expected = {
-                'directories': artifacts['directories'],
-                'files': {name: {'size': pair[0], 'sha256': pair[1]} for name, pair in artifacts['files'].items()}
-            }
-            expected['files']['manifest.json'] = {'size': len(data), 'sha256': entry['manifestHash']}
-        elif entry.get('artifactInventory'):
-            expected = entry['artifactInventory']
-        else:
-            raise Failure('The playable NAS runtime has no verified file inventory.')
-        for name in [*expected['directories'], *expected['files']]:
-            path = PurePosixPath(name)
-            if not name or name == '.' or path.is_absolute() or '..' in path.parts or path.as_posix() != name:
-                raise Failure('The playable NAS runtime inventory is invalid.')
+        expected = published_inventory(entry, data, manifest)
         for directory in expected['directories']:
             if (source / directory).is_symlink():
                 raise Failure('The playable NAS runtime inventory is invalid.')
