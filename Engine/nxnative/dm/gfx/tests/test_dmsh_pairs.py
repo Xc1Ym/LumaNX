@@ -85,6 +85,10 @@ class Pairing(unittest.TestCase):
 
     def test_split_fallback_union_and_defaults(self):
         self.assertEqual(self.ns['PAIRS'], {'v': {'f0', 'f1', 'f6'}})
+        # Padding readers must still include # cover rows even though pso_offline/pso_prebuild skip them.
+        self.g.table('shader_pairs.tsv').write_text('# kind: evidence\nv\tf0\n# cover: single-stage padding pairs\nv\tf6\n')
+        self.assertEqual(self.ns['load_pairs'](self.g, self.package), {'v': {'f0', 'f1', 'f6'}})
+        self.assertEqual(pso_offline.read_pairs(self.g.table('shader_pairs.tsv').read_bytes()), [('v', 'f0')])
         src, pad = self.ns['vs_pad']('v', VS)
         self.assertEqual(pad, [1, 6])
         for loc in pad:
@@ -121,6 +125,12 @@ class Pairing(unittest.TestCase):
         self.assertNotEqual(recorded, before)
         manifest.write_text('G\t1111111111111111\t2222222222222222\nS\tv_b\t0\nR\t00ff\n')   # order and other rows do not count
         self.assertEqual(dmsh_chain.inputs(self.g), recorded)
+        import gzip
+        gz = self.g.table('pso_manifest.tsv.gz')
+        gz.write_bytes(gzip.compress(manifest.read_bytes(), compresslevel=6, mtime=0))
+        manifest.unlink()
+        self.assertEqual(dmsh_chain.mesh_pairs(self.g), {('1111111111111111', '2222222222222222'), ('3333333333333333', '2222222222222222')})
+        self.assertEqual(dmsh_chain.inputs(self.g), recorded)   # compressed manifest produces identical profile input digest
 
     def test_mesh_pairs_from_the_split_geometry_pairs(self):   # every vertex / geometry pair of a variation (geo_pairs.tsv): the profile's, else the split's copy beside the package
         split_copy = self.package.parent / 'geo_pairs.tsv'

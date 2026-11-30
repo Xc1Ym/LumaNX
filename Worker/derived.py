@@ -74,6 +74,16 @@ def detect_sources(up,repo,selected,gp):
     return up.pg.build_sources(selected/'ExeFS',romfs_source(selected),gp.words('modules'))
 
 
+def registered_shader_profile(up, root, repo, env, gp, selected):
+    """Give registered builds a writable profile for generated shader tables."""
+    folder = root/'registered-shaders'/gp.id
+    if getattr(up, 'nacp', None) is None:
+        up.nacp = module(repo/'dm/tools/nacp.py', 'lumanx_nacp')
+    up.derive_profile(gp, folder, gp.get('package'), selected, gp.words('modules'), shader_only=True)
+    env.update(DM_GAMES_DIR=str(folder.parent), DM_GAMES_FIRST='1')
+    return type(gp)(folder)
+
+
 def oodle_decoder(up,repo,root,env,gp,patched,sources):
     if not any(sources.get(key,(False,))[0] for key in ('oodle_packs','ue_legacy')): return None
     return lambda:{'DM_OODLE_HOST':str(up.build_mac_host(repo,root/'tools/dmhost',env,root/'logs',gp)),

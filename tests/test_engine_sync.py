@@ -173,7 +173,7 @@ class EngineSyncTests(unittest.TestCase):
                     input=source,text=True,capture_output=True)
                 self.assertEqual(result.returncode,0,result.stderr)
 
-    def metalfx_source(self, deferred=False, reactive=False):
+    def metalfx_source(self, deferred=False, reactive=False, staged=False):
         base='a.base' if deferred else 'c->base'
         indent='        ' if deferred else '    '
         assignments='\n'.join(f'{indent}    sc.{name} = (NSUInteger){base}[{kind}][{axis}];'
@@ -185,15 +185,20 @@ class EngineSyncTests(unittest.TestCase):
             for axis,name in enumerate(['outputOffsetX','outputOffsetY']))
         path=self.source/'dm/gfx/nvn/nvn_mtl.m';path.parent.mkdir(parents=True,exist_ok=True)
         available='if (@available(macOS 27.0, iOS 27.0, *)) {'
-        warning='if (c->base[DLSS_COLOR][0] || c->base[DLSS_OUTPUT][1]) {\n        MLOG("nonzero origin");\n    }\n'
+        warning_base='a.base' if staged else 'c->base'
+        warning=f'if ({warning_base}[DLSS_COLOR][0] || {warning_base}[DLSS_OUTPUT][1]) {{\n        MLOG("nonzero origin");\n    }}\n'
         block=indent+available+'   // SDK 27 offsets\n'+assignments+'\n'+indent+'}'
         availability='if (@available(macOS 27.0, iOS 27.0, *))'
         usage=('    if (bias) {\n        MTLTextureUsage u;\n        '+availability+' u = sc.reactiveMaskTextureUsage;\n'
                '#pragma clang diagnostic push\n#pragma clang diagnostic ignored "-Wdeprecated-declarations"\n'
                '        else u = sc.reactiveTextureUsage;\n#pragma clang diagnostic pop\n    }\n') if reactive else ''
+        if staged:
+            usage += usage.replace('MTLTextureUsage u;', 'MTLTextureUsage mask_usage = 0;').replace(' u =', ' mask_usage =')
         if deferred:
-            path.write_text(usage+'    '+available+'} else '+warning+
-                            '    const struct C a = *c;\n    void (^encode)(void) = ^{\n'+block+'\n    };\n    encode();\n')
+            capture='    const struct C a = *c;\n'
+            probe='    '+available+'} else '+warning
+            path.write_text(usage+(capture+probe if staged else probe+capture)+
+                            '    void (^encode)(void) = ^{\n'+block+'\n    };\n    encode();\n')
         else:
             path.write_text(usage+block+' else '+warning)
         return path
@@ -203,12 +208,15 @@ class EngineSyncTests(unittest.TestCase):
         self.check_metalfx_compilation(deferred=False,reactive=False)
         self.check_metalfx_compilation(deferred=True,reactive=False)
         self.check_metalfx_compilation(deferred=True,reactive=True)
+        self.check_metalfx_compilation(deferred=True,reactive=True,staged=True)
 
-    def check_metalfx_compilation(self, deferred, reactive):
-        path=self.metalfx_source(deferred,reactive);original=path.read_text();patch_sdk_compatibility(self.source)
+    def check_metalfx_compilation(self, deferred, reactive, staged=False):
+        path=self.metalfx_source(deferred,reactive,staged);original=path.read_text();patch_sdk_compatibility(self.source)
         guarded=path.read_text();patch_sdk_compatibility(self.source)
         self.assertEqual(path.read_text(),guarded)
-        self.assertIn('#endif\n    if (c->base[DLSS_COLOR][0]',guarded)
+        warning_base='a.base' if staged else 'c->base'
+        self.assertIn(f'#endif\n    if ({warning_base}[DLSS_COLOR][0]',guarded)
+        if staged: self.assertEqual(guarded.count('else\n#endif\n#pragma clang diagnostic push'),2)
         self.assertEqual(guarded.count('MLOG("nonzero origin")'),1)
         for target,macro in [('arm64-apple-macos26.0','__MAC_OS_X_VERSION_MAX_ALLOWED'),('arm64-apple-ios26.0','__IPHONE_OS_VERSION_MAX_ALLOWED')]:
             for sdk in (260600,270000):

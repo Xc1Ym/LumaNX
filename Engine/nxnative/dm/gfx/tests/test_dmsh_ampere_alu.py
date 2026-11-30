@@ -41,14 +41,19 @@ class FloatRed(Translated):
 
     def test_storage_add_is_one_native_add(self):
         import dmsh_rewrite
-        code = b''.join(inst(*i) for i in (ULDC_SB0, MOV_R8_UR4, MOV_R9_UR5)) + b''.join(inst(*waiting(i)) for i in (s2r_tid(6), self.RED_E)) + inst(*EXIT)
+        def red_e(off): return (self.RED_E[0], (self.RED_E[1] & ~(0xffffff << 40)) | ((off & 0xffffff) << 40))
+        code = (b''.join(inst(*i) for i in (ULDC_SB0, MOV_R8_UR4, MOV_R9_UR5))
+                + b''.join(inst(*waiting(i)) for i in (s2r_tid(6), red_e(0), red_e(4), red_e(8)))
+                + inst(*EXIT))
         for reduced in (True, False):   # dmsh_build's default (an add) and XLATE_REDUCED=0 (spvFAdd)
             with self.subTest(reduced=reduced):
                 msl = self.translate(code, nvn2_cs=[0, 1, 0, 0x20, 0], reduced=reduced)
                 self.assertIn('cp_s0', msl)   # traced to the storage buffer, not the memory pool table
-                out = dmsh_rewrite.float_add_msl(msl)
+                self.assertRegex(msl, r'\(\*spvDescriptorSet0\.cp_s0\)\._m0\[int\(_\d+\)\]')
+                out = dmsh_rewrite.float_add_msl(dmsh_rewrite.select_guards(msl))
                 self.assertIn('static __attribute__((noinline)) void dm_atomic_add_f32', out)
-                self.assertRegex(out, r'dm_atomic_add_f32\(\(device atomic_float\*\)&\(\*spvDescriptorSet0\.cp_s0\)\._m0\[0\], _\d+\);')
+                for w in (0, 1, 2):
+                    self.assertRegex(out, rf'dm_atomic_add_f32\(\(device atomic_float\*\)&\(\*spvDescriptorSet0\.cp_s0\)\._m0\[{w}\], _\d+\);')
                 self.assertNotIn('atomic_compare_exchange_weak_explicit', out)
 
 
@@ -377,6 +382,35 @@ class CompareFtz(Alu):
     def test_against_zero_flushes_one(self):
         self.assertEqual(self.kept((self.FSETP[0], 0x000000ff1300720b), self.FSEL, srcs=(19, 20)).count(self.FLUSH), 1)
 
+    def test_against_normal_nonzero_const_skips_ftz(self):
+        # FSETP.NEU.FTZ.AND P0, PT, R19, 1.0f, PT (form 4 imm32 = 0x3f800000): every denormal compares identically to 0.0 against 1.0
+        msl = self.kept((self.FSETP[0], 0x3f8000001300780b), self.FSEL, srcs=(19, 20))
+        self.assertNotIn(self.FLUSH, msl)
+        self.assertNotIn('isnan(', msl)
+
+    def test_unordered_compare_avoids_isnan(self):
+        # FSETP.NEU / FSETP.LTU lower to negated ordered comparisons instead of cmp || isnan(a) || isnan(b)
+        self.assertNotIn('isnan(', self.kept(self.FSETP, self.FSEL, srcs=(19, 20)))
+        ltu = ((self.FSETP[0] & ~(0xf << 12)) | (0x9 << 12), self.FSETP[1])
+        self.assertNotIn('isnan(', self.kept(ltu, self.FSEL, srcs=(19, 20)))
+
+
+class FmnmxConstZero(Alu):
+    """FMNMX signed-zero tie-break (<< 1 == 0) is omitted when either operand is a non-zero constant, and kept when both can be zero."""
+    FMNMX_IMM1 = (0x000fe20003800000, 0x3f80000013067809)   # FMNMX R6, R19, 1.0f, PT
+    FMNMX_RZ = (0x000fe20003800000, 0x000000ff13067209)     # FMNMX R6, R19, RZ, PT
+
+    def test_nonzero_const_skips_signed_zero_check(self):
+        msl = self.kept(self.FMNMX_IMM1, srcs=(19,))
+        self.assertIn('min(', msl)
+        self.assertNotIn('<< 1', msl)
+        self.assertNotIn('max(', msl)
+
+    def test_zero_operand_keeps_signed_zero_check(self):
+        msl = self.kept(self.FMNMX_RZ, srcs=(19,))
+        self.assertIn('<< 1', msl)
+        self.assertNotIn('max(', msl)
+
 
 class Vote(Alu):
     """VOTEU (0x886) writes the uniform predicate UPd and leaves the lane predicate of that number alone; VOTE (0x806) writes the lane predicate. nvdisasm reads 0x886 as
@@ -400,6 +434,34 @@ class Vote(Alu):
 
     def test_vote_writes_the_lane_predicate(self):
         self.assertIn('simd_any', self.kept(self.FSETP, self.VOTE, self.MOV_P0, srcs=(6, 19, 20)))
+
+
+class ImadWideCarry(Alu):
+    """The carry out of IMAD.WIDE's 64-bit addition (Pd at 81..84): UIMAD.WIDE (0x0a5) writes the uniform predicate UPd, as it reads its carry in from one, and leaves the lane
+    predicate of that number alone; IMAD.WIDE (0x025) writes the lane predicate. Like VOTEU (class Vote), the uniform form wrote the lane predicate: UPd stayed unwritten and
+    read false. No game met so far uses the uniform form's carry (Hyrule Warriors: Age of Imprisonment and Ocarina of Time have UIMAD.WIDE only with PT there), so the encodings
+    are built from the fields the translator decodes: form 1 (0x2a5 / 0x225), a 24, b 32, c 64 (the pair c, c + 1), carry in off (bit 74 clear, !PT at 87..90)"""
+    R2UR_4 = GlobalMemory.R2UR                           # R2UR UR4, R19: uniform sources the translator cannot fold
+    R2UR_5 = (0x000fe200000e0000, 0x00000000140573c2)    # R2UR UR5, R20
+    UIMAD = (0x000fe20007800004, 0x00000005040672a5)     # UIMAD.WIDE.U32 UR6, UP0, UR4, UR5, UR4 (c = UR5:UR4)
+    IMAD = (0x000fe20007800013, 0x00000014130a7225)      # IMAD.WIDE.U32 R10, P0, R19, R20, R19 (c = R20:R19)
+    FSETP = CompareFtz.FSETP                             # P0 from R19 and R20
+    MOV_P0 = Vote.MOV_P0                                 # @P0 MOV R6, R19: a lane guard
+    UR8_0 = (0x000fe20000000000, 0x0000003f00087c82)     # UMOV UR8, URZ
+    UR8_UP0 = (0x000fe20000000000, 0x0000123400080882)   # @UP0 UMOV UR8, 0x1234: a uniform guard
+    MOV_UR8 = (0x000fe20000000f00, 0x0000000800067c02)   # MOV R6, UR8
+    HIGH = 'mulhi('                                      # the high word of the multiply, which only the carry needs here
+
+    def test_uimad_wide_writes_the_uniform_predicate(self):
+        msl = self.kept(self.R2UR_4, self.R2UR_5, self.UIMAD, self.UR8_0, self.UR8_UP0, self.MOV_UR8, srcs=(19, 20))
+        self.assertIn(self.HIGH, msl)
+        self.assertNotIn('if (false)', msl)   # an unwritten predicate reads false, so the uniform guard never held
+
+    def test_uimad_wide_leaves_the_lane_predicate(self):   # nothing reads UP0: the guard reads the comparison, and the multiply is dead
+        self.assertNotIn(self.HIGH, self.kept(self.FSETP, self.R2UR_4, self.R2UR_5, self.UIMAD, self.MOV_P0, srcs=(6, 19, 20)))
+
+    def test_imad_wide_writes_the_lane_predicate(self):
+        self.assertIn(self.HIGH, self.kept(self.FSETP, self.IMAD, self.MOV_P0, srcs=(6, 19, 20)))
 
 
 class SingleInstructionSemantics(Alu):

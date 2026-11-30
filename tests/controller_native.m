@@ -30,6 +30,14 @@ void dm_audio_suspend(int s) {(void)s;}
 void dm_gfx_suspend(int s) {(void)s;}
 // The input tests never start a game window or drive its frame scheduler.
 void dm_fstep_settle(void) {abort();}
+void mtl_present_edr(float potential, float live) {(void)potential;(void)live;abort();}
+int mtl_link_vrr_120_hz(int hz) {(void)hz;abort();}
+int mtl_hdr_requested(void) {abort();}
+void mtl_hdr_set_requested(int mode) {(void)mode;abort();}
+int mtl_hdr_game_native(void) {abort();}
+int mtl_hdr_mode_shown(int requested, int native) {(void)requested;(void)native;abort();}
+int mtl_hdr_mode_allowed(int mode, int native, int edr) {(void)mode;(void)native;(void)edr;abort();}
+int mtl_hdr_mode_next(int shown, int native, int edr) {(void)shown;(void)native;(void)edr;abort();}
 void dm_haptics_apple_init(void) {}
 void dm_haptics_apple_controller(int p,GCController *c) {(void)p;(void)c;}
 void dm_haptics_apple_shutdown(void) {}
@@ -89,6 +97,11 @@ const char *dm_cheats_skipped_name(int i) {(void)i;abort();}
 const char *dm_cheats_skipped_why(int i) {(void)i;abort();}
 int dm_cheats_nsources(void) {abort();}
 const char *dm_cheats_source(int i) {(void)i;abort();}
+// The input harness also never opens the NFC reader or loads game modules.
+int dm_game_imports(const char *prefix) {(void)prefix;abort();}
+int dm_amiibo_scan(const char *path) {(void)path;abort();}
+void dm_amiibo_remove(void) {abort();}
+int dm_amiibo_name(char *out, size_t cap) {(void)out;(void)cap;abort();}
 // The front end now publishes GameController and passive HID motion to the
 // service layer. Keep those sinks in the harness, like the pad/haptics sinks
 // above; the host's own tests cover sensor fusion and HID packet decoding.
@@ -102,6 +115,10 @@ static unsigned motion_clears[DM_PLAYERS], hid_motion_clears[DM_PLAYERS], joy_mo
 void dm_motion_clear(int p) {assert(p>=0&&p<DM_PLAYERS);motion_clears[p]++;}
 void dm_motion_clear_hid(int p) {assert(p>=0&&p<DM_PLAYERS);hid_motion_clears[p]++;}
 void dm_motion_clear_joy(int p,int side) {assert(p>=0&&p<DM_PLAYERS&&side>=0&&side<2);joy_motion_clears[p][side]++;}
+// Stick motion belongs to the HID service. The input harness never opens the
+// game menu, and the engine's t_hid covers the real setting and sensor output.
+int dm_stick_motion_enabled(void) {abort();}
+void dm_stick_motion_set(int enabled) {(void)enabled;abort();}
 uint64_t now_ns(void) {
     struct timespec t;assert(clock_gettime(CLOCK_MONOTONIC_RAW,&t)==0);
     return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;

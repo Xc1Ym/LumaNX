@@ -18,7 +18,7 @@ A Switch 2 game: v131072, SDK 22.2.0 built for the Switch 2 (`Ounce`), NVN2 API 
 ## Files
 
 - A dump folder holding only `exefs/` and `romfs/`, with no `base/` layout: a RomFS of 28 GB. The NSOs are ZBIC-compressed, so tools that read them need the `zbic` package in the work folder's venv.
-- Shaders: 16,888 in [`shader_map.tsv`](shader_map.tsv), from `Shaders/*.bfsha.zst` and the effect and layout packages.
+- Shaders: 16,888 in `shader_map.tsv`, from `Shaders/*.bfsha.zst` and the effect and layout packages.
 - Movies: 82, AV1 in WebM at 2560x1440 ([AV1 movies through SDK 22's decoder](../../../docs/reference/movies.md#av1-movies-through-sdk-22s-decoder)). A Mac without a hardware AV1 decoder (before M3) decodes them with dav1d.
 
 ## Shaders
@@ -81,3 +81,4 @@ Keyboard in a window: J K U I are A B X Y, WASD the left stick, Shift + arrows t
 - [An SDK 21 Switch 2 game with a 4.5 GB alias region](../../../docs/reference/memory.md#an-sdk-21-switch-2-game-with-a-45-gb-alias-region): SDK 22's node area.
 - The title screen's hand-over to the opening demo finalizes a program its queue still has bound: [Finalized programs leave every queue's bindings](../../../docs/reference/nvn-objects.md#finalized-programs-leave-every-queues-bindings) (resolved).
 - [The late latch locked GPU-heavy 60 fps games to 30 fps](../../../docs/reference/frame-rate.md#the-late-latch-locked-gpu-heavy-60-fps-games-to-30-fps) ([issue #3251](https://github.com/seedds/nxnative/issues/3251); retest on the reporter's M5 Max battle map open).
+- [The thread handle at ThreadLocalRegion+0x110 (SDK 22)](../../../docs/reference/threads.md#the-thread-handle-at-threadlocalregion0x110-sdk-22): instant `ArbitrateLock` `InvalidHandle` (`0xe401`) abort right after `nnMain` (`main+0x22a62f8`, lock word `0x40000051`) when `TLR+0x110` held `thr_t.id` instead of `thr_t.handle`.

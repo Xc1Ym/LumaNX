@@ -1160,6 +1160,10 @@
     "en": "Validate migration source"
   },
   {
+    "source": "当前引擎在准备时生成着色器映射，无法校验旧构建的映射。请使用“准备游戏”重新构建。",
+    "en": "This engine generates shader maps during preparation and cannot verify the map from the old build. Use Prepare game to rebuild."
+  },
+  {
     "source": "迁移来源没有有效的游戏与着色器构建记录。",
     "en": "The migration source has no valid game and shader build record."
   },
