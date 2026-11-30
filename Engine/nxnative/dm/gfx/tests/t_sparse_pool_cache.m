@@ -18,7 +18,7 @@ static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", label); } } while (0)
 static void next_sub(void) { mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); }
 // The pixel at (0, 0) of element `slot` of a resource-ID table, read on the GPU; then the next submission
-static uint32_t gpu_read(id<MTLBuffer> table, unsigned slot) {
+static uint32_t gpu_read_at(uint64_t table_gpu, unsigned slot) {
     static id<MTLComputePipelineState> ps;
     if (!ps) {
         NSError *error = nil;
@@ -33,13 +33,14 @@ static uint32_t gpu_read(id<MTLBuffer> table, unsigned slot) {
     id<MTLBuffer> out = [g_dev newBufferWithBytes:initial length:sizeof initial options:MTLResourceStorageModeShared]; res_add(out);
     MTL4ArgumentTableDescriptor *d = [MTL4ArgumentTableDescriptor new]; d.maxBufferBindCount = 2;
     id<MTL4ArgumentTable> args = rec_table([g_dev newArgumentTableWithDescriptor:d error:nil]);
-    [args setAddress:table.gpuAddress atIndex:0]; [args setAddress:out.gpuAddress atIndex:1];
+    [args setAddress:table_gpu atIndex:0]; [args setAddress:out.gpuAddress atIndex:1];
     id<MTL4ComputeCommandEncoder> enc = enc_c_begin(); [enc setArgumentTable:args]; enc_c_pso(enc, ps);
     enc_c_dispatch(enc, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1)); enc_c_end(enc);
     next_sub();
     CHECK(!mtl_last_commit_error(), "the reader's submission completes");
     return *(uint32_t *)out.contents;
 }
+static uint32_t gpu_read(id<MTLBuffer> table, unsigned slot) { return gpu_read_at(table.gpuAddress, slot); }
 static int map(pool_t *virt, pool_t *phys, uint64_t voff, uint64_t poff, uint64_t size) {
     map_req req = {.phys = (NVNmemoryPool *)phys, .voff = (int64_t)voff, .poff = (int64_t)poff, .size = size};
     return h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)virt, 1, (const NVNmappingRequest *)&req);
@@ -85,6 +86,16 @@ int main(void) { @autoreleasepool {
     CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&virt, (NVNmemoryPoolBuilder *)&pb), "sparse virtual pool");
     CHECK(map(&virt, &phys, 0, 0, 0x4000), "first mapping");
     CHECK(nvn_sparse_pool(&virt), "the pool reads through its page table");
+    const uint64_t virtual_base = (uint64_t)(uintptr_t)virt.vp->base;
+    CHECK(mtl_addr_known(virtual_base, 0x4000), "the new sparse run is immediately visible to a range lookup");
+    pthread_mutex_lock(&g_mu);
+    int run_index = pool_peek(virtual_base);
+    CHECK(run_index >= 0 && !g_pools[run_index].buf, "mapping and probing the sparse run leave its Metal buffer deferred");
+    pthread_mutex_unlock(&g_mu);
+    void *run_buffer = NULL;
+    uint64_t run_offset = UINT64_MAX, run_gpu = 0;
+    CHECK(mtl_gpu_addr(virtual_base, 0x4000, &run_buffer, &run_offset, &run_gpu) &&
+          run_buffer && !run_offset && run_gpu, "the first GPU lookup makes a buffer for the exact range");
     // A 32x32 RGBA8 texture: one 4 KB page at the pool's start
     NVNtextureBuilder tb; NVNtexture tx; h_nvnTextureBuilderSetDefaults(&tb);
     h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D); h_nvnTextureBuilderSetWidth(&tb, 32); h_nvnTextureBuilderSetHeight(&tb, 32);
@@ -96,6 +107,17 @@ int main(void) { @autoreleasepool {
     __unsafe_unretained id<MTLBuffer> table = nil;
     pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
     CHECK(gpu_read(table, 1) == A, "the pool table reads the first mapping's page");
+
+    // The texture uses physical pages [0, 0x4000), regardless of its guest virtual address.
+    mtl_sub_copy((uintptr_t)mem + 0x20000, (uintptr_t)mem + 0x10000, sizeof A);
+    CHECK(!b2b_texture_dep((const tex_t *)&tx), "a copy to unrelated physical pages leaves a sparse upload independent");
+    mtl_sub_copy((uintptr_t)mem + 0x20000, (uintptr_t)mem, sizeof A);
+    CHECK(b2b_texture_dep((const tex_t *)&tx), "a copy to the backing of a sparse upload is a dependency");
+    next_sub();
+    dm_guest_write_prepare(mem, sizeof A);
+    dm_guest_write_prepare(mem + 0x10000, sizeof B);
+    *(uint32_t *)mem = A;
+    *(uint32_t *)(mem + 0x10000) = B;
 
     // Serial changes while a sparse pool exists keep the table: they note no sparse texture
     pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table); id<MTLBuffer> before = table; uint64_t builds = g_stat_pool_builds;
@@ -127,12 +149,12 @@ int main(void) { @autoreleasepool {
     uint32_t *handles = (uint32_t *)(mem + 0x40000); handles[0] = 1; handles[1] = 0;
     S.ubo[0][0] = (p_bind_buf){.addr = (uintptr_t)handles, .size = 8};
     nvn_rbind binding = {.kind = NVN_RB_TEXH, .reg = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
-    htab_gpu(0, &binding, &table);
-    CHECK(gpu_read(table, 0) == B, "the handle table reads the current page");
+    uint64_t hgpu = htab_gpu(0, &binding, &table);
+    CHECK(gpu_read_at(hgpu, 0) == B, "the handle table reads the current page");
     CHECK(map(&virt, &phys, 0, 0x20000, 0x1000), "the texture's page mapped again");
     next_sub();
-    htab_gpu(0, &binding, &table);
-    CHECK(gpu_read(table, 0) == C, "the handle table reads the newly mapped page");
+    hgpu = htab_gpu(0, &binding, &table);
+    CHECK(gpu_read_at(hgpu, 0) == C, "the handle table reads the newly mapped page");
     pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &table);
     CHECK(gpu_read(table, 1) == C, "so does the pool table");
 
