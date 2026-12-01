@@ -866,7 +866,7 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** `hle_hid.c` answers `EnableSixAxisSensorPassthrough` and `IsSixAxisSensorPassthroughEnabled`. The setting is kept per sensor, as the game last set it, with device 2's under device 0 as for its calibration, and a handle that is no npad or names a device past 2 is refused with the SDK's codes. The host's values do not change with it: it has no user calibration to leave out, and the rest offset it takes off a GameController's gyro stays.
 - **Open:** what passthrough leaves out on a console is taken from its name (the user calibration); no game is known to read the difference.
 - **Check:** `t_hid`: off before it is set, then as set; per device; on and off through device 2 read through device 0, and the other way, on a sensor nothing else set; the two invalid handles refused.
-- **Found on:** Nintendo Switch Sports 1.5.0 (`0100D2F00D5C0000`, no profile here), [#3378](https://github.com/seedds/nxnative/issues/3378): it crashed about 2.8 s after boot, before the title screen; the reporter's run with the same two hooks gets past it.
+- **Found on:** [Nintendo Switch Sports](../../dm/games/0100D2F00D5C0000/README.md) 1.5.0 (`0100D2F00D5C0000`), [#3378](https://github.com/seedds/nxnative/issues/3378): it crashed about 2.8 s after boot, before the title screen; the reporter's run with the same two hooks gets past it.
 
 ### `nfp`'s extended application area
 
@@ -1008,6 +1008,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_haptics_apple` covers USB and `"Bluetooth Low Energy"` transports, synthetic/non-gamepad/dead-device skipping, Core Haptics preservation when localities exist, zero probe on connect, exact 5-byte 16-bit LE encoding, steady-state non-resending, 20 ms peak-hold pacing, 3-report BLE stop vs 1-report USB stop, BLE idle-suspend safety zero, gain saturation, `DM_RUMBLE_MIN`, failed nonzero write uncertainty and recovery, stale epochs, enable/disable, sink handover, disconnect cleanup, two pads at once, and `DM_RUMBLE_LOG` tracing; `t_haptics` covers the platform-independent layer.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (v131072), a Stadia Controller rev. A on an M5 MacBook Air (24 GB), macOS 27.0.1 ([PR #1819](https://github.com/seedds/nxnative/pull/1819)): a backport confirmed rumble over both USB and Bluetooth Low Energy, with intermittent continued vibration over Bluetooth until focus changed.
 - **Open:** hardware retest of this revised paced/multi-stop route on a Stadia Controller rev. A over USB and Bluetooth Low Energy (with `DM_RUMBLE_LOG=1` if Bluetooth ever continues vibrating, to separate guest nonzero requests from dropped BLE stops), simultaneous identical controllers (GameController names no HID device, so two connecting together may swap their rumble, as for the DualShock 4), transport failures, and abnormal process termination.
+
+### Amazon Luna controller rumble through its output report
+
+- **Symptom:** on the Mac, an Amazon Luna controller (`0171:0419`) over Bluetooth Low Energy never rumbles; the log says `haptics: player 1 controller Luna Gamepad, localities none, 0 channels`.
+- **Cause:** Apple's `GameController` framework offers no haptic localities for it (`gamecontrollerd` lies outside this repository), so Core Haptics has nothing to drive. Its HID descriptor declares output report `0x03`, the 9-byte PID Set Effect report that Xbox One controllers take over Bluetooth (`03 0F 00 00 <left 0..100> <right 0..100> FF 00 EB`); SDL's Luna driver sends it everywhere except macOS (SDL `2e3b4f3fd7`, `rdar://99265496`) because macOS writes third-party BLE HID output reports as blocking ATT Write Requests (waiting up to the 30 s `RequestTimeout`). Luna firmware `305164020` never answers them, blocking 30 s until `bluetoothd` logs `Timeout waiting for ATT response, forcing a disconnect` and the controller reconnects ~1 s later; firmware `305165720` answers in ~40 ms (42–59 ms average, 170 ms max measured in play).
+- **Fix (resolved):** `erm_hid_route` in `haptics_apple.m` (shared with the 8BitDo and Stadia zero-locality dual-ERM routes above, leaving the DualShock 4 and Pro Controller routes untouched; log line `rumble through the Luna output report 0x03`) matches a controller with zero haptics localities whose `vendorName` contains `Luna` to a free, non-synthetic `0171:0419` gamepad/joystick HID interface via `hid_take`, skipping the connect probe so old firmware cannot block controller attachment for 30 s. Motor levels use the linear `0.85 / 0.15` low/high band split (`erm_mix_f`, `DM_RUMBLE_GAIN`, `DM_RUMBLE_MIN`) scaled to 0–100 (checked on hardware: byte 4 left, byte 5 right, zero report stops both, duration byte does not auto-stop). Output writes for `erm_hid` run off `dm.rumble` on a per-output serial queue (`DmErmHidDev`) while all state stays on `dm.rumble`, so slow BLE round trips or timeouts never stall the game, main-thread focus/controller changes, or other players; peak-hold preserves short pulses arriving mid-write, failed writes mark output uncertain and clear guest state, shutdown waits up to 1 s for queued stops, and `kIOReturnTimeout` closes the handle, logs a `[RED]` message naming the firmware update, and disables the spec for the session so `bluetoothd`'s forced disconnect/reconnect does not loop 30 s timeouts. `DM_RUMBLE_LOG=1` includes per-write duration in milliseconds. Other routes and iOS are unchanged.
+- **Check:** `t_haptics_apple` (including under ThreadSanitizer) covers wrong-PID/non-gamepad/synthetic/refused-open skipping, Core Haptics preservation when localities exist, no connect probe, coexistence beside DualShock 4, exact 9-byte report encoding, unchanged-level deduplication, single BLE stop, `DM_RUMBLE_GAIN` / `DM_RUMBLE_MIN`, sink handover, per-output queue independence across two players, mid-write coalescing and short-pulse peak-hold, mid-write focus suspend and disconnect, and `kIOReturnTimeout` session disablement (including while a disconnect replaces the player slot); `t_haptics` covers the platform-independent layer.
+- **Found on:** [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md) (1.1.0), an Amazon Luna controller over Bluetooth Low Energy on an Apple M1 Pro, macOS 27 ([PR #980](https://github.com/seedds/nxnative/pull/980)): firmware `305165720` felt rumble at 60 fps (p50 16.7 ms, writes 42–59 ms average, 170 ms max), while firmware `305164020` timed out after 30 s.
+- **Open:** hardware retest of this revised `erm_hid_route` form on a Luna controller (firmware `305165720` and `305164020` timeout latch), firmware versions between `305164020` and `305165720`, and simultaneous identical controllers (as for the DualShock 4, GameController names no HID device). iOS is unchanged.
 
 ### Scripted presses on a path of their own
 
@@ -1551,7 +1560,7 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Symptom:** a won Chambara match ends in `nn::diag` abort Result `0xe15`, after `[RED] sf: the game connects to service prepo:u itself`.
 - **Cause:** the SDK's `nn::prepo::GetTransmissionStatus` opens `prepo:u` through `sm`. The host has no play report service process, and `sm` returns ResultNotRegistered.
 - **Fix:** `hle_offline.c` answers success with status 0 (idle). The offline host discards reports, so the upload queue is always empty.
-- **Found on:** Nintendo Switch Sports 1.5.0 (SDK 13.3.4), with a won match replayed after the fix in [PR #2908](https://github.com/seedds/nxnative/pull/2908).
+- **Found on:** [Nintendo Switch Sports](../../dm/games/0100D2F00D5C0000/README.md) 1.5.0 (SDK 13.3.4), with a won match replayed after the fix in [PR #2908](https://github.com/seedds/nxnative/pull/2908).
 
 ### SDK 21 socket initialization and overloads
 
@@ -1918,6 +1927,13 @@ Most service calls can be found before they crash, before the first boot or the 
 ### `ro::ProtectRelro` runs natively
 
 - `nn::ro::ProtectRelro` (called from `main`'s DSO init), a new import of SDK 20, needs nothing: it runs natively on the host's no-op `SetMemoryPermission` / `SetMemoryAttribute`. Found on [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (1.9.0, SDK 20.5.22).
+
+### Runtime linker callback and caller-relative symbol lookup
+
+- **Symptom:** `CRASH sig=11 addr=0 pc=subsdk0+0x149fe0` during `nn::ro::InitializeForRuntime`. The same SDK's native `LookupNextSymbol` also walks the absent runtime-linker lists.
+- **Cause:** Horizon's `rtld+0x888` gives each startup module exporting `g_pLookupGlobalManualFunctionPointer` the address of one process-wide writable callback slot. The SDK writes `LookupGlobalManual` through that pointer. The host replaces `rtld`, so the first implementation of the SDK function dereferenced a null pointer. The SDK looks up a next symbol starting after the module containing its immediate caller and traverses automatic, then manual loads.
+- **Fix:** `loader.c` initializes each writable exported pointer to the shared slot after relocation. `hle_ro.c` recovers the guest caller from the HLE trampoline and queries the host's loaded-module order. A miss returns `0xa16` and leaves the destination untouched.
+- **Found on:** [NBA 2K26](../../dm/games/0100CBF022E18000/README.md), Switch 1.10. The cartridge build carries the same `rtld`, `subsdk0` and `sdk` builds.
 
 ### The SDK rejects a module that `svcQueryMemory` finds
 
