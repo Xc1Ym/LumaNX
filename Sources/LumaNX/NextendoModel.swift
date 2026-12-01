@@ -289,30 +289,38 @@ struct NextendoPanel: View {
     var body: some View {
         GlassPanel(title: "Nextendo 联机（实验性）", symbol: "network") {
             HStack {
+                Label(L("你的 Nextendo 账户"), systemImage:"person.crop.circle")
+                    .font(.subheadline.weight(.medium))
+                Spacer()
                 if model.signingIn { Button(L("取消登录"), action: model.cancel) }
                 else if model.account == nil { Button(L("登录 Nextendo")) { model.signIn(clientIDOverride: store.preferences.nextendoClientID) }.disabled(model.busy) }
                 else { Button(L("退出 Nextendo")) { Task { await model.signOut() } }.disabled(model.busy) }
             }.controlSize(.small)
             if let account = model.account {
-                Label(account.identity?.username ?? "Nextendo", systemImage: account.hasNEXCredential ? "checkmark.circle" : "exclamationmark.triangle").font(.caption)
+                let identity = account.identity?.username.map { String(format:L("已登录为 %@"),$0) } ?? L("已登录 Nextendo")
+                Label(identity, systemImage:account.hasNEXCredential ? "checkmark.circle" : "exclamationmark.triangle")
+                    .font(.caption)
+            } else {
+                Text(L("使用你自己的 Nextendo 账户登录。")).font(.caption).foregroundStyle(.secondary)
             }
             if let message = model.message { Text(L(message)).font(.caption).foregroundStyle(.orange) }
-            DisclosureGroup(L("高级登录设置")) {
+            Divider()
+            DisclosureGroup(L("LumaNX 的 Nextendo 客户端 ID")) {
                 HStack {
-                    TextField(L("客户端 ID（nxc_…）"), text: Binding(
+                    TextField(L("自定义客户端 ID（nxc_…）"), text: Binding(
                         get: { store.preferences.nextendoClientID ?? "" },
                         set: { value in
                             store.preferences.nextendoClientID = value.isEmpty ? nil : value
                             store.savePreferences()
                         }
-                    ), prompt: Text(L("使用 LumaNX 客户端 ID")))
+                    ), prompt: Text(L("正在使用 LumaNX 默认客户端 ID")))
                     .textFieldStyle(.roundedBorder)
-                    Button(L("使用默认值")) {
+                    Button(L("使用 LumaNX 默认值")) {
                         store.preferences.nextendoClientID = nil
                         store.savePreferences()
                     }.disabled(store.preferences.nextendoClientID == nil)
                 }
-                Text(L("留空可使用 LumaNX 客户端 ID。更改将在下次登录时生效。"))
+                Text(L("此公开 ID 向 Nextendo 标识 LumaNX 应用。自定义 ID 将在下次登录时生效。"))
                     .font(.caption).foregroundStyle(.secondary)
             }.controlSize(.small).disabled(model.busy)
             Divider()

@@ -4028,24 +4028,40 @@
     "en": "Nextendo online (experimental)"
   },
   {
-    "source": "高级登录设置",
-    "en": "Advanced sign-in settings"
+    "source": "你的 Nextendo 账户",
+    "en": "Your Nextendo account"
   },
   {
-    "source": "使用 LumaNX 客户端 ID",
-    "en": "Using the LumaNX client ID"
+    "source": "使用你自己的 Nextendo 账户登录。",
+    "en": "Sign in with your own Nextendo account."
   },
   {
-    "source": "使用默认值",
-    "en": "Use default"
+    "source": "已登录为 %@",
+    "en": "Signed in as %@"
   },
   {
-    "source": "留空可使用 LumaNX 客户端 ID。更改将在下次登录时生效。",
-    "en": "Leave blank to use the LumaNX client ID. Changes apply the next time you sign in."
+    "source": "已登录 Nextendo",
+    "en": "Signed in to Nextendo"
   },
   {
-    "source": "客户端 ID（nxc_…）",
-    "en": "Client ID (nxc_…)"
+    "source": "LumaNX 的 Nextendo 客户端 ID",
+    "en": "LumaNX Nextendo Client ID"
+  },
+  {
+    "source": "正在使用 LumaNX 默认客户端 ID",
+    "en": "Using the LumaNX default"
+  },
+  {
+    "source": "使用 LumaNX 默认值",
+    "en": "Use LumaNX default"
+  },
+  {
+    "source": "此公开 ID 向 Nextendo 标识 LumaNX 应用。自定义 ID 将在下次登录时生效。",
+    "en": "This public ID identifies LumaNX to Nextendo. A custom ID takes effect the next time you sign in."
+  },
+  {
+    "source": "自定义客户端 ID（nxc_…）",
+    "en": "Custom Client ID (nxc_…)"
   },
   {
     "source": "取消登录",
