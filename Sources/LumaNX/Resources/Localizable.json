@@ -720,18 +720,6 @@
     "en": "Rebuild Offline Only"
   },
   {
-    "source": "离线版本使用内置 nxnative 引擎。联机版本使用已配置的 Nextendo 引擎。",
-    "en": "The offline build uses the bundled nxnative engine. The online build uses your configured Nextendo engine."
-  },
-  {
-    "source": "无法重新准备离线版本。%@",
-    "en": "Offline rebuild unavailable. %@"
-  },
-  {
-    "source": "无法重新准备联机版本。%@",
-    "en": "Online rebuild unavailable. %@"
-  },
-  {
     "source": "请在设置中完成工具链检查并选择游戏库。",
     "en": "Complete the toolchain check and select a game library in Settings."
   },
@@ -4160,20 +4148,52 @@
     "en": "Checking online preparation requirements…"
   },
   {
-    "source": "已安装版本 %@",
-    "en": "Installed version %@"
-  },
-  {
-    "source": "Nextendo 不支持已安装版本。",
-    "en": "Nextendo does not accept the installed version."
-  },
-  {
-    "source": "待准备版本 %@",
-    "en": "Version to prepare %@"
-  },
-  {
     "source": "准备期间将检查游戏版本。",
     "en": "LumaNX will check the game version during preparation."
+  },
+  {
+    "source": "版本受支持",
+    "en": "Supported"
+  },
+  {
+    "source": "版本不受支持",
+    "en": "Unsupported"
+  },
+  {
+    "source": "Nextendo 待准备版本 %@",
+    "en": "Nextendo target %@"
+  },
+  {
+    "source": "无法离线准备 · %@",
+    "en": "Offline unavailable · %@"
+  },
+  {
+    "source": "无法联机准备 · %@",
+    "en": "Online unavailable · %@"
+  },
+  {
+    "source": "离线使用 nxnative，联机使用 Nextendo。",
+    "en": "Offline uses nxnative. Online uses Nextendo."
+  },
+  {
+    "source": "已有新版 Nextendo 引擎。重新准备联机版本即可使用。",
+    "en": "Rebuild the online version to use the newer Nextendo engine."
+  },
+  {
+    "source": "已安装",
+    "en": "Installed"
+  },
+  {
+    "source": "待准备",
+    "en": "Prepare"
+  },
+  {
+    "source": "准备时检查",
+    "en": "Checked during preparation"
+  },
+  {
+    "source": "NUP 容器将此版本标记为 %@。",
+    "en": "The NUP container labels this version %@."
   },
   {
     "source": "Nextendo 支持的版本 %@",
@@ -4346,10 +4366,6 @@
   {
     "source": "引擎 %@",
     "en": "Engine %@"
-  },
-  {
-    "source": "已有新版 Nextendo 引擎 %@。请使用“重新检查并准备”更新联机版本。",
-    "en": "Nextendo engine %@ is available. Use “Check & prepare again” to update the online build."
   },
   {
     "source": "Nextendo 引擎可更新至 %@",

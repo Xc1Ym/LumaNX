@@ -15,31 +15,78 @@ final class NextendoPreparationTests: XCTestCase {
         return game
     }
 
-    private func catalog(expired: Bool = false) -> NextendoCatalogSnapshot {
+    private func catalog(expired: Bool = false, versions: [String] = ["11.3.0","12.0.0"]) -> NextendoCatalogSnapshot {
         let now = Date()
         let policy = NextendoGamePolicy(titleIDs:[title.lowercased()],name:"Splatoon 3",enabled:true,
                                         protocolName:"npln",requiredCapabilities:["versions.exact.v1"],
-                                        versionPolicy:.exact(["11.3.0","12.0.0"]),recommendedVersion:"12.0.0")
+                                        versionPolicy:.exact(versions),recommendedVersion:versions.last)
         let verified = NextendoVerifiedCatalog(revision:25,issuedAt:now.addingTimeInterval(-60),
                                                expiresAt:now.addingTimeInterval(expired ? -1 : 600),games:[policy])
         return NextendoCatalogSnapshot(catalog:verified,fetchedAt:now,refreshError:nil)
     }
 
     func testUnsupportedInstalledVersionCanPrepareAnAcceptedImportedUpdate() {
-        let status = NextendoPreparationStatus(game:fixture(installed:"11.2.0"),catalog:catalog())
+        var game = fixture(installed:"1.2.0",target:"1.2.1")
+        game.onlineReady = true
+        game.onlineEngineVersion = "1.0.3"
+        let status = NextendoPreparationStatus(game:game,catalog:catalog(versions:["1.2.1","1.2.2"]))
         XCTAssertTrue(status.canPrepare)
-        XCTAssertEqual(status.installedVersion,"11.2.0")
-        XCTAssertEqual(status.targetVersion,"12.0.0")
-        XCTAssertTrue(status.installedVersionNotAccepted)
-        XCTAssertTrue(status.showAcceptedVersions)
-        XCTAssertEqual(status.acceptedVersions,["11.3.0","12.0.0"])
+        XCTAssertEqual(status.engineSummary,"1.0.3")
+        XCTAssertEqual(status.installedVersion,"1.2.0")
+        XCTAssertEqual(status.targetVersion,"1.2.1")
+        XCTAssertEqual(status.installedSupport,.unsupported)
+        XCTAssertEqual(status.targetSupport,.supported)
+        XCTAssertTrue(status.showsTarget)
+        XCTAssertTrue(status.acceptedVersionsHelp.contains("1.2.1, 1.2.2"))
+    }
+
+    func testContainerLabelDoesNotOverrideTheVerifiedRuntimeVersion() {
+        var game = fixture(installed:"1.2.0",target:"1.2.1")
+        game.runtimeVersion = "1.2.1"
+        game.runtimeRetailVersionSource = "container label"
+        let status = NextendoPreparationStatus(game:game,catalog:catalog(versions:["1.2.1"]))
+        XCTAssertEqual(status.installedVersion,"1.2.1")
+        XCTAssertEqual(status.installedSupport,.supported)
+        XCTAssertFalse(status.showsTarget)
+        XCTAssertTrue(status.installedVersionHelp.contains("1.2.0"))
+
+        game.runtimeRetailVersionSource = "control"
+        let control = NextendoPreparationStatus(game:game,catalog:catalog(versions:["1.2.1"]))
+        XCTAssertEqual(control.installedVersion,"1.2.0")
+        XCTAssertEqual(control.installedSupport,.unsupported)
+    }
+
+    func testMatchingSupportedVersionUsesOneRowAndEngineUpdateUsesOneValue() {
+        var game = fixture(installed:"12.0.0",target:"12.0.0")
+        game.onlineReady = true
+        game.onlineEngineVersion = "1.0.3"
+        let current = NextendoPreparationStatus(game:game,catalog:catalog())
+        XCTAssertEqual(current.engineSummary,"1.0.3")
+        XCTAssertEqual(current.installedSupport,.supported)
+        XCTAssertFalse(current.showsTarget)
+
+        game.nextendoEngineUpdate = "1.0.4"
+        let updated = NextendoPreparationStatus(game:game,catalog:catalog())
+        XCTAssertEqual(updated.engineSummary,"1.0.3 → 1.0.4")
+    }
+
+    func testRebuildConfirmationShowsTargetOrBlockersWithoutRepeatingSharedIssue() {
+        let status = NextendoPreparationStatus(game:fixture(installed:"11.2.0"),catalog:catalog())
+        let both = GameRebuildOptions(offlineIssue:nil,onlineIssue:nil)
+        XCTAssertTrue(status.rebuildMessage(both).contains("12.0.0"))
+        let offlineOnly = GameRebuildOptions(offlineIssue:nil,onlineIssue:"Catalog unavailable")
+        XCTAssertTrue(status.rebuildMessage(offlineOnly).contains("Catalog unavailable"))
+        XCTAssertFalse(status.rebuildMessage(offlineOnly).contains("12.0.0"))
+        let bothBlocked = GameRebuildOptions(offlineIssue:"Missing sources",onlineIssue:"Missing sources")
+        XCTAssertEqual(status.rebuildMessage(bothBlocked),"Missing sources")
     }
 
     func testIneligibleBuildOrTitleCannotPrepare() {
-        let incompatible = NextendoPreparationStatus(game:fixture(target:"11.2.0"),catalog:catalog())
+        let incompatible = NextendoPreparationStatus(game:fixture(installed:"11.2.0",target:"11.2.0"),catalog:catalog())
         XCTAssertEqual(incompatible.eligibility,.versionNotAccepted(["11.3.0","12.0.0"]))
         XCTAssertFalse(incompatible.canPrepare)
-        XCTAssertTrue(incompatible.showAcceptedVersions)
+        XCTAssertEqual(incompatible.targetSupport,.unsupported)
+        XCTAssertTrue(incompatible.showsTarget)
         var unlisted = fixture()
         unlisted.id = "0400D4201C6EA000"
         let status = NextendoPreparationStatus(game:unlisted,catalog:catalog())
@@ -57,6 +104,8 @@ final class NextendoPreparationTests: XCTestCase {
         let unknownVersion = NextendoPreparationStatus(game:fixture(target:nil),catalog:catalog())
         XCTAssertEqual(unknownVersion.eligibility,.versionUnknown)
         XCTAssertTrue(unknownVersion.canPrepare)
+        XCTAssertTrue(unknownVersion.showsTarget)
+        XCTAssertNil(unknownVersion.targetSupport)
     }
 
     func testUnavailableAndExpiredCatalogsCanBeRetried() {
@@ -65,6 +114,8 @@ final class NextendoPreparationTests: XCTestCase {
             XCTAssertFalse(status.canPrepare)
             XCTAssertTrue(status.canRetryCatalog)
             XCTAssertTrue(status.acceptedVersions.isEmpty)
+            XCTAssertFalse(status.showsTarget)
+            XCTAssertNotNil(status.reason)
         }
     }
     func testPatchFreeMarioKartWorldIsEligibleWithoutAnEntryInThePatchCatalog() {

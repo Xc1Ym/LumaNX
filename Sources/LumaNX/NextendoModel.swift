@@ -158,7 +158,10 @@ struct NextendoPreparationStatus {
         return versions
     }
     private var installedRetailVersion: String? {
-        [game.runtimeRetailVersion, game.runtimeVersion].compactMap { $0 }.first {
+        // A numeric NUP container label may disagree with the verified runtime profile.
+        let versions = game.runtimeRetailVersionSource == "container label"
+            ? [game.runtimeVersion, game.runtimeRetailVersion] : [game.runtimeRetailVersion, game.runtimeVersion]
+        return versions.compactMap { $0 }.first {
             $0.range(of:#"^\d+\.\d+(?:\.\d+){0,2}$"#,options:.regularExpression) != nil
         }
     }
@@ -166,17 +169,75 @@ struct NextendoPreparationStatus {
         guard row != nil || patchFree, game.ready == true else { return nil }
         return installedRetailVersion ?? game.runtimeVersionLabel
     }
-    var installedVersionNotAccepted: Bool {
-        guard game.ready == true, let installedRetailVersion else { return false }
-        if let documentedVersion, row == nil { return installedRetailVersion != documentedVersion }
-        guard let row else { return false }
-        if case .versionNotAccepted = row.evaluate(installedVersion:installedRetailVersion) { return true }
-        return false
+    enum VersionSupport: Equatable {
+        case supported, unsupported
+
+        init?(_ eligibility: NextendoGameEligibility) {
+            switch eligibility {
+            case .accepted: self = .supported
+            case .versionNotAccepted: self = .unsupported
+            default: return nil
+            }
+        }
+
+        var label: String { self == .supported ? L("版本受支持") : L("版本不受支持") }
     }
-    var showAcceptedVersions: Bool {
-        !acceptedVersions.isEmpty && (installedRetailVersion == nil || installedVersionNotAccepted
-                                      || targetVersion.map { !acceptedVersions.contains($0) } != false)
+
+    var installedSupport: VersionSupport? {
+        guard game.ready == true, let installedRetailVersion else { return nil }
+        if let documentedVersion, row == nil {
+            return installedRetailVersion == documentedVersion ? .supported : .unsupported
+        }
+        return row.flatMap { VersionSupport($0.evaluate(installedVersion:installedRetailVersion)) }
     }
+
+    var targetSupport: VersionSupport? {
+        targetVersion == nil ? nil : VersionSupport(eligibility)
+    }
+
+    var showsTarget: Bool {
+        if let targetVersion { return targetVersion != installedVersion || targetSupport == .unsupported }
+        return canPrepare
+    }
+
+    var engineSummary: String? {
+        guard game.onlineReady == true else { return nil }
+        let installed = game.onlineEngineVersion ?? L("未记录")
+        guard let update = game.nextendoEngineUpdate else { return installed }
+        return "\(installed) → \(update)"
+    }
+
+    var acceptedVersionsHelp: String {
+        acceptedVersions.isEmpty ? "" : String(format:L("Nextendo 支持的版本 %@"),acceptedVersions.joined(separator:", "))
+    }
+
+    var installedVersionHelp: String {
+        guard game.runtimeRetailVersionSource == "container label",
+              let label = game.runtimeRetailVersion, let version = installedVersion, label != version else {
+            return acceptedVersionsHelp
+        }
+        let note = String(format:L("NUP 容器将此版本标记为 %@。"),label)
+        return [note,acceptedVersionsHelp].filter { !$0.isEmpty }.joined(separator:"\n")
+    }
+
+    func rebuildMessage(_ options: GameRebuildOptions) -> String {
+        if let issue = options.offlineIssue, issue == options.onlineIssue { return issue }
+
+        var lines: [String] = []
+        if options.onlineIssue == nil && showsTarget {
+            lines.append(targetVersion.map { String(format:L("Nextendo 待准备版本 %@"), $0) }
+                         ?? L("准备期间将检查游戏版本。"))
+        }
+        if let issue = options.offlineIssue {
+            lines.append(String(format:L("无法离线准备 · %@"),issue))
+        }
+        if let issue = options.onlineIssue {
+            lines.append(String(format:L("无法联机准备 · %@"),issue))
+        }
+        if lines.isEmpty { return L("离线使用 nxnative，联机使用 Nextendo。") }
+        return lines.joined(separator:"\n")
+    }
+
     var canRetryCatalog: Bool { eligibility == .catalogUnavailable || eligibility == .catalogExpired }
     var reason: String? {
         switch eligibility {

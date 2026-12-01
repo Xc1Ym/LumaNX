@@ -44,6 +44,7 @@ struct Game: Codable, Identifiable {
     var runtimeVersion: String?
     var runtimeInternalVersion: String?
     var runtimeRetailVersion: String?
+    var runtimeRetailVersionSource: String?
     var buildMissing: [String]?
     var archived: Bool?
     var archivePath: String?

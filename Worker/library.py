@@ -348,6 +348,7 @@ def catalog(c):
         runtime_metadata = manifest or nas_runtime or archive
         g['runtimeInternalVersion'] = runtime_metadata.get('internalVersion')
         g['runtimeRetailVersion'] = runtime_metadata.get('retailVersion')
+        g['runtimeRetailVersionSource'] = runtime_metadata.get('retailVersionSource')
         g['inputConfig']=(manifest or nas_runtime).get('inputConfig',True) if manifest or nas_runtime else bool(selected_engine and selected_engine['inputConfig'])
         manifest=offline_manifest
         g['needsPreparation']=bool(manifest) and (selected_engine is not None and manifest.get('engine') != selected_engine['fingerprint'] or bool(g['packages']) and manifest.get('sourceHashes') != sorted(x['sha256'] for x in g['packages']))
