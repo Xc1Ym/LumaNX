@@ -157,6 +157,35 @@ class RuntimeArchiveTests(unittest.TestCase):
         self.assertNotIn('nasRuntime', self.c.game())
         self.assertEqual(self.saved(), b'keep my save')
 
+    def test_republishing_retires_the_previous_local_code_after_registration(self):
+        import nas_play
+        self.archive.mkdir()
+        first = Path(self.quiet(nas_play.publish, self.c)['path'])
+        cached = self.c.private / 'nas-code' / GAME
+        self.quiet(nas_play.restore_local, self.c)
+        self.assertTrue((cached / first.name / 'dmhost').is_file())
+
+        second = Path(self.quiet(nas_play.publish, self.c)['path'])
+        self.assertNotEqual(second, first)
+        self.assertEqual({item.name for item in cached.iterdir()}, {second.name})
+        self.assertEqual(self.c.game()['nasRuntime']['id'], second.name)
+        self.assertTrue(first.is_dir())
+        self.assertTrue((cached / second.name / 'modules/main.patched.bin').is_file())
+
+    def test_nas_catalog_failure_keeps_previous_registration_and_removes_staged_copies(self):
+        import nas_play
+        self.archive.mkdir()
+        first = Path(self.quiet(nas_play.publish, self.c)['path'])
+        self.quiet(nas_play.restore_local, self.c)
+        cached = self.c.private / 'nas-code' / GAME
+        with patch.object(self.c, 'save_catalog', side_effect=OSError('Catalog write failed')):
+            with self.assertRaisesRegex(OSError, 'Catalog write failed'):
+                self.quiet(nas_play.publish, self.c)
+        self.assertEqual(self.c.game()['nasRuntime']['id'], first.name)
+        self.assertEqual({item.name for item in cached.iterdir()}, {first.name})
+        self.assertEqual(list(first.parent.iterdir()), [first])
+        self.assertTrue((self.local / 'current/dmhost').is_file())
+
     def test_move_back_verifies_existing_nas_snapshot_before_local_activation(self):
         import nas_play
         from incremental import runtime_inventory

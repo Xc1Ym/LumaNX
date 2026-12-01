@@ -1,5 +1,6 @@
 """Daily engine synchronization uses committed sources and preserves good data on failure."""
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,14 @@ from engine_fixture import make_engine
 from sync_engine import sync, patch_ci_compatibility, patch_sdk_compatibility
 
 
+COMPRESSION_FILES = (
+    'dm/host/compressed_asset_image.h',
+    'dm/host/hle_fs.c',
+    'dm/host/romfs_image.h',
+    'dm/tools/romfs.py',
+)
+
+
 class EngineSyncTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name)
@@ -21,7 +30,14 @@ class EngineSyncTests(unittest.TestCase):
         self.front.write_text('#include "haptics_apple.h"\nK(g.buttonB, DM_BTN_A); K(g.buttonA, DM_BTN_B); K(g.buttonY, DM_BTN_X); K(g.buttonX, DM_BTN_Y);   // by position: right A, bottom B, top X, left Y\n')
         ios=self.source/'dm/ios/Sources/DmGamepad.m';ios.parent.mkdir(parents=True)
         ios.write_text('#include "haptics_apple.h"\nK(g.buttonB, B_A); K(g.buttonA, B_B); K(g.buttonY, B_X); K(g.buttonX, B_Y);   // by position: right A, bottom B, top X, left Y\n')
-        self.git('init','-q');self.commit()
+        self.git('init','-q')
+        # Recover the pre-patch files from the bundled snapshot for the upstream fixture.
+        for name in COMPRESSION_FILES:
+            dest = self.source/name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT/'Engine/nxnative'/name, dest)
+        self.git('apply', '--reverse', str(ROOT/'scripts/patches/asset_compression.patch'))
+        self.commit()
 
     def git(self,*args):
         return subprocess.check_output(['git','-C',str(self.source),*args],text=True,stderr=subprocess.STDOUT)
@@ -40,6 +56,24 @@ class EngineSyncTests(unittest.TestCase):
         for name in ('dm/host/front_mac.m','dm/ios/Sources/DmGamepad.m'):
             self.assertIn('luma_face_buttons(g)',(self.target/name).read_text())
         self.assertFalse((self.target/'untracked.keys').exists())
+
+    def test_asset_compression_is_reapplied_to_the_synchronized_tree(self):
+        sync(self.source, self.target)
+        for name in COMPRESSION_FILES:
+            self.assertEqual((self.target/name).read_bytes(), (ROOT/'Engine/nxnative'/name).read_bytes())
+        self.assertFalse((self.source/COMPRESSION_FILES[0]).exists())
+        verify_bundle(self.target)
+
+    def test_asset_compression_drift_preserves_previous_snapshot(self):
+        sync(self.source, self.target)
+        before = inventory(self.target)
+        romfs = self.source/'dm/tools/romfs.py'
+        romfs.write_text(romfs.read_text().replace('def __init__(self, path):', 'def __init__(self, path, extra):'))
+        self.commit()
+        with self.assertRaisesRegex(RuntimeError, 'asset compression interface changed'):
+            sync(self.source, self.target)
+        self.assertEqual(inventory(self.target), before)
+        verify_bundle(self.target)
 
     def test_interface_drift_preserves_previous_snapshot(self):
         sync(self.source,self.target);before=inventory(self.target)

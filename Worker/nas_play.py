@@ -1,4 +1,5 @@
 """Publish a verified playable runtime to a mounted share."""
+from contextlib import suppress
 import hashlib
 import json
 import os
@@ -90,6 +91,10 @@ def copy_modules(c, source, destination, expected):
     except (Failure, OSError) as error:
         raise Failure(CODE_ERROR) from error
     verify_modules(c, destination, expected)
+
+
+def valid_identifier(identifier):
+    return isinstance(identifier, str) and re.fullmatch(r'[0-9a-f]{32}', identifier) is not None
 
 
 def local_code(c, game_id, identifier):
@@ -186,22 +191,38 @@ def publish(c):
                 or modules != module_inventory(expected)):
             raise Failure(CODE_ERROR)
         _space(destination, expected)
-        with tempfile.TemporaryDirectory(prefix='.publishing-', dir=destination) as scratch:
-            staging = Path(scratch) / 'runtime'
-            c.begin('Copy playable runtime to NAS', 2, 4)
-            _copy(c, source, staging, expected)
-            c.begin('Verify playable NAS runtime', 3, 4)
-            size = sum(item['size'] for item in expected['files'].values())
-            if (inventory(c, staging, inventory_progress(c, expected)) != expected
-                    or inventory(c, source, inventory_progress(c, expected, offset=size)) != expected):
-                raise Failure('Runtime verification failed. The local runtime was kept.')
-            install_code(c, code, source / 'dmhost', source / 'modules', published['files']['dmhost'], modules)
-            staging.rename(remote)
-
         entry.update({key: manifest[key] for key in ('internalVersion', 'retailVersion', 'retailVersionSource') if key in manifest})
         catalog = c.catalog()
-        next(item for item in catalog['games'] if item['id'] == game['id'])['nasRuntime'] = entry
-        c.save_catalog(catalog)
+        item = next(item for item in catalog['games'] if item['id'] == game['id'])
+        previous = (item.get('nasRuntime') or {}).get('id')
+        item['nasRuntime'] = entry
+        installed_code = published_remote = False
+        try:
+            with tempfile.TemporaryDirectory(prefix='.publishing-', dir=destination) as scratch:
+                staging = Path(scratch) / 'runtime'
+                c.begin('Copy playable runtime to NAS', 2, 4)
+                _copy(c, source, staging, expected)
+                c.begin('Verify playable NAS runtime', 3, 4)
+                size = sum(item['size'] for item in expected['files'].values())
+                if (inventory(c, staging, inventory_progress(c, expected)) != expected
+                        or inventory(c, source, inventory_progress(c, expected, offset=size)) != expected):
+                    raise Failure('Runtime verification failed. The local runtime was kept.')
+                install_code(c, code, source / 'dmhost', source / 'modules', published['files']['dmhost'], modules)
+                installed_code = True
+                staging.rename(remote)
+                published_remote = True
+            c.save_catalog(catalog)
+        except Exception:
+            if installed_code:
+                shutil.rmtree(code, ignore_errors=True)
+            if published_remote:
+                shutil.rmtree(remote, ignore_errors=True)
+            raise
+
+        if valid_identifier(previous) and previous != identifier:
+            # NAS archives are user data. Only retire the superseded local cache.
+            with suppress(Failure, OSError):
+                shutil.rmtree(local_code(c, game['id'], previous))
         c.begin('Release local compiled game space', 4, 4)
         if current.resolve() != source:
             raise Failure('The active runtime changed. The local runtime was kept.')
@@ -225,7 +246,7 @@ def launch_paths(c, game, current):
     ):
         raise Failure('The playable NAS runtime is incomplete. Publish the runtime again.')
     identifier = entry.get('id')
-    if not isinstance(identifier, str) or not re.fullmatch(r'[0-9a-f]{32}', identifier):
+    if not valid_identifier(identifier):
         raise Failure(CODE_ERROR)
     local = game_root(c, 'games', game['id'])
     code = local_code(c, game['id'], identifier)
