@@ -262,8 +262,14 @@ def key_status(c):
 
 def catalog(c):
     from engine import inspect_source
+    from offline_engine import bundled_revision, runtime_status
     try: selected_engine = inspect_source(c)
     except Failure: selected_engine = None
+    revision = bundled_revision(c, selected_engine) if selected_engine else {}
+    notes = ''
+    if revision:
+        try: notes = (c.resource/'docs/RELEASE_NOTES.md').read_text()
+        except (OSError, UnicodeError): pass
     if selected_engine: refresh_container_metadata(c)
     c.begin('读取游戏库',1,1); cat=c.catalog(); ps=profiles(c.engine) if selected_engine else {}
     from incremental import pipeline_version
@@ -296,6 +302,8 @@ def catalog(c):
         runtime_metadata = manifest or nas_runtime or archive
         g['runtimeInternalVersion'] = runtime_metadata.get('internalVersion')
         g['runtimeRetailVersion'] = runtime_metadata.get('retailVersion')
+        if runtime_metadata:
+            g['offlineEngineStatus'] = runtime_status(runtime_metadata, selected_engine, revision, notes)
         g['inputConfig']=(manifest or nas_runtime).get('inputConfig',True) if manifest or nas_runtime else bool(selected_engine and selected_engine['inputConfig'])
         g['needsPreparation']=bool(manifest) and (selected_engine is not None and manifest.get('engine') != selected_engine['fingerprint'] or bool(g['packages']) and manifest.get('sourceHashes') != sorted(x['sha256'] for x in g['packages']))
         if manifest and manifest.get('pipeline')!=pipeline: g['needsPreparation']=True
