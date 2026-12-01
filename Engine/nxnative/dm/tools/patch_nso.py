@@ -42,10 +42,11 @@ try: MOD, _relayout_D, _relayout_notes = mod_layout.relayout_module(MOD)
 except mod_layout.Error as e: sys.exit(f'[RED] {NAME}: {e}')
 if _relayout_D: print(f'{NAME}: ' + '; '.join(_relayout_notes))
 bss = MOD.bss
+DATA_END = len(MOD.image) + bss
 # Every jump between the patch area and the code is a B (±128 MB). A patch area appended after the image (with bss) cannot reach the code when it would start beyond 112 MB (leaving 16 MB for the patch area): Metroid Dread's main has about 1.8 GB of bss (the engine's static heap); Engage's main starts its patch area at about 103 MB and keeps it after the image.
 # The patch area then sits FRONT bytes before the module base (PATCH_OFF is negative), and the output file holds only text + ro + data (FILE_IMAGE_LEN) followed by the patch area; the loader supplies zero pages for bss and the key page (IMAGE_SIZE is the whole image).
 # The key page stays after bss (the patch area reaches it through ADRP, ±4 GB). Modules below the limit produce output byte-identical to before
-NEAR_PATCH_OFF = ((((len(MOD.image) + bss + 0x3FFF) & ~0x3FFF) + 0x4000 + 0xFFFF) & ~0xFFFF)   # where an appended patch area would start (as in the else branch below)
+NEAR_PATCH_OFF = ((((DATA_END + 0x3FFF) & ~0x3FFF) + 0x4000 + 0xFFFF) & ~0xFFFF)   # where an appended patch area would start (as in the else branch below)
 FAR, FRONT = NEAR_PATCH_OFF > 0x7000000, 0x2000000
 # A text segment that ends within 32 MB of the ±128 MB reach (Monster Hunter Rise: 125.3 MB of text) puts the patch area right before the base instead. Its stubs follow the sites in address
 # order, so the last site's stub ends up about as far from it as the text is long. The first pass tries the gap that keeps every site in reach; when the patch area does not fit there
@@ -113,7 +114,7 @@ else:
 #     middleware code (Unity, Unreal, ...) for every game's module that ships it, logged but not red where nothing matches
 #   CAPABILITIES = {build ID: (name,...)}: verified main-build features exposed by fixups metadata to the launcher
 #   BINDING = [{what, now, goal, purpose, why[, blocked or kept][, checked]}]: not read here; each patch's binding now and the loosest it could have (dm/tools/docs_patches.py "Binding", docs/agents/game-patches.md)
-SHARED = ('sdk_patches.py', 'engine_patches.py')   # rules for every game's module of a kind: Nintendo's SDK, and engine code (their MATCH_CUTS, keyed by module name)
+SHARED = ('sdk_patches.py', 'engine_patches.py')   # rules for every game's module of a kind: Nintendo's SDK, and engine code (their MATCH_CUTS and MATCH_STUBS, keyed by module name)
 PATCH_FILES = [os.path.join(os.path.dirname(os.path.abspath(__file__)), f) for f in SHARED] + sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(__file__))), '../games/*/patches.py')))
 # Every folder given to glob is escaped: brackets in a parent folder (`Game [0400486024DEC000][v131072]`) are a character class to glob, and the search would find nothing
 # Profiles outside the repository (DM_GAMES_DIR, folders separated by os.pathsep, which is ':' as in dm/games/game.py: the NSP script's provisional profile of a game being brought up) may have a
@@ -123,13 +124,13 @@ patch_paths = {}
 for path in PATCH_FILES: patch_paths.setdefault(os.path.realpath(path), path)   # repeated roots and symlinks name the same file, not competing build claims
 PATCH_FILES = list(patch_paths.values())
 def load_patches():
-    tables, where = {'CUTS': {}, 'ALIAS_CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'STUBS': {}, 'MATCH_CUTS': {}, 'MATCH_FRAME_STEP': {}, 'MATCH_STUBS': {}, 'SDK_MATCH_CUTS': {}, 'CAPABILITIES': {}}, {}
+    tables, where = {'CUTS': {}, 'ALIAS_CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'STUBS': {}, 'MATCH_CUTS': {}, 'MATCH_FRAME_STEP': {}, 'MATCH_STUBS': {}, 'SDK_MATCH_CUTS': {}, 'SDK_MATCH_STUBS': {}, 'CAPABILITIES': {}}, {}
     for n, path in enumerate(PATCH_FILES):
         spec = importlib.util.spec_from_file_location(f'patches_{n}', path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
         for kind, table in tables.items():
-            if kind == 'SDK_MATCH_CUTS': continue
-            if kind == 'MATCH_CUTS' and os.path.basename(path) in SHARED:   # SDK-wide and engine-wide
-                for mod, rules in getattr(m, kind, {}).items(): tables['SDK_MATCH_CUTS'].setdefault(mod, []).extend(rules)
+            if kind in ('SDK_MATCH_CUTS', 'SDK_MATCH_STUBS'): continue
+            if kind in ('MATCH_CUTS', 'MATCH_STUBS') and os.path.basename(path) in SHARED:   # SDK-wide and engine-wide
+                for mod, rules in getattr(m, kind, {}).items(): tables['SDK_' + kind].setdefault(mod, []).extend(rules)
                 continue
             if kind in ('MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS'):
                 if os.path.basename(path) in SHARED: continue
@@ -187,6 +188,11 @@ STUB_MATCH = None
 if STUB_RULES and BUILD_ID not in PATCHES['STUBS']:
     from nso_match import locate_stub
     STUB_MATCH = locate_stub(IMG, TEXT_END, [{k: v for k, v in r.items() if k != 'fps_required'} for r in STUB_RULES])
+SHARED_STUB_RULES = PATCHES['SDK_MATCH_STUBS'].get(NAME, [])
+SHARED_STUB_MATCHES = []
+if SHARED_STUB_RULES:
+    from nso_match import locate_stubs
+    SHARED_STUB_MATCHES = locate_stubs(IMG, TEXT_END, SHARED_STUB_RULES, red=False)
 # The frame step state page is the page after the key page. An appended patch area starts on the first 64 KB boundary after the key page, which is that page itself when the key
 # page ends on such a boundary (Hades II's v0 main): a main that gets the state page then starts its patch area 64 KB later. Nothing has been written to the patch area yet, and
 # every other module keeps its layout
@@ -245,7 +251,7 @@ if '[RED] ' in unity_why: print(f'[RED] {NAME}: {unity_why}: the host cannot wri
 # Its constructor reserves 37 GB of address space for its pools. Its calls are cut, and observation gate OBS_UE_MALLOC goes on each (below), where x0 holds the object: the host gives
 # the object its own allocator's vtable there (dm/host/hle_uemalloc.c), whose place and slot layout the fixups table names (UE_MALLOC_VT, UE_MALLOC_SLOT)
 import ue_malloc
-UE_CALLS, UE_VT, UE_SLOT, ue_why = ue_malloc.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
+UE_CALLS, UE_VT, UE_SLOT, UE_PUBLISH, ue_why = ue_malloc.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
 for _c in UE_CALLS or ():
     cuts.append((_c, bytes(IMG[_c:_c + 4]).hex(), struct.pack('<I', NOP).hex(), f'{ue_why}: the constructor call → nop, gate OBS_UE_MALLOC on it (ue_malloc.py)'))
     struct.pack_into('<I', IMG, _c, NOP)
@@ -617,10 +623,10 @@ def site_gate(ins, kind, arg):
     gates.append((ret, kind, arg, ins.address))
     return start
 
-def site_obs(off, oid, word):
+def site_obs(off, oid, word, replay=None):
     """Observation gate: original entry instruction → enter the host gate (arg = observation number) → restore x29/x30 → execute the original instruction → jump back to off+4.
         The first half of the gate block is word-for-word isomorphic with site_gate; dm_gate saves x0–x28 and the flags in its frame and restores them, so a register keeps its value unless the callback writes it
-        (OBS_STDALLOC_INIT's x2, OBS_UE_REGION's size). Any instruction that can be relocated takes one"""
+        (OBS_STDALLOC_INIT's x2, OBS_UE_REGION's size). A cut call can supply its own replay in place of the original instruction."""
     ins = dis(word, off)
     assert ins.mnemonic not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz') and not ins.mnemonic.startswith('b.') \
         and not (ins.mnemonic.startswith('ldr') and '[' not in ins.op_str) and not has18(ins), f'observation gate original instruction cannot be relocated {off:#x} {ins.mnemonic} {ins.op_str}'
@@ -630,10 +636,19 @@ def site_obs(off, oid, word):
     emit(BLR(30))
     ret = here()
     emit(LDP_POST(29, 30, 31, 16))
-    emit(word)
+    if replay is None: emit(word)
+    else: replay()
     emit(BX(here(), off + 4))
     gates.append((ret, 'obs', oid, off))
     return start
+
+def emit_ue_malloc_publication():
+    # The skipped BL may clobber x16/x17. Publish the host-initialized object in x0, then the address of its slot through the guest's relocated GOT entry.
+    allocator, got = UE_PUBLISH
+    emit(ADRP(16, here(), allocator)); emit(STRX(0, 16, (allocator & 0xfff) // 8))
+    emit(ADDI(16, 16, allocator & 0xfff))
+    emit(ADRP(17, here(), got)); emit(LDRX(17, 17, (got & 0xfff) // 8))
+    emit(STRX(16, 17))
 
 # ---- Exclusive windows ----
 EXCL_LD = ('ldxr', 'ldaxr', 'ldxp', 'ldaxp', 'ldxrb', 'ldaxrb', 'ldxrh', 'ldaxrh')
@@ -1213,6 +1228,7 @@ def branch_entries(ranges):
     return out
 def code_ok(a): return any(s_ <= a < e_ for s_, e_ in CODE_RANGES)
 solved, entries_in, pad_starts, pads_at = {}, {}, [], {}
+callees = jump_solver.CalleeAnalyzer(IMG, code_ok)
 fde_starts = set(starts)
 def solve_fn(fa, fb, insl, outside=()):
     global pad_starts
@@ -1222,7 +1238,7 @@ def solve_fn(fa, fb, insl, outside=()):
     i, j = bisect.bisect_left(pad_starts, fa), bisect.bisect_left(pad_starts, fb)
     landing = {a: pads_at[a] for a in pad_starts[i:j]}
     unwound = (fa, fb) == func_of(fa) and fa in fde_starts   # a function its FDE describes, not a piece of text without unwind entries
-    solved[(fa, fb)] = jump_solver.solve(insl, IMG, code_ok, entries_in.get((fa, fb), ()), outside, landing, unwound)
+    solved[(fa, fb)] = jump_solver.solve(insl, IMG, code_ok, entries_in.get((fa, fb), ()), outside, landing, unwound, callees)
     return solved[(fa, fb)]
 def table_at(fa, fb, insl, at):
     """(targets, None) for the table the br at at reads, or (None, why)"""
@@ -1446,7 +1462,9 @@ if UE_REGION is not None:
     if UE_REGION_X1 is not None:   # the request's size set again after the store (TRIANGLE STRATEGY): mov x1, xS, so it takes what the gate gave S
         assert UE_REGION_X1 not in kinds and not any(lo <= UE_REGION_X1 < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'engine region size conflicts with a rewrite site {UE_REGION_X1:#x}'
         struct.pack_into('<I', IMG, UE_REGION_X1, 0xAA0003E1 | UE_REGION_REG << 16)
-for off, oid, ow, why in region_obs: use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16))); stat('obs')
+for off, oid, ow, why in region_obs:
+    replay = emit_ue_malloc_publication if oid == OBS_UE_MALLOC and UE_PUBLISH else None
+    use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16), replay)); stat('obs')
 obs += region_obs
 
 # ---- Frame step in whole vsyncs (the mains whose patch file has FRAME_STEP: The Legend of Zelda: Tears of the Kingdom 1.4.3, Breath of the Wild 1.9.0, Hyrule Warriors: Age of Calamity 1.3.0,
@@ -1524,6 +1542,13 @@ if BUILD_ID in STUBS or STUB_MATCH:
                               found=STUB_MATCH[3] if STUB_MATCH else None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'))
     (STUB_MATCH[0]['stub'] if STUB_MATCH else STUBS[BUILD_ID])(st)
     if st.fps_ready: NATIVE_FPS_BLOCKED = False
+for rule, base, others, found in SHARED_STUB_MATCHES:
+    use_area(base)
+    st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                               put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
+                               address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+                               base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'))
+    rule['stub'](st)
 if NATIVE_FPS_BLOCKED: print(f'[RED] {NAME}: native frame target disabled: a required timing correction did not match')
 
 # ---- Spin waits (every module) ----
