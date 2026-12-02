@@ -73,3 +73,16 @@ class DistributionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class SwiftResourcePackagingTests(unittest.TestCase):
+    def test_app_and_nextendo_contract_bundles_are_both_packaged(self):
+        from package import copy_swift_resources
+        with tempfile.TemporaryDirectory() as directory:
+            root=pathlib.Path(directory);binaries=root/'bin';resources=root/'resources';resources.mkdir()
+            for name in ('LumaNX_LumaNX.bundle','LumaNX_NextendoCore.bundle'):
+                bundle=binaries/name;bundle.mkdir(parents=True)
+                (bundle/'contract.json').write_text(name)
+            copy_swift_resources(binaries,resources)
+            for bundle in binaries.iterdir():
+                self.assertEqual((resources/bundle.name/'contract.json').read_bytes(),(bundle/'contract.json').read_bytes())

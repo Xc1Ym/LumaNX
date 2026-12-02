@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import plistlib
 from pathlib import Path
 import sys
 import tempfile
@@ -42,6 +43,85 @@ class RuntimeArchiveTests(unittest.TestCase):
     def quiet(self,fn,*args):
         with contextlib.redirect_stdout(io.StringIO()):return fn(*args)
     def saved(self):return (self.library/'saves'/GAME/'save.dat').read_bytes()
+
+    def managed_nup(self):
+        from core import digest
+        source=self.library/'sources'/GAME/'combined.nup'
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b'combined base and update')
+        common=dict(path=str(source.relative_to(self.library)),sha256=digest(source),
+                    sourceKind='nup',size=source.stat().st_size)
+        catalog=self.c.catalog()
+        catalog['games'][0]['packages']=[common|dict(type='base',version=0),common|dict(type='update',version=458752)]
+        self.c.save_catalog(catalog)
+        return source
+
+    def test_publish_with_sources_copies_combined_nup_once_and_restores_runtime_only(self):
+        import managed_sources, nas_play
+        source=self.managed_nup()
+        self.archive.mkdir()
+        self.c.r['includeManagedSources']=True
+        with patch('managed_sources.clone',wraps=managed_sources.clone) as copy:
+            self.quiet(nas_play.publish,self.c)
+        self.assertEqual(copy.call_count,1)
+        self.assertFalse(source.exists())
+        packages=self.c.game()['packages']
+        destinations={managed_sources.resolve(self.c,p) for p in packages}
+        self.assertEqual(len(destinations),1)
+        remote=destinations.pop()
+        self.assertEqual(remote.read_bytes(),b'combined base and update')
+        self.quiet(nas_play.restore_local,self.c)
+        self.assertTrue(remote.is_file())
+        self.assertEqual(self.c.game()['packages'],packages)
+        self.assertFalse(source.exists())
+        self.assertEqual(self.saved(),b'keep my save')
+
+    def test_source_only_move_keeps_playable_runtime_and_hidden_shared_source(self):
+        import managed_sources, nas_play
+        source=self.managed_nup()
+        catalog=self.c.catalog()
+        catalog['games'].append(dict(id='0400000000000001',hidden=True,packages=[catalog['games'][0]['packages'][0].copy()]))
+        self.c.save_catalog(catalog)
+        self.archive.mkdir()
+        self.quiet(nas_play.publish,self.c)
+        active=self.c.game()['nasRuntime']
+        self.assertTrue(source.is_file())
+        self.quiet(nas_play.publish_sources,self.c)
+        self.assertEqual(self.c.game()['nasRuntime'],active)
+        self.assertTrue(source.is_file())
+        self.assertTrue(managed_sources.resolve(self.c,self.c.game()['packages'][0]).is_relative_to(self.archive.resolve()))
+        self.c.r['kind']='sources'
+        self.quiet(library.clean,self.c)
+        self.assertEqual(len(self.c.game()['packages']),2)
+        self.assertTrue(source.is_file())
+
+    def test_source_verification_failure_and_cancelled_retry_keep_original_assets(self):
+        import managed_sources, nas_play
+        source=self.managed_nup()
+        self.archive.mkdir()
+        self.c.r['includeManagedSources']=True
+        package=self.c.game()['packages'][0]
+        remote=managed_sources.nas_path(package,{'root':str(self.archive.resolve()),'gameId':GAME})
+        remote.parent.mkdir(parents=True)
+        remote.write_bytes(b'bad destination')
+        with self.assertRaises(Failure):
+            self.quiet(nas_play.publish,self.c)
+        self.assertTrue(source.is_file())
+        self.assertTrue((self.local/'current/dmhost').is_file())
+        self.assertNotIn('nasSource',self.c.game()['packages'][0])
+        remote.write_bytes(source.read_bytes())
+        with patch('nas_play.finish_publish',side_effect=Cancelled):
+            with self.assertRaises(Cancelled):
+                self.quiet(nas_play.publish,self.c)
+        self.assertTrue(source.is_file())
+        self.assertTrue((self.local/'current/dmhost').is_file())
+        published=self.c.game()['nasRuntime']['path']
+        with patch('managed_sources.clone') as copy:
+            result=self.quiet(nas_play.publish,self.c)
+        copy.assert_not_called()
+        self.assertEqual(result['path'],published)
+        self.assertFalse(source.exists())
+        self.assertFalse((self.local/'current').exists())
 
     def test_publish_nas_launch_uses_verified_local_code_and_remote_assets(self):
         import nas_play
@@ -146,6 +226,158 @@ class RuntimeArchiveTests(unittest.TestCase):
             self.quiet(nas_play.publish, self.c)
         self.assertTrue((self.local / 'current').is_symlink())
         self.assertNotIn('nasRuntime', self.c.game())
+
+    def online_build(self):
+        """Turn the fixture into an online build in the shared slot, with no offline build."""
+        import online
+        slot=self.local/online.SHARED;(slot/'releases').mkdir(parents=True)
+        release=slot/'releases'/'online-fixture';self.runtime.rename(release)
+        (self.local/'current').unlink()
+        (slot/'current').symlink_to('releases/online-fixture',target_is_directory=True)
+        (release/'Info.plist').write_bytes(plistlib.dumps({'CFBundleShortVersionString': '1.0.0'}))
+        (release/'online').mkdir();(release/'online/routes.tsv').write_text('NXNEXTENDO_ROUTES_2\n')
+        return slot,release
+
+    def offline_launch(self):
+        import build
+        captured={}
+        def run(args,log,env,**kwargs):captured.update(host=args[0],modules=args[1],env=env)
+        self.c.r.pop('network',None)
+        with patch('toolchain.require_launch_environment'),patch.object(self.c,'run',side_effect=run):
+            self.quiet(build.launch,self.c)
+        return captured
+
+    def test_offline_launch_uses_online_build_with_networking_off(self):
+        slot,release=self.online_build()
+        captured=self.offline_launch()
+        self.assertEqual(Path(captured['host']).resolve(),(release/'dmhost').resolve())
+        self.assertEqual(Path(captured['modules']).resolve(),(release/'modules').resolve())
+        self.assertNotIn('DM_NETWORK',captured['env'])
+        self.assertNotIn('DM_NEXTENDO_ROUTES',captured['env'])
+        self.assertEqual(Path(captured['env']['DM_PSO_USER']).resolve(),(slot/'pso_user/pipelines.tsv').resolve())
+        self.assertEqual(Path(captured['env']['DM_SAVE']).resolve(),(self.library/'saves'/GAME).resolve())
+
+    def test_offline_launch_prefers_online_build_over_nas_and_local_offline_build_over_both(self):
+        slot,release=self.online_build()
+        catalog=self.c.catalog();catalog['games'][0]['nasRuntime']=dict(id='nas',path=str(self.archive/'missing'))
+        self.c.save_catalog(catalog)
+        self.assertEqual(Path(self.offline_launch()['host']).resolve(),(release/'dmhost').resolve())
+        import shutil
+        offline=self.local/'releases'/'offline';shutil.copytree(release,offline)
+        (offline/'dmhost').write_bytes(b'offline host')
+        (self.local/'current').symlink_to('releases/offline',target_is_directory=True)
+        self.assertEqual(Path(self.offline_launch()['host']).resolve(),(offline/'dmhost').resolve())
+
+    def test_ocarina_rebuilt_offline_and_online_runtimes_launch_in_their_own_slots(self):
+        import build
+        import online
+        import shutil
+
+        title = '0400486024DEC000'
+        catalog = self.c.catalog()
+        catalog['games'][0].update(id=title, name='The Legend of Zelda: Ocarina of Time')
+        self.c.save_catalog(catalog)
+        self.c.r['gameId'] = title
+        local = self.local.with_name(title)
+        self.local.rename(local)
+        offline = local / 'releases/fixture'
+        online_slot = local / online.SHARED
+        online_release = online_slot / 'releases/rebuilt'
+        shutil.copytree(offline, online_release)
+        (online_slot / 'current').symlink_to('releases/rebuilt', target_is_directory=True)
+        for runtime, label in [(offline, 'bundled-offline'), (online_release, 'nextendo')]:
+            (runtime / 'dmhost').write_text(label)
+            manifest = json.loads((runtime / 'manifest.json').read_text())
+            atomic(runtime / 'manifest.json', manifest | {'gameId': title, 'engine': label})
+        self.assertEqual(Path(self.offline_launch()['host']).read_text(), 'bundled-offline')
+
+        self.c.r['network'] = online.MODE
+        with (patch('toolchain.require_launch_environment'), patch('online.slot', return_value=online.SHARED),
+              patch('online.runtime_env', return_value={'DM_NETWORK': online.MODE}),
+              patch.object(self.c, 'run') as run):
+            self.quiet(build.launch, self.c)
+        host, modules = run.call_args.args[0]
+        self.assertEqual(Path(host).read_text(), 'nextendo')
+        self.assertEqual(modules.resolve(), (online_release / 'modules').resolve())
+
+    def test_online_build_alone_counts_as_ready_without_asking_for_an_offline_build(self):
+        self.online_build()
+        self.c.engine=self.root/'engine'
+        with patch('engine.inspect_source',return_value=dict(fingerprint='bundled-engine',derivedProfiles=False,inputConfig=False)),patch.object(library,'refresh_container_metadata'),patch.object(library,'profiles',return_value={}):
+            game=self.quiet(library.catalog,self.c)['games'][0]
+        self.assertTrue(game['ready']);self.assertTrue(game['offlineFromOnline'])
+        self.assertFalse(game['needsPreparation']);self.assertFalse(game['playingFromNAS'])
+        self.assertEqual(game['runtimeVersion'],'v458752')
+
+    def test_stand_alone_online_slot_is_never_used_offline(self):
+        import online
+        slot,release=self.online_build()
+        (self.local/online.MODE).mkdir();(slot).rename(self.local/online.MODE/'moved')
+        self.assertIsNone(online.offline_runtime(self.c,GAME))
+
+    def publish_online_build(self):
+        import nas_play, online
+        slot,release=self.online_build()
+        self.archive.mkdir()
+        remote=Path(self.quiet(nas_play.publish,self.c)['path'])
+        return slot,release,remote,self.c.game()['nasRuntime']
+
+    def test_online_only_game_moves_its_online_build_to_the_nas(self):
+        import online
+        slot,release,remote,entry=self.publish_online_build()
+        self.assertEqual(entry['slot'],online.SHARED)
+        self.assertFalse((slot/'current').exists());self.assertFalse(release.exists())
+        self.assertTrue((remote/'online/routes.tsv').is_file());self.assertTrue((remote/'Info.plist').is_file())
+        host=self.c.private/'nas-code'/GAME/entry['id']
+        self.assertEqual((host/'dmhost').read_bytes(),b'synthetic host')
+        self.assertEqual(plistlib.loads((host/'Info.plist').read_bytes())['CFBundleShortVersionString'], '1.0.0')
+        self.assertFalse((self.local/'nas-hosts').exists())
+        self.assertEqual(self.saved(),b'keep my save')
+
+    def test_online_build_on_the_nas_plays_offline_with_networking_off(self):
+        slot,release,remote,entry=self.publish_online_build()
+        captured=self.offline_launch()
+        self.assertEqual(Path(captured['host']).resolve(),(self.c.private/'nas-code'/GAME/entry['id']/'dmhost').resolve())
+        self.assertEqual(captured['modules'],self.c.private/'nas-code'/GAME/entry['id']/'modules')
+        self.assertNotIn('DM_NETWORK',captured['env'])
+        self.assertEqual(Path(captured['env']['DM_PSO_USER']).resolve(),(slot/'pso_user/pipelines.tsv').resolve())
+
+    def test_online_build_on_the_nas_plays_online(self):
+        import build, online
+        slot,release,remote,entry=self.publish_online_build()
+        captured={}
+        def run(args,log,env,**kwargs):captured.update(host=args[0],modules=args[1],env=env)
+        self.c.r['network']=online.MODE
+        (remote/'online/routes.tsv').write_text('changed after publishing')
+        (remote/'Info.plist').write_bytes(b'changed after publishing')
+        with patch('toolchain.require_launch_environment'),patch.object(self.c,'run',side_effect=run),\
+                patch('online.slot',return_value=online.SHARED),patch('online.current_addresses',return_value={}):
+            self.quiet(build.launch,self.c)
+        local_routes = self.c.private/'nas-code'/GAME/entry['id']/'online/routes.tsv'
+        self.assertEqual(captured['env']['DM_NEXTENDO_ROUTES'],str(local_routes))
+        self.assertEqual(local_routes.read_text(),'NXNEXTENDO_ROUTES_2\n')
+        self.assertEqual(captured['env']['DM_ROMFS'],str(remote/'romfs'))
+        self.assertEqual(Path(captured['host']).resolve(),(self.c.private/'nas-code'/GAME/entry['id']/'dmhost').resolve())
+        self.assertEqual(captured['modules'],self.c.private/'nas-code'/GAME/entry['id']/'modules')
+        self.assertEqual(captured['env']['DM_NETWORK'],online.MODE)
+
+    def test_online_build_moves_back_into_the_online_slot(self):
+        import nas_play, online
+        slot,release,remote,entry=self.publish_online_build()
+        restored=Path(self.quiet(nas_play.restore_local,self.c)['path'])
+        self.assertTrue(restored.resolve().is_relative_to((slot/'releases').resolve()))
+        self.assertEqual(online.offline_runtime(self.c,GAME).resolve(),restored.resolve())
+        self.assertFalse((self.local/'current').exists())
+        self.assertTrue(remote.is_dir())
+
+    def test_online_build_on_the_nas_counts_as_ready_and_online_ready(self):
+        self.publish_online_build()
+        self.c.engine=self.root/'engine'
+        with patch('engine.inspect_source',return_value=dict(fingerprint='bundled-engine',derivedProfiles=False,inputConfig=False)),patch.object(library,'refresh_container_metadata'),patch.object(library,'profiles',return_value={}):
+            game=self.quiet(library.catalog,self.c)['games'][0]
+        self.assertTrue(game['ready']);self.assertTrue(game['onlineReady'])
+        self.assertTrue(game['playingFromNAS']);self.assertTrue(game['offlineFromOnline'])
+        self.assertFalse(game['needsPreparation'])
 
     def test_failed_nas_publish_retains_active_game(self):
         import nas_play

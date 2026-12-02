@@ -39,11 +39,15 @@ def main():
         ops['exportIPA'] = ipa.export
         ops['benchmarkMarker'] = performance.marker
         ops.update(compressAssets=asset_storage.compress,uncompressAssets=asset_storage.uncompress)
-        ops.update(archiveGame=runtime_archive.archive,restoreGame=runtime_archive.restore,publishNAS=nas_play.publish,restoreNAS=nas_play.restore_local)
+        ops.update(archiveGame=runtime_archive.archive,restoreGame=runtime_archive.restore,publishNAS=nas_play.publish,restoreNAS=nas_play.restore_local,publishNASSources=nas_play.publish_sources)
         ops.update(backupSave=recovery.backup,restoreSave=recovery.restore,listRecovery=recovery.list_recovery,activateRelease=recovery.activate)
         ops.update(convertFiles=conversion.convert,converterStatus=conversion.status,conversionKeys=conversion.import_keys)
         if request['operation'] not in ops: raise Failure('不支持的任务类型。')
         operation=request['operation']
+        if getattr(c,'engineError',None): raise c.engineError
+        if operation=='build' and request.get('network')=='nextendo':
+            from online import ensure_engine_tools
+            ensure_engine_tools(c)
         if operation in ('installMetal','uninstallMetal','build','migrate','launch','exportIPA','convertFiles'):
             with c.toolchain_lock(exclusive=operation in ('installMetal','uninstallMetal','convertFiles')):
                 result=ops[operation](c)

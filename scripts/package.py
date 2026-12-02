@@ -10,6 +10,15 @@ def macho(p):
         with p.open('rb') as f:return f.read(4) in (b'\xcf\xfa\xed\xfe',b'\xca\xfe\xba\xbe',b'\xca\xfe\xba\xbf')
     except OSError:return False
 
+def copy_swift_resources(binaries, resources):
+    bundles = sorted(pathlib.Path(binaries).glob('LumaNX_*.bundle'))
+    required = {'LumaNX_LumaNX.bundle', 'LumaNX_NextendoCore.bundle'}
+    if not required.issubset({p.name for p in bundles}):
+        raise RuntimeError('Swift app and Nextendo resource bundles are required.')
+    for bundle in bundles:
+        shutil.copytree(bundle, pathlib.Path(resources)/bundle.name)
+
+
 def audit(root):
     files=[]
     sys.path.insert(0,str(ROOT/'Worker'))
@@ -118,7 +127,7 @@ def main():
         if not (ROOT/'work/EngineReader/manifest.json').is_file(): raise RuntimeError('Run scripts/bundle_engine.py first.')
         shutil.copytree(ROOT/'work/EngineReader',resources/'Engine/reader')
         shutil.copytree(ROOT/'docs',resources/'docs',ignore=shutil.ignore_patterns('screenshots'))
-        shutil.copytree(pathlib.Path(result)/'LumaNX_LumaNX.bundle',resources/'LumaNX_LumaNX.bundle')
+        copy_swift_resources(result, resources)
         for language,display in [('en','LumaNX'),('zh-Hans','璃游 LumaNX')]:
             folder=resources/(language+'.lproj');folder.mkdir()
             usage='Use connected controllers for input configuration and gameplay.' if language=='en' else '在输入配置和游戏中使用玩家连接的手柄。'
