@@ -654,3 +654,7 @@ def launch(c):
             elif 'unimplemented' in tail or '[RED]' in tail: summary='游戏运行遇到引擎兼容问题。请查看日志；实验性配置可能尚不能正常运行。'
             raise Failure(summary,error.diagnostic)
         return {'gameId':g['id']}
+
+
+# Retention changes no stage inputs and must not invalidate compiler caches.
+build = __import__('recovery').after_build(build)

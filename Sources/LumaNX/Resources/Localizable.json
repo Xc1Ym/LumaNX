@@ -3946,5 +3946,21 @@
   {
     "source": "下次启动时生效。",
     "en": "Applies on next launch."
+  },
+  {
+    "source": "重新准备成功后删除旧构建",
+    "en": "Remove old builds after a successful rebuild"
+  },
+  {
+    "source": "仅删除被本次重新准备替换的运行版本。若要保留旧版本以便回退，请关闭此选项。",
+    "en": "Remove older local builds from the slot just rebuilt. Turn this off to keep versions for rollback."
+  },
+  {
+    "source": "新版本已安装，但未能清理所有旧构建。",
+    "en": "The new build is installed. Some older builds could not be removed."
+  },
+  {
+    "source": "检查游戏库的访问权限后，可在下次重新准备时清理。",
+    "en": "Check access to the game library. Cleanup can run on the next rebuild."
   }
 ]

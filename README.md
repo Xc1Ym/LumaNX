@@ -62,6 +62,10 @@ NUP imports verify the container and every file hash, keep one managed copy for 
 
 Updates are used as complete trees without overlaying the base again. Missing required versions or mismatched build IDs block preparation. A game cannot mix NUP, package and directory sources. Directory imports use the library's existing caches, saves and runtime rollback. Only Mac preparation is enabled; IPA export is disabled. LumaNX automated checks use synthetic files; real-game acceptance still requires gameplay testing. Compare upstream's [folder format](https://github.com/seedds/nxnative#switch-2-games) and [game notes](https://github.com/seedds/nxnative/blob/main/dm/games/040074A01BF12000/README.md).
 
+### Superseded runtime retention
+
+Settings offers **Remove previous builds after a successful rebuild**, enabled by default. Disable it to keep old releases for rollback. Cleanup runs only after a new runtime is verified and activated; cache hits, failed builds, cancelled builds, partial shader results and IPA exports do not retire runtime releases. Active links and an interrupted NAS publication's local release remain protected. Build caches, managed sources and saves are separate from this policy.
+
 ## Interface
 
 Captured on **2026-10-30** from a **0.2.19 UI preview build**, in light appearance with an isolated, empty data directory. No games, keys or player data are shown. The setup assistant illustrates components needing attention in this preview.
