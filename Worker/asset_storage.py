@@ -37,8 +37,18 @@ def change(c,enabled):
             return dict(assetCompression=enabled)
         if not current.is_symlink():raise Failure('Prepare this legacy runtime before changing asset storage.')
         original=runtime_inventory(c,source)
-        if manifest.get('artifacts') and original!=manifest['artifacts']:raise Failure('Runtime integrity check failed; current game was kept.')
-        before={p:assets.identity(p) for p in source.rglob('*') if p.is_file()}
+        finder_metadata=set()
+        if sealed := manifest.get('artifacts'):
+            # Finder creates untracked metadata beside game assets when browsing a runtime.
+            for name in original['files'].keys()-sealed['files'].keys():
+                path=source/name
+                if path.name=='.DS_Store':
+                    with path.open('rb') as stream:
+                        if stream.read(8)==b'\0\0\0\x01Bud1':
+                            finder_metadata.add(path)
+                            del original['files'][name]
+            if original!=sealed:raise Failure('Runtime integrity check failed; current game was kept.')
+        before={p:assets.identity(p) for p in source.rglob('*') if p.is_file() and p not in finder_metadata}
         def logical_size(p):
             if not assets.is_compressed(p):return p.stat().st_size
             with assets.Reader(p) as reader:return reader.size
@@ -53,7 +63,10 @@ def change(c,enabled):
         if shutil.disk_usage(root).free<required+(256<<20):raise Failure('Not enough local space to verify a replacement asset image. Existing game was kept.')
         releases=root/'releases';releases.mkdir(exist_ok=True);stage=releases/('.assets-'+uuid.uuid4().hex);target=None
         try:
-            clone_tree(source,stage,c.progress);convert_files(c,stage,enabled)
+            clone_tree(source,stage,c.progress)
+            for path in finder_metadata:
+                (stage/path.relative_to(source)).unlink(missing_ok=True)
+            convert_files(c,stage,enabled)
             manifest.update(assetCompression=enabled,artifacts=runtime_inventory(c,stage));atomic(stage/'manifest.json',manifest);validate_runtime(stage)
             c.check()
             if current.resolve()!=source or any(assets.identity(p)!=v for p,v in before.items()):raise Failure('Runtime changed during conversion; original kept.')

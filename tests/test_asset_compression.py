@@ -28,6 +28,27 @@ class AssetCompressionTests(unittest.TestCase):
         self.quiet(asset_storage.uncompress,self.c)
         self.assertEqual((active/'romfs.img').read_bytes(),original);self.assertFalse(self.c.game()['assetCompressionRequested'])
         self.assertEqual(self.fixture.saved(),b'keep my save')
+    def test_finder_metadata_is_ignored_but_changed_game_files_are_rejected(self):
+        from incremental import runtime_inventory
+        manifest=self.runtime/'manifest.json'
+        base=json.loads(manifest.read_text())
+        base['artifacts']=runtime_inventory(self.c,self.runtime)
+        atomic(manifest,base)
+        metadata=b'\0\0\0\x01Bud1' + b'Finder metadata'
+        for folder in (self.runtime,self.runtime/'profile'):
+            (folder/'.DS_Store').write_bytes(metadata)
+        module=self.runtime/'modules/main.patched.bin'
+        original=module.read_bytes()
+        module.write_bytes(b'X'*len(original))
+        with self.assertRaisesRegex(Failure,'Runtime integrity check failed'):
+            self.quiet(asset_storage.compress,self.c)
+        self.assertEqual((self.local/'current').resolve(),self.runtime.resolve())
+        module.write_bytes(original)
+        self.quiet(asset_storage.compress,self.c)
+        current=self.local/'current'
+        self.assertTrue(assets.is_compressed(current/'romfs.img'))
+        self.assertEqual(list(current.rglob('.DS_Store')),[])
+
     def test_older_host_only_sets_future_preference(self):
         (self.runtime/'dmhost').write_bytes(b'old host');original=(self.runtime/'romfs.img').read_bytes()
         result=self.quiet(asset_storage.compress,self.c)
