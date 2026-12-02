@@ -144,6 +144,22 @@ struct GameDetail: View {
     @State private var confirmClean=false
     @State private var managementExpanded=false
     @State private var detailsExpanded=true
+    private func packageSize(_ bytes:Int64) -> String {
+        // Keep small differences between large base/update packages visible.
+        if bytes>=1_000_000_000 {
+            return (Double(bytes)/1_000_000_000).formatted(.number.precision(.fractionLength(3))) + " GB"
+        }
+        return ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file)
+    }
+    private func exactSize(_ bytes:Int64) -> String {bytes.formatted() + " " + L("字节")}
+    private func storageField(_ title:String,bytes:Int64?) -> some View {
+        HStack {
+            Text(L(title))
+            Spacer()
+            Text(bytes.map {ByteCountFormatter.string(fromByteCount:$0,countStyle:.file)} ?? L("无法读取"))
+                .monospacedDigit()
+        }.font(.caption)
+    }
     var body:some View {
         ScrollView {
         GlassEffectContainer(spacing:12) {
@@ -210,11 +226,15 @@ struct GameDetail: View {
                                             Spacer(minLength:8)
                                             Text(package.display.isEmpty ? "v\(package.version)" : package.display).monospacedDigit()
                                         }.font(.callout.weight(.medium))
-                                        HStack(alignment:.firstTextBaseline,spacing:8){
-                                            Text(package.titleId).monospaced().textSelection(.enabled)
-                                            Spacer(minLength:8)
-                                            Text(ByteCountFormatter.string(fromByteCount:package.size,countStyle:.file)).fixedSize()
-                                        }.font(.caption).foregroundStyle(.secondary)
+                                        Text(package.titleId).monospaced().textSelection(.enabled).font(.caption).foregroundStyle(.secondary)
+                                        if let size=package.contentSize {
+                                            Text(L(package.contentSizeKind=="archives" ? "内容归档" : "展开内容") + " · " + packageSize(size)).font(.caption).foregroundStyle(.secondary).help(exactSize(size))
+                                        } else {
+                                            Text(L("内容大小未知")).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        if let stored=package.storedSize {
+                                            Text(L("容器内数据") + " · " + packageSize(stored)).font(.caption).foregroundStyle(.secondary).help(exactSize(stored))
+                                        }
                                         if let filename = package.sourceFilename, !filename.isEmpty {
                                             Text(filename)
                                                 .font(.caption)
@@ -224,6 +244,18 @@ struct GameDetail: View {
                                     }.frame(maxWidth:.infinity,alignment:.leading)
                                 }
                             }
+                        }
+                    }
+                    if let storage=game.storage {
+                        Divider()
+                        Text(L("存储空间")).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        storageField("托管源文件",bytes:storage.managedSources)
+                        storageField("构建缓存",bytes:storage.buildCache)
+                        storageField("游戏运行文件",bytes:storage.gameFiles)
+                        storageField("本地文件总计",bytes:storage.total)
+                        Text(L("源文件按容器计数一次。游戏运行文件包含已准备的资源、运行版本和着色器数据。大小按文件字节计算；APFS 克隆、压缩和共享数据可能使实际磁盘占用不同。")).font(.caption).foregroundStyle(.secondary)
+                        if game.sourceKind=="nup" {
+                            Text(L("展开内容是每个包的未压缩文件大小；容器内数据是其压缩后的数据大小。共享数据可能属于多个包，因此不能相加作为磁盘占用。")).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }.padding(.horizontal,12).padding(.bottom,12).frame(maxWidth:.infinity,alignment:.leading)

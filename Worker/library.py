@@ -264,11 +264,15 @@ def catalog(c):
     from engine import inspect_source
     try: selected_engine = inspect_source(c)
     except Failure: selected_engine = None
-    if selected_engine: refresh_container_metadata(c)
+    if selected_engine:
+        refresh_container_metadata(c)
+        __import__('storage').refresh_archive_sizes(c)
     c.begin('读取游戏库',1,1); cat=c.catalog(); ps=profiles(c.engine) if selected_engine else {}
     from incremental import pipeline_version
     pipeline=pipeline_version()
     for g in cat['games']:
+        __import__('storage').package_contents(c,g)
+        g['storage']=__import__('storage').describe(c,g)
         g['buildMissing']=requirements(g,ps.get(g['id']),bool(selected_engine and selected_engine.get('derivedProfiles')))
         g['missing']=list(g['buildMissing']); g['compatibility']=ps.get(g['id'],{}).get('compatibility','unsupported')
         p=ps.get(g['id'])

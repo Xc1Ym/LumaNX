@@ -142,7 +142,7 @@ def import_game(c, folder):
                     stage=Path(temporary)/'content';copy_tree(c,source,stage,expected)
                     c.check();stage.rename(dest)
             recorded.append(package|dict(sourceKind='dump',metadataSchema=2,path=str(dest.relative_to(c.library)),
-                size=expected['size'],treeSha256=expected['sha256'],sha256=package_hash(package,expected['sha256'])))
+                size=expected['size'],contentSize=expected['size'],contentSizeKind='expanded',treeSha256=expected['sha256'],sha256=package_hash(package,expected['sha256'])))
         duplicate=bool(game and game['packages']==recorded)
         if game is None:
             game=dict(id=tid,name=profile['name'],packages=[],hidden=False);cat['games'].append(game)

@@ -6,6 +6,7 @@ struct NSPPackage: Codable, Identifiable {
     var id: String { "\(sha256):\(titleId):\(type):\(version)" }
     var titleId: String; var baseId: String; var version: Int; var type: String; var name: String; var display: String
     var path: String; var size: Int64; var sha256: String; var builds: [String:String]
+    var contentSize: Int64?; var storedSize: Int64?; var contentSizeKind: String?
     var sourceFilename: String?
 
     var retailVersion: (value: String, fromFilename: Bool)? {
@@ -29,12 +30,16 @@ struct NSPPackage: Codable, Identifiable {
 
     var kindName: String { ["base":L("本体"),"update":L("更新"),"dlc":"DLC"][type] ?? L("未知内容") }
 }
+struct GameStorage: Codable {
+    var managedSources: Int64?; var buildCache: Int64?; var gameFiles: Int64?; var total: Int64?
+}
 struct Game: Codable, Identifiable {
     var id: String; var name: String; var display: String; var packages: [NSPPackage]; var hidden: Bool
     var compatibility: String?; var missing: [String]?; var cover: String?; var ready: Bool?; var needsPreparation: Bool?; var inputConfig:Bool?; var preparationMode:String?; var preparationVersion:String?
     var assetCompression: Bool?
     var assetCompressionCapable: Bool?
     var assetCompressionRequested: Bool?
+    var storage: GameStorage?
     var runtimeVersion: String?
     var runtimeInternalVersion: String?
     var runtimeRetailVersion: String?
