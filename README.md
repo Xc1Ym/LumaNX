@@ -62,6 +62,10 @@ NUP imports verify the container and every file hash, keep one managed copy for 
 
 Updates are used as complete trees without overlaying the base again. Missing required versions or mismatched build IDs block preparation. A game cannot mix NUP, package and directory sources. Directory imports use the library's existing caches, saves and runtime rollback. Only Mac preparation is enabled; IPA export is disabled. LumaNX automated checks use synthetic files; real-game acceptance still requires gameplay testing. Compare upstream's [folder format](https://github.com/seedds/nxnative#switch-2-games) and [game notes](https://github.com/seedds/nxnative/blob/main/dm/games/040074A01BF12000/README.md).
 
+### In-app updates
+
+The app version footer checks for newer stable releases from the official GitHub repository. Open the update link to read the changelog, download the update, or download and install it. Downloaded images are checked against the release digest, and staged apps must match the expected bundle identifier, version, architecture and code signature. Installation waits until running, paused and queued tasks have finished. The replacement restarts with the same application-data directory.
+
 ## Interface
 
 Captured on **2026-10-30** from a **0.2.19 UI preview build**, in light appearance with an isolated, empty data directory. No games, keys or player data are shown. The setup assistant illustrates components needing attention in this preview.
