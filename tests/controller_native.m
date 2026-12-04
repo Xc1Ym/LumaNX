@@ -29,6 +29,10 @@ void dm_focus_set(int s) {(void)s;}
 void dm_audio_suspend(int s) {(void)s;}
 void dm_gfx_suspend(int s) {(void)s;}
 // The input tests never start a game window or drive its frame scheduler.
+void dm_lan_apply_saved_peers(void) {abort();}
+void dm_lan_discovery_start(void) {abort();}
+uint64_t dm_gfx_capture_next(void (*cb)(void *, void *), void *ctx) {(void)cb;(void)ctx;abort();}
+void dm_gfx_capture_cancel(uint64_t id) {(void)id;abort();}
 void dm_fstep_settle(void) {abort();}
 void mtl_present_edr(float potential, float live) {(void)potential;(void)live;abort();}
 int mtl_link_vrr_120_hz(int hz) {(void)hz;abort();}
@@ -171,6 +175,9 @@ static void set_window_focus(int focused) {
 
 int main(void) {
     @autoreleasepool {
+#if __has_include("input_map.h")
+        pad_map_default(&g_padmap);
+#endif
         GCController *snapshot=[GCController controllerWithExtendedGamepad];
         NamedController *c=[NamedController new];
         IdentityPad *pad=[IdentityPad new];pad.identity=c;pad.backing=snapshot.extendedGamepad;c.testPad=pad;
