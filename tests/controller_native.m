@@ -160,6 +160,15 @@ uint64_t now_ns(void) {
 - (GCControllerDirectionPad *)rightThumbstick {return self.backing.rightThumbstick;}
 @end
 
+static void set_window_focus(int focused) {
+#if __has_include("front_mac_input.h")
+    input_sync(focused, 0, 0);
+#else
+    if (focused) input_resume();
+    else input_release();
+#endif
+}
+
 int main(void) {
     @autoreleasepool {
         GCController *snapshot=[GCController controllerWithExtendedGamepad];
@@ -228,12 +237,12 @@ int main(void) {
         pads_motion_changed(nil);
         unsigned clearsBeforeRelease=hid_motion_clears[p];
 #endif
-        input_release();assert(received[p]==0&&axes[p][0]==0);pad_read(pad);assert(received[p]==0);
+        set_window_focus(0);assert(received[p]==0&&axes[p][0]==0);pad_read(pad);assert(received[p]==0);
 #if __has_include("motion_pro_mac.h")
         assert(hid_motion_clears[p]==clearsBeforeRelease+1);
         testControllers=@[other];
 #endif
-        g_input_on=1;pad_read(pad);assert(received[p]&DM_BTN_A);
+        set_window_focus(1);assert(received[p]&DM_BTN_A);
         pads_changed(c);assert(received[p]==0&&axes[p][0]==0);assert(g_held[p]==nil);
 #if __has_include("motion_pro_mac.h")
         assert(hid_motion_clears[p]==clearsBeforeRelease+2);
@@ -256,11 +265,11 @@ int main(void) {
         assert(rumbleSinks[bp]==dm_switch2_rumble);
         s2pad_read(&bluetooth);
         assert(received[bp]==(DM_BTN_A|DM_BTN_R)&&axes[bp][0]>0&&axes[bp][3]<0);
-        input_release();assert(switch2Active==0);
+        set_window_focus(0);assert(switch2Active==0);
         assert(received[bp]==0&&axes[bp][0]==0&&axes[bp][3]==0);
         assert(joyClears[bp][0]==1&&joyClears[bp][1]==1);
         s2pad_read(&bluetooth);assert(received[bp]==0);
-        g_input_on=1;s2pad_read(&bluetooth);assert(received[bp]==(DM_BTN_A|DM_BTN_R));
+        set_window_focus(1);assert(switch2Active==1&&received[bp]==(DM_BTN_A|DM_BTN_R));
         testSwitch2Pads=NULL;s2pad_detach(&bluetooth);
         assert(s2pad_player(&bluetooth)==-1&&rumbleSinks[bp]==NULL);
         assert(received[bp]==0&&axes[bp][0]==0&&axes[bp][3]==0);

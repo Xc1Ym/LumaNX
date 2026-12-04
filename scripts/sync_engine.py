@@ -46,6 +46,14 @@ def patch_controller(root):
         if old in text or 'dm_pad_face(g)' in text or text.count('luma_face_buttons(g)') != 1:
             raise RuntimeError('Controller patch did not apply cleanly: '+name)
         path.write_text(text)
+    # Zero the entire Steam Controller state without a missing-field warning
+    # from the input harness's -Werror build.
+    hid = root/'dm/host/pad_hid_mac.h'
+    if hid.is_file():
+        text = hid.read_text()
+        fixed = text.replace('(pad_steam){{0}}', '(pad_steam){0}')
+        if fixed != text:
+            hid.write_text(fixed)
 
 
 def patch_sdk_compatibility(root):
@@ -206,13 +214,23 @@ def patch_metalfx_compatibility(root):
 
 
 def patch_asset_compression(root):
-    patch = ROOT/'scripts/patches/asset_compression.patch'
+    patches = ROOT/'scripts/patches'
+    patch = patches/'asset_compression.patch'
     # Apply against the staged tree, even when it is nested inside LumaNX.
     env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(root.parent))
-    result = subprocess.run(['git', 'apply', str(patch)], cwd=root, env=env,
-                            capture_output=True, text=True)
-    if result.returncode:
-        raise RuntimeError('Upstream asset compression interface changed: '+result.stderr.strip())
+    fs = 'dm/host/hle_fs.c'
+    if 'rr = read_at(fd, base + off, buf, sz, &got, &reprep);' in (root/fs).read_text():
+        variants = [
+            [f'--exclude={fs}', str(patch)],
+            [str(patches/'asset_compression_read_at.patch')],
+        ]
+    else:
+        variants = [[str(patch)]]
+    for args in variants:
+        result = subprocess.run(['git', 'apply', *args], cwd=root, env=env,
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError('Upstream asset compression interface changed: '+result.stderr.strip())
 
 
 def sync(checkout, target):
