@@ -10,7 +10,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/'Worker'),str(ROOT/'scripts')]
 from bundled_engine import inventory, verify_bundle
 from engine_fixture import make_engine
-from sync_engine import sync, patch_ci_compatibility, patch_sdk_compatibility
+from sync_engine import asset_compression_patches, patch_ci_compatibility, patch_sdk_compatibility, sync
 
 
 COMPRESSION_FILES = (
@@ -36,7 +36,8 @@ class EngineSyncTests(unittest.TestCase):
             dest = self.source/name
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(ROOT/'Engine/nxnative'/name, dest)
-        self.git('apply', '--reverse', str(ROOT/'scripts/patches/asset_compression.patch'))
+        for args in reversed(asset_compression_patches(self.source)):
+            self.git('apply', '--reverse', *args)
         self.commit()
 
     def git(self,*args):
