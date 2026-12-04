@@ -79,6 +79,24 @@ final class AppUpdaterTests: XCTestCase {
         }
     }
 
+    func testRejectsSignedDMGWithoutArm64Executable() throws {
+        try withFolder { folder in
+            let volume = folder.appendingPathComponent("volume",isDirectory:true)
+            let replacement = volume.appendingPathComponent("LumaNX.app",isDirectory:true)
+            let destination = folder.appendingPathComponent("LumaNX.app",isDirectory:true)
+            try writeBundle(replacement,version:version,architecture:"x86_64")
+            try writeBundle(destination,version:"0.4.9")
+            try tool("/usr/bin/codesign",["--force","--sign","-",replacement.path])
+            let image = folder.appendingPathComponent("fixture.dmg")
+            try tool("/usr/bin/hdiutil",["create","-srcfolder",volume.path,"-format","UDZO","-volname","UpdateFixture",image.path])
+            let release = makeRelease(try Data(contentsOf:image))
+            XCTAssertThrowsError(try AppUpdateInstaller.stage(image:image,release:release,destination:destination)) {
+                XCTAssertEqual($0 as? AppUpdateError,.invalidApp)
+            }
+            XCTAssertEqual(try bundleVersion(destination),"0.4.9")
+        }
+    }
+
     private func makeRelease(_ data: Data) -> AppUpdateRelease {
         let sha = SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
         return AppUpdateRelease(version:version,notes:"",sha256:sha,size:Int64(data.count))
@@ -91,13 +109,13 @@ final class AppUpdaterTests: XCTestCase {
         try run(folder)
     }
 
-    private func writeBundle(_ bundle: URL, version: String) throws {
+    private func writeBundle(_ bundle: URL, version: String, architecture: String = "arm64") throws {
         let contents = bundle.appendingPathComponent("Contents",isDirectory:true)
         let binaries = contents.appendingPathComponent("MacOS",isDirectory:true)
         try FileManager.default.createDirectory(at:binaries,withIntermediateDirectories:true)
         let source = bundle.deletingLastPathComponent().appendingPathComponent("fixture.c")
         try Data("int main(void) { return 0; }".utf8).write(to:source)
-        try tool("/usr/bin/clang",["-arch","arm64",source.path,"-o",binaries.appendingPathComponent("LumaNX").path])
+        try tool("/usr/bin/clang",["-arch",architecture,source.path,"-o",binaries.appendingPathComponent("LumaNX").path])
         try FileManager.default.removeItem(at:source)
         let info = ["CFBundleIdentifier":"org.nsmac.launcher","CFBundleExecutable":"LumaNX",
                     "CFBundlePackageType":"APPL","CFBundleShortVersionString":version,"CFBundleVersion":"1"]

@@ -232,7 +232,7 @@ enum AppUpdateInstaller {
         try release.verify(image)
         let fm = FileManager.default
         let parent = destination.deletingLastPathComponent()
-        guard destination.pathExtension == "app", destination == destination.resolvingSymlinksInPath(),
+        guard destination.pathExtension == "app", destination.path == destination.resolvingSymlinksInPath().path,
               fm.isWritableFile(atPath:parent.path) else { throw AppUpdateError.installationFailed }
         let work = parent.appendingPathComponent(".LumaNX-update-" + UUID().uuidString, isDirectory:true)
         do {
@@ -250,14 +250,16 @@ enum AppUpdateInstaller {
         attached = true
         let mounted = mount.appendingPathComponent("LumaNX.app",isDirectory:true)
         let staged = work.appendingPathComponent("Previous.app",isDirectory:true)
-        guard mounted == mounted.resolvingSymlinksInPath() else { throw AppUpdateError.invalidApp }
+        guard mounted.path == mounted.resolvingSymlinksInPath().path else { throw AppUpdateError.invalidApp }
         try run("/usr/bin/ditto",[mounted.path,staged.path])
         let plistURL = staged.appendingPathComponent("Contents/Info.plist")
         guard let info = try PropertyListSerialization.propertyList(from:Data(contentsOf:plistURL),format:nil) as? [String:Any],
               info["CFBundleIdentifier"] as? String == "org.nsmac.launcher",
               info["CFBundleShortVersionString"] as? String == release.version,
               info["CFBundleExecutable"] as? String == "LumaNX" else { throw AppUpdateError.invalidApp }
-        try run("/usr/bin/lipo",["-verify_arch","arm64",staged.appendingPathComponent("Contents/MacOS/LumaNX").path])
+        guard Bundle(url:staged)?.executableArchitectures?.contains(where: { $0.int32Value == CPU_TYPE_ARM64 }) == true else {
+            throw AppUpdateError.invalidApp
+        }
         try run("/usr/bin/codesign",["--verify","--deep","--strict",staged.path])
         try run("/usr/bin/hdiutil",["detach",mount.path])
         attached = false
