@@ -77,7 +77,7 @@ def metadata(c, parser, n):
         required = {'main'} | (set(registered) - {'display'})
         if not required.issubset(builds):
             raise Failure('解包目录缺少有效的 NSO 代码模块。')
-        # Check the profile marker without unpacking a potentially huge RomFS.
+        # A profile marker may be a file or directory. Check it without unpacking RomFS.
         directory=parser.romfs_of(k,base)
         marker=profile.get('romfs_marker','')
         isdir=True
@@ -86,7 +86,6 @@ def metadata(c, parser, n):
             child=next(((isdir,i) for name,isdir,i in n.children(directory) if name==os.fsencode(part)),None)
             if child is None: raise Failure('游戏资源缺少配置指定的文件。')
             isdir,directory=child
-        if marker and isdir: raise Failure('游戏资源缺少配置指定的文件。')
         packages.append(dict(titleId=tid if version==0 else f'{app+0x800:016X}',baseId=tid,
             type='base' if version==0 else 'update',version=version,name=profile['name'],
             display=profile['builds'].get(f'v{version}',{}).get('display',f'v{version}'),builds=builds))

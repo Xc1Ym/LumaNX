@@ -31,7 +31,7 @@ class NupGameTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix="nup-中文's-");self.root=Path(self.tmp.name)
         self.engine=self.root/'engine'
-        for rel in ('scripts/pack_nup.py','dm/tools/romfs_image.py','dm/tools/nacp.py'):
+        for rel in ('scripts/pack_nup.py','dm/tools/romfs_image.py','dm/tools/nacp.py','dm/tools/npdm.py'):
             dest=self.engine/rel;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/'Engine/nxnative'/rel,dest)
         folder=self.engine/'dm/games'/TITLE;folder.mkdir(parents=True)
         (folder/'game.tsv').write_text(f'name\tSynthetic Switch 2\npackage\tv{VERSION}\nshader_versions\tv{VERSION}\n'
@@ -244,6 +244,15 @@ class NupGameTests(unittest.TestCase):
             self.assertEqual(self.c.catalog()['games'],[]);self.assertFalse(cover.exists())
             self.assertFalse(list((self.c.library/'sources').rglob('*.nup')))
             self.assertFalse(list(cover.parent.glob('.cover-*')))
+
+    def test_directory_romfs_marker_is_accepted_by_preview_and_import(self):
+        profile=self.engine/'dm/games'/TITLE/'game.tsv'
+        profile.write_text(profile.read_text().replace('romfs_marker\tdir/marker', 'romfs_marker\tdir'))
+        preview=self.quiet(library.scan_import,self.c)['entries'][0]
+        self.assertNotIn('error',preview)
+        self.assertEqual(preview['requirements'],[])
+        self.imported()
+        self.assertEqual(self.game()['missing'],[])
 
     def test_marker_intermediate_file_has_resource_error(self):
         tree=self.tree();tree['romfs']={'dir':b'file instead of directory'}
