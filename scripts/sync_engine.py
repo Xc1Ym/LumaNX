@@ -213,20 +213,22 @@ def patch_metalfx_compatibility(root):
     path.write_text(text)
 
 
-def patch_asset_compression(root):
+def asset_compression_patches(root):
     patches = ROOT/'scripts/patches'
-    patch = patches/'asset_compression.patch'
-    # Apply against the staged tree, even when it is nested inside LumaNX.
-    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(root.parent))
+    legacy = str(patches/'asset_compression.patch')
     fs = 'dm/host/hle_fs.c'
-    if 'rr = read_at(fd, base + off, buf, sz, &got, &reprep);' in (root/fs).read_text():
-        variants = [
-            [f'--exclude={fs}', str(patch)],
+    if '\nstatic Result read_at(int fd, ' in (root/fs).read_text():
+        return [
+            [f'--exclude={fs}', legacy],
             [str(patches/'asset_compression_read_at.patch')],
         ]
-    else:
-        variants = [[str(patch)]]
-    for args in variants:
+    return [[legacy]]
+
+
+def patch_asset_compression(root):
+    # Apply against the staged tree, even when it is nested inside LumaNX.
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(root.parent))
+    for args in asset_compression_patches(root):
         result = subprocess.run(['git', 'apply', *args], cwd=root, env=env,
                                 capture_output=True, text=True)
         if result.returncode:
