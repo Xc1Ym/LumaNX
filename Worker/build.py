@@ -668,3 +668,5 @@ def launch(c):
 
 # Storage maintenance changes no producer inputs or stage fingerprints.
 build = __import__('compact_cache').after_build(build)
+# Retention changes no stage inputs and must not invalidate compiler caches.
+build = __import__('recovery').after_build(build)

@@ -81,6 +81,10 @@ final class WorkerOutput: @unchecked Sendable {
         get { preferences.prepareAfterImport ?? true }
         set { preferences.prepareAfterImport = newValue; savePreferences() }
     }
+    var removeOldBuildsAfterRebuild: Bool {
+        get { preferences.removeOldBuildsAfterRebuild ?? true }
+        set { preferences.removeOldBuildsAfterRebuild = newValue; savePreferences() }
+    }
     var appearance: AppAppearance {
         get { AppAppearance(rawValue:preferences.appearance ?? "system") ?? .system }
         set { preferences.appearance = newValue.rawValue; applyAppearance(); savePreferences() }
@@ -417,6 +421,7 @@ final class WorkerOutput: @unchecked Sendable {
         let id = UUID().uuidString.lowercased()
         if operation=="catalog" {catalogWorkers+=1}
         var req: [String:Any] = ["schema":1,"taskId":id,"operation":operation,"privateRoot":privateRoot.path,"resources":resources.path,"engineDir":preferences.engineDir ?? "","library":preferences.library.isEmpty ? privateRoot.appendingPathComponent("unconfigured").path : preferences.library,"libraryId":preferences.libraryId,"developerDir":preferences.developerDir,"parentPid":ProcessInfo.processInfo.processIdentifier]
+        if operation == "build" { req["removeOldBuildsAfterRebuild"] = removeOldBuildsAfterRebuild }
         extra.forEach { req[$0] = $1 }
         // Environment setup must remain available when an old library drive is offline.
         if ["preflight","prepareEngine","installMetal","uninstallMetal","converterStatus","conversionKeys","convertFiles"].contains(operation) {

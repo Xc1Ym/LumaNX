@@ -646,6 +646,10 @@ struct SettingsView: View {
                     }
                     Divider()
                     Toggle(L("导入后自动准备支持的游戏"),isOn:Binding(get:{store.prepareAfterImport},set:{store.prepareAfterImport=$0})).toggleStyle(.switch).controlSize(.small)
+                    Toggle(L("重新准备成功后删除旧构建"),
+                           isOn:Binding(get:{store.removeOldBuildsAfterRebuild},set:{store.removeOldBuildsAfterRebuild=$0}))
+                        .toggleStyle(.switch).controlSize(.small)
+                        .help(L("仅删除被本次重新准备替换的运行版本。若要保留旧版本以便回退，请关闭此选项。"))
                 }
             }
             GlassPanel {

@@ -192,6 +192,7 @@ class IncrementalBuildTests(unittest.TestCase):
         self.assertEqual(self.delta(lambda: None), [])
 
     def test_controller_edit_updates_only_host_and_preserves_workspace(self):
+        self.c.r['removeOldBuildsAfterRebuild'] = False
         first=self.build();workspace=self.work
         delta=self.delta(lambda:(self.source/'dm/host/controller_native.h').write_text('controller revision 2'))
         self.assertEqual(delta,['host']);self.assertEqual(self.work,workspace)
@@ -426,6 +427,38 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, gp, provisional=False, 
         self.assertEqual(self.delta(lambda:(self.work/'tools/dmhost').write_text('tampered')),['host'])
         self.assertEqual(self.delta(lambda:(self.work/'extract/v1114112/RomFS/extra').write_text('extra')),['unpack'])
         self.assertEqual(self.delta(lambda:(self.work/'shader/vk/vk_shaders.metallib').unlink()),['shaders'])
+
+    def test_successful_rebuild_prunes_only_unreferenced_releases_in_its_slot(self):
+        first = Path(self.build()['path'])
+        slot = first.parent.parent
+        other = slot/'nextendo-shared/releases'/first.name
+        other.mkdir(parents=True)
+        atomic(other/'manifest.json',read(first/'manifest.json'))
+        self.c.r['removeOldBuildsAfterRebuild'] = False
+        self.tool_versions['metal'] = 'metal2'
+        retained = Path(self.build()['path'])
+        self.assertTrue(first.is_dir())
+        (slot/'previous-test').symlink_to(first.relative_to(slot))
+
+        del self.c.r['removeOldBuildsAfterRebuild']
+        self.tool_versions['metal'] = 'metal3'
+        result = self.build()
+        current = Path(result['path'])
+        self.assertEqual((slot/'current').resolve(),current)
+        self.assertEqual(result['oldBuildsRemoved'],1)
+        self.assertTrue(first.is_dir())
+        self.assertTrue(other.is_dir())
+        self.assertFalse(retained.exists())
+
+    def test_cached_prepare_keeps_existing_rollback_releases(self):
+        self.c.r['removeOldBuildsAfterRebuild'] = False
+        first = Path(self.build()['path'])
+        self.tool_versions['metal'] = 'metal-retained'
+        current = self.build()['path']
+        self.c.r['removeOldBuildsAfterRebuild'] = True
+        result = self.build()
+        self.assertEqual(result['path'], current)
+        self.assertTrue(first.exists())
 
     def test_failed_or_cancelled_host_preserves_old_release_and_retries_only_host(self):
         self.build();current=self.c.library/'games'/TITLE/'current';old=current.resolve()

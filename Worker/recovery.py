@@ -1,6 +1,7 @@
 """Managed save snapshots and validated runtime switching, serialized with gameplay."""
 from __future__ import annotations
 import ctypes
+from functools import wraps
 import json
 import math
 import os
@@ -13,7 +14,7 @@ import tempfile
 import time
 import uuid
 
-from core import Failure, atomic, clone, contained, digest, read
+from core import Cancelled, Failure, atomic, clone, contained, digest, read
 
 
 def game_root(c, category, game_id):
@@ -158,6 +159,40 @@ def releases(c, game_id):
     return sorted(result,key=lambda r:r['created'],reverse=True)
 
 
+def prune_old_releases(c, game_id, installed):
+    """Keep the newly active release, links, and any interrupted NAS publication."""
+    root = game_root(c, 'games', game_id)
+    folder = root/'releases'
+    if (installed.parent != folder or folder.resolve() != folder
+            or installed.is_symlink() or not installed.is_dir()
+            or (root/'current').resolve() != installed):
+        raise Failure('运行版本不可用，请刷新列表后重试。')
+    with c.lock():
+        protected = {link.resolve() for link in root.iterdir() if link.is_symlink()}
+        nas = c.game().get('nasRuntime') or {}
+        legacy_pin = None
+        if not nas.get('slot'):
+            name = nas.get('localRelease')
+            if isinstance(name, str) and Path(name).name == name:
+                protected.add(folder/name)
+            else:
+                legacy_pin = nas.get('manifestHash')
+        removed = 0
+        for release in releases(c, game_id):
+            name = release['id']
+            if not re.fullmatch(r'(?:(?:[0-9a-f]{24}|assets)-[0-9]+|(?:restored|nas-local)-[0-9a-f]{32})', name):
+                continue
+            path = folder/name
+            if any(target.is_relative_to(path) for target in protected):
+                continue
+            if legacy_pin and digest(path/'manifest.json') == legacy_pin:
+                continue
+            c.check()
+            shutil.rmtree(path)
+            removed += 1
+        return removed
+
+
 def list_recovery(c):
     game_id=c.game()['id'];c.begin('读取存档备份与运行版本',1,1)
     root=game_root(c,'backups',game_id);backups=[]
@@ -191,3 +226,28 @@ def activate(c):
             os.replace(link,root/'current')
         finally: link.unlink(missing_ok=True)
         return {'releaseId':identifier,'safetyBackupId':safety['id'] if safety else None}
+
+
+def after_build(producer):
+    """Retire old runtimes after installation, outside expensive stage recipes."""
+    @wraps(producer)
+    def wrapped(c, target='macos'):
+        current = c.library/'games'/c.r.get('gameId', '')/'current'
+        previous = current.resolve() if current.exists() else None
+        result = producer(c, target)
+        installed = result.get('path')
+        if (target != 'macos' or c.r.get('removeOldBuildsAfterRebuild', True) is not True
+                or not installed or Path(installed) == previous
+                or any(d.get('code') == 'shader_partial' for d in c.job.get('diagnostics', []))):
+            return result
+        try:
+            with c.lock('execution'):
+                result = dict(result, oldBuildsRemoved=prune_old_releases(c,c.r['gameId'],Path(installed)))
+        except Cancelled:
+            pass  # The validated replacement is already installed.
+        except (Failure,OSError) as error:
+            from diagnostics import make
+            c.report(make(c, 'old_build_cleanup_failed', '新版本已安装，但未能清理所有旧构建。',
+                          '检查游戏库的访问权限后，可在下次重新准备时清理。', detail=error, severity='warning'))
+        return result
+    return wrapped

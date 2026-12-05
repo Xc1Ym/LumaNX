@@ -68,6 +68,10 @@ After a successful build or IPA export, LumaNX stores large build artifacts in a
 
 The next build automatically restores exact files locally before checking stage hashes. Unchanged stages reuse their results without extraction, rewriting or shader compilation. Restoration needs temporary space for the expanded files; changed game data or toolchains can still invalidate dependent stages. Objects are verified before originals are removed, and interrupted compaction or restoration is resumable. Databases with pending SQLite WAL data remain expanded. **Clear Build Cache** still removes both expanded and compressed rebuild caches.
 
+### Superseded runtime retention
+
+Settings offers **Remove previous builds after a successful rebuild**, enabled by default. Disable it to keep old releases for rollback. Cleanup runs only after a new runtime is verified and activated; cache hits, failed builds, cancelled builds, partial shader results and IPA exports do not retire runtime releases. Active links and an interrupted NAS publication's local release remain protected. Build caches, managed sources and saves are separate from this policy.
+
 ## Interface
 
 Captured on **2026-10-30** from a **0.2.19 UI preview build**, in light appearance with an isolated, empty data directory. No games, keys or player data are shown. The setup assistant illustrates components needing attention in this preview.
