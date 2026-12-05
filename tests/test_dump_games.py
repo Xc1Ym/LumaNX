@@ -98,6 +98,12 @@ class DumpGameTests(unittest.TestCase):
         self.assertEqual(library.requirements(game,profile,True),[])
         self.assertEqual(derived.plan(game,profile,True)['mode'],'registered')
 
+    def test_directory_romfs_marker_is_accepted(self):
+        profile=self.engine/'dm/games'/TITLE/'game.tsv'
+        profile.write_text(profile.read_text().replace('romfs_marker\tmarker','romfs_marker\tempty'))
+        self.imported()
+        self.assertEqual(self.game()['missing'],[])
+
     def test_scan_parent_finds_dump_without_keys(self):
         parent=self.root/'scan';parent.mkdir();self.source.rename(parent/'game')
         self.c.r['paths']=[str(parent)];self.imported()

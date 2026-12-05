@@ -1093,7 +1093,7 @@
   },
   {
     "source": "游戏资源缺少配置指定的文件。",
-    "en": "Game resources are missing a file required by the profile."
+    "en": "Game resources are missing a path required by the profile."
   },
   {
     "source": "Vulkan 着色器库缺失。",
@@ -3946,6 +3946,22 @@
   {
     "source": "下次启动时生效。",
     "en": "Applies on next launch."
+  },
+  {
+    "source": "引擎修订版本未记录",
+    "en": "Not recorded"
+  },
+  {
+    "source": "nxnative 引擎可更新",
+    "en": "nxnative update available"
+  },
+  {
+    "source": "重新准备游戏即可使用新版 nxnative。当前版本仍可启动。",
+    "en": "Prepare the game again to use the newer nxnative. You can still launch the current build."
+  },
+  {
+    "source": "比较 nxnative 修订版本",
+    "en": "Compare nxnative revisions"
   },
   {
     "source": "重新准备成功后删除旧构建",

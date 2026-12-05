@@ -29,6 +29,35 @@ struct NSPPackage: Codable, Identifiable {
 
     var kindName: String { ["base":L("本体"),"update":L("更新"),"dlc":"DLC"][type] ?? L("未知内容") }
 }
+struct OfflineEngineStatus: Codable {
+    enum Change: String, Codable {
+        case update, different
+    }
+
+    var builtRevision: String?
+    var selectedRevision: String?
+    var change: Change?
+    var highlight: String?
+
+    var updateRevision: String? {
+        guard change == .update, let selectedRevision, selectedRevision != builtRevision else { return nil }
+        return selectedRevision
+    }
+
+    var revisionSummary: String {
+        let built = builtRevision.map { String($0.prefix(7)) } ?? L("引擎修订版本未记录")
+        return updateRevision.map { "\(built) → \(String($0.prefix(7)))" } ?? built
+    }
+
+    var comparisonURL: URL? {
+        guard let builtRevision, let selectedRevision = updateRevision,
+              [builtRevision, selectedRevision].allSatisfy({
+                  $0.range(of: #"^[0-9a-f]{40}$"#, options: .regularExpression) != nil
+              }) else { return nil }
+        return URL(string: "https://github.com/seedds/nxnative/compare/\(builtRevision)...\(selectedRevision)")
+    }
+}
+
 struct Game: Codable, Identifiable {
     var id: String; var name: String; var display: String; var packages: [NSPPackage]; var hidden: Bool
     var compatibility: String?; var missing: [String]?; var cover: String?; var ready: Bool?; var needsPreparation: Bool?; var inputConfig:Bool?; var preparationMode:String?; var preparationVersion:String?
@@ -38,6 +67,7 @@ struct Game: Codable, Identifiable {
     var runtimeVersion: String?
     var runtimeInternalVersion: String?
     var runtimeRetailVersion: String?
+    var offlineEngineStatus: OfflineEngineStatus?
     var buildMissing: [String]?
     var archived: Bool?
     var archivePath: String?

@@ -14,6 +14,7 @@ import library
 import runtime_archive
 
 GAME='040074A01BF12000'
+OFFLINE_ENGINE=dict(revision='a'*40, launcherVersion='0.4.7', launcherBuild='31')
 
 
 class RuntimeArchiveTests(unittest.TestCase):
@@ -34,7 +35,8 @@ class RuntimeArchiveTests(unittest.TestCase):
         (shaders/'key_b.metallib').write_bytes(b'synthetic shader')
         (shaders/'key_b.metal').write_bytes(b'generated source'*10000)
         (runtime/'shaders/cas-abc.db').write_bytes(b'build cache'*10000)
-        atomic(runtime/'manifest.json',dict(schema=1,gameId=GAME,chain='abc',graphics='nvn',version='v458752',internalVersion='v458752',retailVersion='3.2.0',preparationMode='registered'))
+        atomic(runtime/'manifest.json',dict(schema=1,gameId=GAME,chain='abc',graphics='nvn',version='v458752',internalVersion='v458752',retailVersion='3.2.0',preparationMode='registered',
+                                                 engine='bundled-fixture',offlineEngine=OFFLINE_ENGINE))
         saves=self.library/'saves'/GAME;saves.mkdir(parents=True);(saves/'save.dat').write_bytes(b'keep my save')
         self.runtime=runtime
 
@@ -53,6 +55,7 @@ class RuntimeArchiveTests(unittest.TestCase):
         self.assertEqual(self.saved(), b'keep my save')
         self.assertTrue((remote / 'romfs/assets').is_file())
         self.assertFalse((remote / 'runtime.zip').exists())
+        self.assertEqual(self.c.game()['nasRuntime']['offlineEngine'], OFFLINE_ENGINE)
         (remote / 'modules/main.patched.bin').write_bytes(b'replaced! module')
         (remote / 'dmhost').write_bytes(b'replaced! host')
         self.c.r['recordPerformance'] = True
@@ -218,10 +221,12 @@ class RuntimeArchiveTests(unittest.TestCase):
         self.assertEqual(self.saved(),b'keep my save')
         self.assertTrue((archived/'runtime.zip').is_file())
         self.assertTrue(entry['compressed']);self.assertLess(entry['size'],entry['runtimeSize'])
+        self.assertEqual(entry['offlineEngine'], OFFLINE_ENGINE)
         self.assertEqual((entry['retailVersion'], entry['internalVersion']), ('3.2.0', 'v458752'))
         self.assertEqual(self.c.catalog()['games'][0]['runtimeArchive']['path'],str(archived))
         restored=self.quiet(runtime_archive.restore,self.c)
         self.assertTrue((self.local/'current/dmhost').is_file());self.assertTrue(restored['archiveKept'])
+        self.assertEqual(json.loads((self.local/'current/manifest.json').read_text())['offlineEngine'], OFFLINE_ENGINE)
         self.assertEqual(self.saved(),b'keep my save');self.assertTrue(archived.exists())
         self.assertFalse((self.local/'current/shaders/cas-abc.db').exists())
         import os
@@ -288,6 +293,24 @@ class RuntimeArchiveTests(unittest.TestCase):
             game=self.quiet(library.catalog,self.c)['games'][0]
             self.assertFalse(game['ready']);self.assertTrue(game['archived']);self.assertEqual(game['missing'],[])
             self.assertTrue(game['buildMissing'])
+
+    def test_catalog_keeps_offline_engine_status_after_moving_to_nas(self):
+        import nas_play
+        self.archive.mkdir()
+        self.c.resource = self.root/'resources'
+        self.c.engine = self.c.resource/'Engine/nxnative'
+        self.c.engine.mkdir(parents=True)
+        current='b'*40
+        atomic(self.c.engine/'manifest.json', dict(revision=current))
+        atomic(self.c.resource/'product.json', dict(version='0.4.7', build='32'))
+        info=dict(fingerprint='bundled-new',derivedProfiles=False,inputConfig=False)
+        with patch('engine.inspect_source',return_value=info),patch.object(library,'refresh_container_metadata'):
+            local_status=self.quiet(library.catalog,self.c)['games'][0]['offlineEngineStatus']
+            self.quiet(nas_play.publish,self.c)
+            game=self.quiet(library.catalog,self.c)['games'][0]
+        self.assertTrue(game['playingFromNAS'])
+        self.assertEqual(game['offlineEngineStatus'],local_status)
+        self.assertEqual(local_status,dict(builtRevision=OFFLINE_ENGINE['revision'],selectedRevision=current,change='update'))
 
     def test_library_cannot_be_its_own_archive_destination(self):
         self.c.r['archiveRoot']=str(self.library/'archive')
