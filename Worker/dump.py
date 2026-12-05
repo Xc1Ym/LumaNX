@@ -99,7 +99,7 @@ def scan(c, folder):
         required=profile.get('modules','main').split()
         if any(name not in builds for name in required): raise Failure('解包目录缺少有效的 NSO 代码模块。')
         marker=profile.get('romfs_marker')
-        if marker and not (path/'romfs'/marker).is_file(): raise Failure('游戏资源缺少配置指定的文件。')
+        if marker and not (path/'romfs'/marker).exists(): raise Failure('游戏资源缺少配置指定的文件。')
         packages.append(dict(titleId=tid if version==0 else f'{int(tid,16)+0x800:016X}',baseId=tid,
             type='base' if version==0 else 'update',version=version,name=profile['name'],
             display=profile['builds'].get(f'v{version}',{}).get('display',f'v{version}'),builds=builds,source=path))

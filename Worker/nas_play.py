@@ -191,7 +191,7 @@ def publish(c):
                 or modules != module_inventory(expected)):
             raise Failure(CODE_ERROR)
         _space(destination, expected)
-        entry.update({key: manifest[key] for key in ('internalVersion', 'retailVersion', 'retailVersionSource') if key in manifest})
+        entry.update({key: manifest[key] for key in ('internalVersion', 'retailVersion', 'retailVersionSource', 'engine', 'offlineEngine') if key in manifest})
         catalog = c.catalog()
         item = next(item for item in catalog['games'] if item['id'] == game['id'])
         previous = (item.get('nasRuntime') or {}).get('id')
