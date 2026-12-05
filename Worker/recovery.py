@@ -173,10 +173,13 @@ def prune_old_releases(c, game_id, installed):
         protected = {link.resolve() for directory in slots if directory.is_dir() and not directory.is_symlink()
                      for link in directory.iterdir() if link.is_symlink()}
         nas = c.game().get('nasRuntime') or {}
+        legacy_pin = None
         if (nas.get('slot') or '') == ('' if slot == root else slot.name):
             name = nas.get('localRelease')
             if isinstance(name, str) and Path(name).name == name:
                 protected.add(folder/name)
+            else:
+                legacy_pin = nas.get('manifestHash')
         removed = 0
         for release in releases(c, game_id, slot):
             name = release['id']
@@ -184,6 +187,8 @@ def prune_old_releases(c, game_id, installed):
                 continue
             path = folder/name
             if any(target.is_relative_to(path) for target in protected):
+                continue
+            if legacy_pin and digest(path/'manifest.json') == legacy_pin:
                 continue
             c.check()
             shutil.rmtree(path)

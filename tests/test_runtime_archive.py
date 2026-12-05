@@ -87,6 +87,43 @@ class RuntimeArchiveTests(unittest.TestCase):
         self.assertEqual(nas_play.launch_paths(self.c, self.c.game(), current),
                          (current, current / 'dmhost', current / 'modules'))
 
+    def test_interrupted_nas_publish_protects_its_local_runtime_on_rebuild(self):
+        import nas_play
+        import recovery
+        import shutil
+        self.archive.mkdir()
+        current = self.local/'current'
+        old = self.runtime.resolve().with_name('a'*24 + '-1')
+        self.runtime.rename(old)
+        current.unlink()
+        current.symlink_to(old.relative_to(self.local.resolve()))
+        manifest = json.loads((old/'manifest.json').read_text())
+        atomic(old/'manifest.json', dict(manifest, created=1))
+        rmtree = shutil.rmtree
+
+        def interrupt(path, *args, **kwargs):
+            if Path(path) == old:
+                raise OSError('interrupted after NAS registration')
+            return rmtree(path, *args, **kwargs)
+
+        with patch.object(nas_play.shutil, 'rmtree', side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, 'interrupted after NAS registration'):
+                self.quiet(nas_play.publish, self.c)
+        self.assertFalse(current.is_symlink())
+        self.assertEqual(self.c.game()['nasRuntime']['localRelease'], old.name)
+        installed = old.with_name('b'*24 + '-2')
+        installed.mkdir()
+        atomic(installed/'manifest.json', dict(manifest, created=2))
+        current.symlink_to(installed.relative_to(self.local.resolve()))
+        self.assertEqual(recovery.prune_old_releases(self.c, GAME, installed), 0)
+        self.assertTrue(old.is_dir())
+        # Publications from older app versions have only the manifest digest.
+        catalog = self.c.catalog()
+        del catalog['games'][0]['nasRuntime']['localRelease']
+        self.c.save_catalog(catalog)
+        self.assertEqual(recovery.prune_old_releases(self.c, GAME, installed), 0)
+        self.assertTrue(old.is_dir())
+
     def test_legacy_nas_launch_stages_modules_only_after_verification(self):
         import build
         import nas_play
