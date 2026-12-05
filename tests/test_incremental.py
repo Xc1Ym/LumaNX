@@ -169,6 +169,16 @@ class IncrementalBuildTests(unittest.TestCase):
     def delta(self, change):
         before=self.events();change();self.build();return self.events()[len(before):]
 
+    def test_compacted_build_restores_without_rerunning_any_producer(self):
+        import compact_cache
+        with patch.object(compact_cache, 'MIN_BYTES', 1):
+            self.build()
+            before = self.events()
+            self.assertTrue(compact_cache.manifest(self.work)['files'])
+            self.build()
+            self.assertEqual(self.events(), before)
+            self.assertTrue(compact_cache.manifest(self.work)['files'])
+
     def test_container_build_uses_current_engine_extract_tail(self):
         script = self.source / 'scripts/build_ipa_from_nsp.py'
         script.write_text(SCRIPT.replace(

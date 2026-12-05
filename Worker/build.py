@@ -48,6 +48,7 @@ class ShaderProgress:
 class Stages:
     def __init__(self,c,root,graph=None,legacy=None):
         from incremental import cache_object, checkpoints
+        __import__('compact_cache').restore(c, root)
         self.c=c; self.root=root; self.file=root/'checkpoints.json'; self.saved=checkpoints(self.file)
         self.warningfile=root/'checkpoint-warnings.json';self.warnings=cache_object(self.warningfile)
         self.graph=graph;self.legacy=legacy or {}
@@ -663,5 +664,7 @@ def launch(c):
         return {'gameId':g['id']}
 
 
+# Storage maintenance changes no producer inputs or stage fingerprints.
+build = __import__('compact_cache').after_build(build)
 # Retention changes no stage inputs and must not invalidate compiler caches.
 build = __import__('recovery').after_build(build)
