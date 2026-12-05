@@ -393,6 +393,24 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, gp, provisional=False, 
         self.cancel_host=False;before=self.events();self.build()
         self.assertEqual(self.events()[len(before):],['host'])
 
+    def test_build_reads_registered_sources_from_nas_and_preserves_runtime_when_offline(self):
+        import managed_sources
+        share=(self.root/'source-share').resolve()
+        location={'root':str(share),'gameId':TITLE}
+        for package in self.packages:
+            remote=managed_sources.nas_path(package,location)
+            remote.parent.mkdir(parents=True,exist_ok=True)
+            (self.c.library/package['path']).rename(remote)
+            package['nasSource']=location
+        self.save_game()
+        self.build()
+        current=self.c.library/'games'/TITLE/'current'
+        release=current.resolve(strict=True)
+        self.assertEqual((current/'romfs/marker').read_text(),'asset')
+        share.rename(share.with_name('offline'))
+        with self.assertRaisesRegex(Failure,'Reconnect the NAS share'): self.build()
+        self.assertEqual(current.resolve(strict=True),release)
+
     def test_target_workspaces_are_separate(self):
         self.build();mac=self.work
         # Test the coordinator's target selection without a real iOS compiler.

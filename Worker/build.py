@@ -6,6 +6,7 @@ from inspect import signature
 from core import *
 from library import requirements, inspect
 import milestones as ms
+import managed_sources
 from shader_artifacts import generate_tables, validate_library
 
 class ShaderProgress:
@@ -424,14 +425,19 @@ def build(c,target='macos'):
         ms.plan(c,g,target,versions,gp,read(root/'identity.json',{}))
         base=next((x for x in g['packages'] if x['type']=='base' and x['version']==0),None)
         sources=list({x['path']:x for x in g['packages']}.values())
+        source_paths={}
+        remote_stamps={}
         ms.enter(c,'verify','校验游戏源文件');source_total=sum(x['size'] for x in sources);source_done=0
         for x in sources:
-            c.check(); p=c.library/x['path']
-            if g.get('sourceKind')=='dump':
-                import dump
-                dump.verify(c,x)
-            elif not p.is_file() or digest(p,lambda n,t:c.progress(source_done+n,source_total))!=x['sha256']: raise Failure('托管源文件已丢失或内容发生改变，请重新导入。')
+            c.check(); p=managed_sources.resolve(c,x); source_paths[x['path']]=p
+            try:
+                if x.get('nasSource'): remote_stamps[p]=managed_sources.stamp(p)
+                managed_sources.verify(c,x,p,lambda n,t:c.progress(source_done+n,source_total))
+            except OSError as error:
+                if x.get('nasSource'): raise Failure(managed_sources.RECONNECT) from error
+                raise
             source_done+=x['size']
+        cleanup.enter_context(managed_sources.explain_disconnect(remote_stamps))
         needed=max(sum(x['size'] for x in sources),g.get('sourceExpandedSize',0))*2+(10 if target=='ios' else 3)*2**30
         if shutil.disk_usage(c.library).free<needed and not st.saved: raise Failure(f'准备游戏需要约 {needed/2**30:.0f} GB 可用空间。')
         dirs={}
@@ -444,30 +450,35 @@ def build(c,target='macos'):
         extraction={} if modern else ({'app':int(g['id'],16)} if 'app' in fields else {})
         tail=[logs,int(g['id'],16),repo] if modern else [None,logs,gp]
         for index,ver in enumerate(versions):
-            upd=next((c.library/x['path'] for x in g['packages'] if x['type']=='update' and f"v{x['version']}"==ver),None)
+            upd=next((source_paths[x['path']] for x in g['packages'] if x['type']=='update' and f"v{x['version']}"==ver),None)
             d=root/'extract'/ver; dirs[ver]=d
             if g.get('sourceKind')=='dump':
-                st.run('解包与合并 '+ver,[d],lambda d=d,upd=upd: dump.extract(c,upd or c.library/base['path'],d),milestone=f'unpack-{index}')
+                import dump
+                st.run('解包与合并 '+ver,[d],lambda d=d,upd=upd: dump.extract(c,upd or source_paths[base['path']],d),milestone=f'unpack-{index}')
             elif g.get('sourceKind')=='nup':
                 import nup
                 package = next((p for p in g['packages'] if p['type'] in ('base', 'update') and f"v{p['version']}" == ver), None)
                 if package is None: raise Failure('NUP 中缺少所需游戏版本。')
-                source = contained(c.library, c.library / package['path'])
+                source = source_paths[package['path']]
                 st.run('解包与合并 '+ver,[d],lambda d=d,ver=ver,source=source:nup.extract(c,source,int(ver[1:]),d),milestone=f'unpack-{index}')
             else:
-                st.run('解包与合并 '+ver,[d],lambda ver=ver,upd=upd: up.extract(c.nx(),c.keys,root/'extract',ver,c.library/base['path'],upd,*tail,**extraction),milestone=f'unpack-{index}')
+                st.run('解包与合并 '+ver,[d],lambda ver=ver,upd=upd: up.extract(c.nx(),c.keys,root/'extract',ver,source_paths[base['path']],upd,*tail,**extraction),milestone=f'unpack-{index}')
         if own:
             import derived
             gp,sources_info=derived.prepare_profile(c,st,up,gp,root,repo,env,dirs[strategy['version']],strategy['version'])
             if st.graph: st.graph.profile=gp
             c.emit('message','按实际游戏版本生成配置与着色器；可玩性仍需验证。')
-        aoc=root/'aoc'; dlcs=[(int(x['titleId'],16),x['version'],c.library/x['path']) for x in g['packages'] if x['type']=='dlc']
+        aoc=root/'aoc'; dlcs=[(int(x['titleId'],16),x['version'],source_paths[x['path']]) for x in g['packages'] if x['type']=='dlc']
         def dlc():
             if g.get('sourceKind')=='dump': dump.extract_dlc(c,[p for p in g['packages'] if p['type']=='dlc'],aoc,gp.id)
             elif g.get('sourceKind')=='nup': nup.extract_registered_dlc(c, g['packages'], aoc)
             elif dlcs: up.extract_aoc(c.nx(),c.keys,repo,root,int(gp.id,16),{'dlc':dlcs},logs)
             else: aoc.mkdir(); (aoc/'.empty').write_text('no DLC')
         st.run('处理 DLC',[aoc],dlc,milestone='dlc')
+        managed_sources.check_stamps(remote_stamps)
+        for package in sources:
+            if package.get('nasSource') and package.get('sourceKind') == 'dump':
+                managed_sources.verify(c,package,source_paths[package['path']])
         patched=root/('patched_'+gp.get('package')); selected=dirs[gp.get('package')]
         def rewrite():
             up.rewrite(sys.executable, repo, selected / 'ExeFS', patched, env, logs, gp)
@@ -555,6 +566,7 @@ def build(c,target='macos'):
                         from ipa import validate_shaders
                         validate_shaders(sh/'ios',gp,repo)
                 st.run('转换并编译 Metal 着色器',[sh/'cache']+([sh/'ios'] if target=='ios' else []),shaders,milestone='shaders')
+        managed_sources.check_stamps(remote_stamps)
         if target == 'ios':
             from ipa import package
             ms.enter(c,'ipa')
