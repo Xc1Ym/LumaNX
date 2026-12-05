@@ -51,3 +51,8 @@ class BuildRetentionTests(unittest.TestCase):
         outside=self.c.library/'unrelated/releases'/('c'*24+'-3');outside.mkdir(parents=True)
         with self.assertRaises(Failure):recovery.prune_old_releases(self.c,TITLE,outside)
         self.assertTrue(self.old.is_dir());self.assertTrue(self.new.is_dir())
+    def test_missing_active_runtime_keeps_the_rollback_copy(self):
+        self.install(self.c,'macos')
+        self.new.rename(self.new.with_name('moved-away'))
+        with self.assertRaises(Failure):recovery.prune_old_releases(self.c,TITLE,self.new)
+        self.assertTrue(self.old.is_dir())

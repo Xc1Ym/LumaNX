@@ -141,9 +141,8 @@ def restore(c):
         return {'backupId':identifier,'safetyBackupId':safety['id'] if safety else None}
 
 
-def releases(c, game_id, slot=None):
-    root=game_root(c,'games',game_id) if slot is None else slot
-    folder=root/'releases'
+def releases(c, game_id):
+    root=game_root(c,'games',game_id);folder=root/'releases'
     if folder.is_symlink(): raise Failure('恢复目录包含符号链接，操作已停止。')
     current=(root/'current').resolve()
     result=[]
@@ -163,25 +162,23 @@ def releases(c, game_id, slot=None):
 def prune_old_releases(c, game_id, installed):
     """Keep the newly active release, links, and any interrupted NAS publication."""
     root = game_root(c, 'games', game_id)
-    slots = (root, root/'nextendo', root/'nextendo-shared')
-    slot = installed.parent.parent
-    folder = slot/'releases'
-    if (slot not in slots or folder.resolve() != folder or installed.is_symlink()
-            or (slot/'current').resolve() != installed):
+    folder = root/'releases'
+    if (installed.parent != folder or folder.resolve() != folder
+            or installed.is_symlink() or not installed.is_dir()
+            or (root/'current').resolve() != installed):
         raise Failure('运行版本不可用，请刷新列表后重试。')
     with c.lock():
-        protected = {link.resolve() for directory in slots if directory.is_dir() and not directory.is_symlink()
-                     for link in directory.iterdir() if link.is_symlink()}
+        protected = {link.resolve() for link in root.iterdir() if link.is_symlink()}
         nas = c.game().get('nasRuntime') or {}
         legacy_pin = None
-        if (nas.get('slot') or '') == ('' if slot == root else slot.name):
+        if not nas.get('slot'):
             name = nas.get('localRelease')
             if isinstance(name, str) and Path(name).name == name:
                 protected.add(folder/name)
             else:
                 legacy_pin = nas.get('manifestHash')
         removed = 0
-        for release in releases(c, game_id, slot):
+        for release in releases(c, game_id):
             name = release['id']
             if not re.fullmatch(r'(?:(?:[0-9a-f]{24}|assets)-[0-9]+|(?:restored|nas-local)-[0-9a-f]{32})', name):
                 continue
@@ -235,13 +232,12 @@ def after_build(producer):
     """Retire old runtimes after installation, outside expensive stage recipes."""
     @wraps(producer)
     def wrapped(c, target='macos'):
-        root = c.library/'games'/c.r.get('gameId', '')
-        previous = {(slot/'current').resolve() for slot in (root,root/'nextendo',root/'nextendo-shared')
-                    if (slot/'current').exists()}
+        current = c.library/'games'/c.r.get('gameId', '')/'current'
+        previous = current.resolve() if current.exists() else None
         result = producer(c, target)
         installed = result.get('path')
         if (target != 'macos' or c.r.get('removeOldBuildsAfterRebuild', True) is not True
-                or not installed or Path(installed) in previous
+                or not installed or Path(installed) == previous
                 or any(d.get('code') == 'shader_partial' for d in c.job.get('diagnostics', []))):
             return result
         try:
