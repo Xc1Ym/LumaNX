@@ -226,6 +226,7 @@ int main(void) {
         method_exchangeImplementations(discovery,fixtureDiscovery);testControllers=@[other];
         pads_changed(c);assert(received[p]==0 && received[second]==DM_BTN_A);
         int reconnected=pad_slot_take(&g_slots,(__bridge const void *)c,"reconnected");assert(reconnected==0);g_held[reconnected]=c;
+        testControllers=@[c,other];
         pad_read(pad);assert(received[reconnected]==DM_BTN_B);
         c.testCategory=@"XInput";pad_read(pad);assert(received[reconnected]==DM_BTN_A);
         c.testName=@"Unknown";c.testCategory=@"HID";pad_read(pad);assert(received[reconnected]==DM_BTN_A);
@@ -247,9 +248,9 @@ int main(void) {
         set_window_focus(0);assert(received[p]==0&&axes[p][0]==0);pad_read(pad);assert(received[p]==0);
 #if __has_include("motion_pro_mac.h")
         assert(hid_motion_clears[p]==clearsBeforeRelease+1);
-        testControllers=@[other];
 #endif
         set_window_focus(1);assert(received[p]&DM_BTN_A);
+        testControllers=@[other];
         pads_changed(c);assert(received[p]==0&&axes[p][0]==0);assert(g_held[p]==nil);
 #if __has_include("motion_pro_mac.h")
         assert(hid_motion_clears[p]==clearsBeforeRelease+2);
