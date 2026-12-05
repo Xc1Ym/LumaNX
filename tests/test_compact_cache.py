@@ -110,7 +110,7 @@ class CompactCacheTests(unittest.TestCase):
         self.c.game = lambda: dict(id=TITLE)
         self.c.emit = lambda *a: None
         self.c.buildGraph = SimpleNamespace(root=self.root)
-        for error in (OSError('full drive'), EOFError('truncated archive')):
+        for error in (OSError('full drive'), EOFError('truncated archive'), Cancelled()):
             with self.subTest(error=type(error).__name__), patch.object(cache, 'pack', side_effect=error):
                 result = cache.after_build(lambda c: dict(path='installed'))(self.c)
                 self.assertEqual(result, dict(path='installed'))

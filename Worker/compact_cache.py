@@ -15,7 +15,7 @@ import shutil
 import stat
 import uuid
 
-from core import Failure, atomic, read
+from core import Cancelled, Failure, atomic, read
 
 MANIFEST = 'compact-cache.json'
 MIN_BYTES = 8 << 20
@@ -342,6 +342,8 @@ def after_build(producer):
                     report = pack(c, graph.root)
                     collect(c, c.game()['id'])
                 result = dict(result, cacheCompaction=report)
+        except Cancelled:
+            c.emit('message', 'Build completed; cache compaction was cancelled.')
         except (Failure, OSError, EOFError, ValueError, zstd.ZstdError) as error:
             c.emit('message', 'Build completed; cache compaction was deferred: ' + str(error))
         return result
