@@ -432,6 +432,16 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, gp, provisional=False, 
         self.build()
         self.assertEqual(self.delta(lambda:(self.work/'extract/v1114112/RomFS/empty').rmdir()),['unpack'])
 
+    def test_new_offline_build_records_bundled_engine_revision(self):
+        revision = dict(revision='a'*40, launcherVersion='0.4.7', launcherBuild='31')
+        first = self.build()
+        with patch('offline_engine.bundled_revision',return_value=revision):
+            repeated = self.build()
+            self.assertEqual(first['cacheKey'], repeated['cacheKey'])
+            self.tool_versions['metal']='new-metal'
+            built = self.build()
+        self.assertEqual(read(Path(built['path'])/'manifest.json')['offlineEngine'], revision)
+
     def test_corrupt_ready_runtime_is_reinstalled_without_recompiling(self):
         self.build();current=self.c.library/'games'/TITLE/'current';old=current.resolve()
         self.assertEqual(self.delta(lambda:(current/'romfs/marker').write_text('tampered')),[])

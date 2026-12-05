@@ -112,7 +112,7 @@ def archive(c):
             identifier=uuid.uuid4().hex;runtime=read(lean/'manifest.json',{})
             manifest=dict(schema=1,id=identifier,gameId=game_id,created=time.time(),reason='runtimeArchive',
                           kind='lumanx-runtime',storage='zip',name=game.get('name',game_id),version=runtime.get('version',''),**expected)
-            version_fields = {key: runtime[key] for key in ('internalVersion', 'retailVersion', 'retailVersionSource') if key in runtime}
+            version_fields = {key: runtime[key] for key in ('internalVersion', 'retailVersion', 'retailVersionSource', 'engine', 'offlineEngine') if key in runtime}
             manifest.update(version_fields)
             manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2).encode('utf-8')
             manifest_hash = hashlib.sha256(manifest_bytes).hexdigest()
