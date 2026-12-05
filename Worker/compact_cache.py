@@ -1,4 +1,4 @@
-"""Lossless, local rebuild archives shared by a game's offline/online workspaces.
+"""Lossless, local rebuild archives shared by a game's macOS and iOS workspaces.
 
 Stage paths and checkpoint hashes stay unchanged. Restore runs under the build's
 execution lock before stage validation; packing runs only after a successful build.
@@ -37,9 +37,7 @@ def safe(root, relative):
 def location(c, root):
     root = Path(root)
     relative = root.relative_to(c.library / 'cache')
-    if len(relative.parts) not in (2, 3) or not re.fullmatch('[A-Fa-f0-9]{16}', relative.parts[0]):
-        raise Failure('Invalid build workspace; retained files were kept.')
-    if len(relative.parts) == 3 and relative.parts[1] not in ('nextendo', 'nextendo-shared'):
+    if len(relative.parts) != 2 or not re.fullmatch('[A-Fa-f0-9]{16}', relative.parts[0]):
         raise Failure('Invalid build workspace; retained files were kept.')
     safe(c.library, str(root.relative_to(c.library)))
     return safe(c.library, f'cache/{relative.parts[0]}/.compact/objects')
@@ -270,14 +268,12 @@ def workspaces(c, game_id):
     parent = safe(c.library, 'cache/' + game_id)
     if not parent.exists(): return []
     roots = []
-    for base in (parent, parent/'nextendo', parent/'nextendo-shared'):
-        if not base.exists() or base.is_symlink(): continue
-        for root in sorted(base.iterdir()):
-            if root.is_symlink() or not root.is_dir() or not (root/'identity.json').is_file(): continue
-            safe(parent, root.relative_to(parent))
-            identity = read(root/'identity.json', {})
-            if identity.get('game') == game_id and identity.get('target') in ('macos', 'ios'):
-                roots.append(root)
+    for root in sorted(parent.iterdir()):
+        if root.is_symlink() or not root.is_dir() or not (root/'identity.json').is_file(): continue
+        safe(parent, root.relative_to(parent))
+        identity = read(root/'identity.json', {})
+        if identity.get('game') == game_id and identity.get('target') in ('macos', 'ios'):
+            roots.append(root)
     return roots
 
 
@@ -286,12 +282,11 @@ def collect(c, game_id):
     # Read manifests even when an identity was damaged or removed; losing the
     # identity must never make a workspace's only archived copies collectible.
     parent = safe(c.library, 'cache/' + game_id)
+    if not parent.exists(): return 0
     roots = []
-    for base in (parent, parent/'nextendo', parent/'nextendo-shared'):
-        if not base.exists() or base.is_symlink(): continue
-        for root in base.iterdir():
-            if root.is_dir() and not root.is_symlink() and (root/MANIFEST).exists():
-                safe(parent, root.relative_to(parent)); roots.append(root)
+    for root in parent.iterdir():
+        if root.is_dir() and not root.is_symlink() and (root/MANIFEST).exists():
+            safe(parent, root.relative_to(parent)); roots.append(root)
     keep = {(r['sha256'], 'raw' if r.get('codec') == 'raw' else 'zst') for root in roots for r in manifest(root)['files'].values()}
     store = safe(c.library, f'cache/{game_id}/.compact/objects')
     removed = cleanup_temporary(c, store) + sum(cleanup_temporary(c, root) for root in roots)

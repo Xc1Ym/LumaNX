@@ -27,16 +27,16 @@ class CompactCacheTests(unittest.TestCase):
         self.threshold = patch.object(cache, 'MIN_BYTES', 1); self.threshold.start()
         self.root = self.workspace('offline')
     def tearDown(self): self.threshold.stop(); self.tmp.cleanup()
-    def workspace(self, name):
+    def workspace(self, name, target='macos'):
         root = self.library/'cache'/TITLE/name; root.mkdir(parents=True)
-        atomic(root/'identity.json', dict(game=TITLE, target='macos'))
+        atomic(root/'identity.json', dict(game=TITLE, target=target))
         return root
     def file(self, root=None, name='extract/v0/RomFS.img', data=b'game resource' * 4000):
         root = root or self.root; path = root/name; path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data); path.chmod(0o640)
         return path
-    def test_deduplicates_offline_online_and_restores_independent_exact_files(self):
-        other = self.workspace('nextendo-shared/online')
+    def test_deduplicates_mac_and_ios_and_restores_independent_exact_files(self):
+        other = self.workspace('ios', target='ios')
         first = self.file(); second = self.file(other); data = first.read_bytes()
         mtime = first.stat().st_mtime_ns
         cache.pack(self.c, self.root); cache.pack(self.c, other)

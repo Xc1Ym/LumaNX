@@ -64,7 +64,7 @@ Updates are used as complete trees without overlaying the base again. Missing re
 
 ### Compact rebuild caches
 
-After a successful build or IPA export, LumaNX stores large build artifacts in a per-game store shared by offline and Nextendo workspaces. Artifacts that match installed runtimes use independent APFS clones to share existing disk blocks; unique data is losslessly compressed. Identical artifacts are stored once. Clones remain valid if the installed runtime is removed. Engine snapshots, checkpoints, shader compiler results and other rebuild inputs are retained; installed runtimes, managed sources and saves are unchanged.
+After a successful build or IPA export, LumaNX stores large build artifacts in a per-game store shared by the macOS and iOS build workspaces. Artifacts that match installed runtimes use independent APFS clones to share existing disk blocks; unique data is losslessly compressed. Identical artifacts are stored once. Clones remain valid if the installed runtime is removed. Engine snapshots, checkpoints, shader compiler results and other rebuild inputs are retained; installed runtimes, managed sources and saves are unchanged.
 
 The next build automatically restores exact files locally before checking stage hashes. Unchanged stages reuse their results without extraction, rewriting or shader compilation. Restoration needs temporary space for the expanded files; changed game data or toolchains can still invalidate dependent stages. Objects are verified before originals are removed, and interrupted compaction or restoration is resumable. Databases with pending SQLite WAL data remain expanded. **Clear Build Cache** still removes both expanded and compressed rebuild caches.
 
