@@ -38,7 +38,7 @@ def checkpoints(path):
 
 
 def pipeline_version(target='macos'):
-    names=('incremental.py','build.py','core.py','derived.py','dump.py','nup.py')+(('ipa.py',) if target=='ios' else ())
+    names=('incremental.py','build.py','core.py','derived.py','dump.py','nup.py','runtime_payload.py','compressed_assets.py','asset_storage.py')+(('ipa.py',) if target=='ios' else ())
     return hash_value({name:digest(WORKER/name) for name in names})
 
 
@@ -87,17 +87,24 @@ def worker_recipe(kind):
         coordinator[name]=[ast.dump(n) for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in functions]
     entries={
         'unpack':{'build.py':('container_runner',),'dump.py':('extract',),'nup.py':('extract',)},
-        'dlc':{'build.py':('container_runner',),'dump.py':('extract_dlc',),'nup.py':('extract_dlc',)},
+        'dlc':{'build.py':('container_runner',),'dump.py':('extract_dlc',),'nup.py':('extract_registered_dlc',)},
         'profile':{'derived.py':('prepare_profile',)},
         'rewrite':{},
         'capture':{},
         'decode':{},
-        'split':{'derived.py':('detect_sources','oodle_decoder')},
+        'split':{'derived.py':('detect_sources','oodle_decoder','registered_shader_profile')},
         'shaders':{'build.py':('ShaderProgress',),'derived.py':('validate_tables',)},
         'host':{'build.py':('compile_host',)},
     }
-    return dict(common=common,coordinator=hash_value(coordinator),functions={name:python_recipe(WORKER/name,functions)
+    recipe=dict(common=common,coordinator=hash_value(coordinator),functions={name:python_recipe(WORKER/name,functions)
         for name,functions in entries.get(kind,{}).items()})
+    # This signed, exact-recipe mapping covers the reviewed telemetry-only
+    # update. No game inputs, commands or output formats changed. Any further
+    # producer edit changes the recipe and therefore cannot use this mapping.
+    compatibility=cache_object(WORKER/'telemetry_recipe_compatibility.json').get(f'{sys.version_info.major}.{sys.version_info.minor}',{}).get(kind,{})
+    if recipe==compatibility.get('telemetry') and isinstance(compatibility.get('producer'),dict):
+        return compatibility['producer']
+    return recipe
 
 
 def kind_of(name):
@@ -179,7 +186,7 @@ class Graph:
         script=self.source/'scripts/build_ipa_from_nsp.py'
         functions={'unpack':('extract',),'dlc':('extract_aoc',),'profile':('derive_profile','provisional_prep'),
             'rewrite':('rewrite',),'capture':('capture_glslc','capture_shaders','capture_vk'),
-            'decode':('decode_ue_shaders',),'split':('split_shaders',),
+            'decode':('decode_ue_shaders',),'split':('split_shaders','derive_profile'),
             'shaders':('build_shaders','build_vk_shaders','build_gl_shaders'), 'host':('build_mac_host',)}
         self.recipes={k:dict(upstream=python_recipe(script,v),worker=worker_recipe(k)) for k,v in functions.items()}
         self.group_keys={k:hash_value(v) for k,v in self.groups.items()}

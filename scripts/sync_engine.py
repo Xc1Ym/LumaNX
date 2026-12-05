@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Import a pinned public nxnative tree and reapply controller and SDK compatibility patches."""
+"""Import a pinned public nxnative tree and reapply LumaNX patches."""
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -45,6 +46,14 @@ def patch_controller(root):
         if old in text or 'dm_pad_face(g)' in text or text.count('luma_face_buttons(g)') != 1:
             raise RuntimeError('Controller patch did not apply cleanly: '+name)
         path.write_text(text)
+    # Zero the entire Steam Controller state without a missing-field warning
+    # from the input harness's -Werror build.
+    hid = root/'dm/host/pad_hid_mac.h'
+    if hid.is_file():
+        text = hid.read_text()
+        fixed = text.replace('(pad_steam){{0}}', '(pad_steam){0}')
+        if fixed != text:
+            hid.write_text(fixed)
 
 
 def patch_sdk_compatibility(root):
@@ -63,6 +72,7 @@ def patch_sdk_compatibility(root):
 
 def patch_ci_compatibility(root):
     """Keep upstream host tests valid on GitHub's virtual Apple Silicon Macs."""
+    patch_dyld_tests(root/'dm/host/tests')
     path = root/'dm/host/tests/t_save_sync.c'
     if not path.exists(): return
     text = path.read_text()
@@ -78,13 +88,56 @@ def patch_ci_compatibility(root):
     path.write_text(text.replace(old, fixed))
 
 
+def patch_dyld_tests(tests):
+    # The shared-cache reservation differs across systems. Check that the
+    # census counts system mappings and that the region report specifically
+    # classifies the cache address the running process received from dyld.
+    changes = {
+        't_crash_diag.m': {
+            'sgb < 10.0': 'sgb <= 0.0',
+        },
+        't_memstat.m': {
+            'sys_mib >= 10240': 'saw_shared_cache',
+            '#include <stdio.h>': '#include <stdio.h>\n#include <mach/mach.h>\n#include <mach-o/dyld_images.h>',
+            'unsigned long long sys_mib = 0;': (
+                'int saw_shared_cache = 0;\n'
+                '        task_dyld_info_data_t dyld_info = {0};\n'
+                '        mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;\n'
+                '        uintptr_t cache = 0;\n'
+                '        if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&dyld_info, &count) == KERN_SUCCESS\n'
+                '                && dyld_info.all_image_info_addr) {\n'
+                '            const struct dyld_all_image_infos *images = (const void *)(uintptr_t)dyld_info.all_image_info_addr;\n'
+                '            cache = images->sharedCacheBaseAddress;\n'
+                '        }'),
+            'if (strcmp(cols[2], "system") == 0) sys_mib += strtoull(cols[1], NULL, 10);': (
+                'if (cache && strcmp(cols[2], "system") == 0) {\n'
+                '                        uint64_t start = strtoull(cols[0], NULL, 16);\n'
+                '                        uint64_t length = strtoull(cols[1], NULL, 10) << 20;\n'
+                '                        if (start <= cache && cache - start < length) saw_shared_cache = 1;\n'
+                '                    }'),
+        },
+    }
+    for name, replacements in changes.items():
+        path = tests/name
+        if not path.is_file(): continue
+        text = path.read_text()
+        threshold = next(iter(replacements))
+        if threshold not in text: continue
+        if any(text.count(old) != 1 for old in replacements):
+            raise RuntimeError('Upstream shared-cache test interface changed: '+str(path))
+        for old, new in replacements.items():
+            text = text.replace(old, new)
+        path.write_text(text)
+
+
 def patch_metalfx_compatibility(root):
     path = root/'dm/gfx/nvn/nvn_mtl.m'
     if not path.exists(): return
     text = path.read_text()
     if 'colorContentOffsetX' not in text: return
     guard = '#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)'
-    available = 'if (@available(macOS 27.0, iOS 27.0, *)) {'
+    availability = 'if (@available(macOS 27.0, iOS 27.0, *))'
+    available = availability+' {'
     warning = 'if (c->base[DLSS_COLOR][0]'
     # Keep the nonzero-origin warning on older SDKs as well as older systems.
     # Runtime availability alone cannot hide properties absent from SDK 26.
@@ -115,11 +168,16 @@ def patch_metalfx_compatibility(root):
     expected = [expected_assignments(base) for base in ('c->base', 'a.base')]
     tail = text[block.end():]
     legacy = tail.startswith(' else '+warning)
-    deferred_warning = '    '+available+'} else '+warning
+    deferred_warnings = [
+        '    '+available+'} else if ('+base+'[DLSS_COLOR][0]'
+        for base in ('c->base', 'a.base')
+    ]
     guarded = assignments in expected and text[:block.start()].endswith(guard+'\n') and (
         tail.startswith(' else\n#endif\n'+block['indent']+warning) or tail.startswith('\n#endif\n'))
     if not guarded:
-        if assignments not in expected or (not legacy and text.count(deferred_warning) != 1):
+        deferred = [prefix for prefix in deferred_warnings if prefix in text]
+        if assignments not in expected or (not legacy and
+                (len(deferred) != 1 or text.count(deferred[0]) != 1)):
             raise RuntimeError('Upstream MetalFX offset interface changed: '+str(path))
         if legacy:
             tail = ' else\n#endif\n'+block['indent']+tail[len(' else '):]
@@ -128,22 +186,53 @@ def patch_metalfx_compatibility(root):
         text = text[:block.start()]+guard+'\n'+block[0]+tail
         if not legacy:
             # An SDK 26 build cannot set offsets even on OS 27, so keep warning there.
-            text = text.replace(deferred_warning, guard+'\n    '+available+'} else\n#endif\n    '+warning)
+            text = text.replace(deferred[0], guard+'\n    '+available+'} else\n#endif\n    '+
+                                deferred[0].split(' else ', 1)[1])
 
     # The reactive-mask usage spelling is also new in SDK 27. Preserve the
-    # deprecated SDK 26 spelling as the compile-time fallback.
-    availability = 'if (@available(macOS 27.0, iOS 27.0, *))'
-    usage_new = '        '+availability+' u = sc.reactiveMaskTextureUsage;'
-    usage_old = '        else u = sc.reactiveTextureUsage;'
-    usage_guarded = guard+'\n'+usage_new+'\n        else\n#endif'
-    if 'sc.reactiveMaskTextureUsage' in text:
-        if usage_guarded in text and text.count('        u = sc.reactiveTextureUsage;') == 1 and usage_old not in text:
-            pass
-        elif text.count(usage_new) == 1 and text.count(usage_old) == 1 and usage_guarded not in text:
-            text = text.replace(usage_new, usage_guarded).replace(usage_old, '        u = sc.reactiveTextureUsage;')
-        else:
-            raise RuntimeError('Upstream MetalFX reactive-mask interface changed: '+str(path))
+    # deprecated SDK 26 spelling as the compile-time fallback at each call site.
+    # Match both branches and their diagnostic pragmas, including on reimport.
+    usage = re.compile(
+        r'(?m)^(?P<guard>'+re.escape(guard)+r'\n)?'
+        r'(?P<new>(?P<indent> +)'+re.escape(availability)+r' (?P<name>\w+) = sc\.reactiveMaskTextureUsage;\n)'
+        r'(?(guard)(?P=indent)else\n#endif\n)'
+        r'(?P<pragmas>#pragma clang diagnostic push\n'
+        r'#pragma clang diagnostic ignored "-Wdeprecated-declarations"[^\n]*\n)'
+        r'(?P=indent)(?(guard)|else )(?P=name) = sc\.reactiveTextureUsage;\n'
+        r'(?=#pragma clang diagnostic pop\b)')
+
+    def guard_usage(match):
+        if match['guard']: return match[0]
+        indent = match['indent']
+        return (f'{guard}\n{match["new"]}{indent}else\n#endif\n'
+                f'{match["pragmas"]}{indent}{match["name"]} = sc.reactiveTextureUsage;\n')
+
+    text, guarded_usages = usage.subn(guard_usage, text)
+    if any(text.count('sc.'+prop) != guarded_usages for prop in ('reactiveMaskTextureUsage', 'reactiveTextureUsage')):
+        raise RuntimeError('Upstream MetalFX reactive-mask interface changed: '+str(path))
     path.write_text(text)
+
+
+def asset_compression_patches(root):
+    patches = ROOT/'scripts/patches'
+    legacy = str(patches/'asset_compression.patch')
+    fs = 'dm/host/hle_fs.c'
+    if '\nstatic Result read_at(int fd, ' in (root/fs).read_text():
+        return [
+            [f'--exclude={fs}', legacy],
+            [str(patches/'asset_compression_read_at.patch')],
+        ]
+    return [[legacy]]
+
+
+def patch_asset_compression(root):
+    # Apply against the staged tree, even when it is nested inside LumaNX.
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(root.parent))
+    for args in asset_compression_patches(root):
+        result = subprocess.run(['git', 'apply', *args], cwd=root, env=env,
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError('Upstream asset compression interface changed: '+result.stderr.strip())
 
 
 def sync(checkout, target):
@@ -171,6 +260,7 @@ def sync(checkout, target):
         patch_controller(stage)
         patch_sdk_compatibility(stage)
         patch_ci_compatibility(stage)
+        patch_asset_compression(stage)
         record = dict(schema=1, repository=UPSTREAM, revision=sha,
                       controllerPatch=hashlib.sha256((ROOT/'scripts/patches/controller_native.h').read_bytes()).hexdigest(), files=inventory(stage))
         (stage/'manifest.json').write_text(json.dumps(record, indent=2, sort_keys=True)+'\n')

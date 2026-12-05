@@ -28,6 +28,20 @@ void dm_touch_set(const dm_touch *t,int n) {(void)t;(void)n;}
 void dm_focus_set(int s) {(void)s;}
 void dm_audio_suspend(int s) {(void)s;}
 void dm_gfx_suspend(int s) {(void)s;}
+// The input tests never start a game window or drive its frame scheduler.
+void dm_lan_apply_saved_peers(void) {abort();}
+void dm_lan_discovery_start(void) {abort();}
+uint64_t dm_gfx_capture_next(void (*cb)(void *, void *), void *ctx) {(void)cb;(void)ctx;abort();}
+void dm_gfx_capture_cancel(uint64_t id) {(void)id;abort();}
+void dm_fstep_settle(void) {abort();}
+void mtl_present_edr(float potential, float live) {(void)potential;(void)live;abort();}
+int mtl_link_vrr_120_hz(int hz) {(void)hz;abort();}
+int mtl_hdr_requested(void) {abort();}
+void mtl_hdr_set_requested(int mode) {(void)mode;abort();}
+int mtl_hdr_game_native(void) {abort();}
+int mtl_hdr_mode_shown(int requested, int native) {(void)requested;(void)native;abort();}
+int mtl_hdr_mode_allowed(int mode, int native, int edr) {(void)mode;(void)native;(void)edr;abort();}
+int mtl_hdr_mode_next(int shown, int native, int edr) {(void)shown;(void)native;(void)edr;abort();}
 void dm_haptics_apple_init(void) {}
 void dm_haptics_apple_controller(int p,GCController *c) {(void)p;(void)c;}
 void dm_haptics_apple_shutdown(void) {}
@@ -87,6 +101,11 @@ const char *dm_cheats_skipped_name(int i) {(void)i;abort();}
 const char *dm_cheats_skipped_why(int i) {(void)i;abort();}
 int dm_cheats_nsources(void) {abort();}
 const char *dm_cheats_source(int i) {(void)i;abort();}
+// The input harness also never opens the NFC reader or loads game modules.
+int dm_game_imports(const char *prefix) {(void)prefix;abort();}
+int dm_amiibo_scan(const char *path) {(void)path;abort();}
+void dm_amiibo_remove(void) {abort();}
+int dm_amiibo_name(char *out, size_t cap) {(void)out;(void)cap;abort();}
 // The front end now publishes GameController and passive HID motion to the
 // service layer. Keep those sinks in the harness, like the pad/haptics sinks
 // above; the host's own tests cover sensor fusion and HID packet decoding.
@@ -100,6 +119,10 @@ static unsigned motion_clears[DM_PLAYERS], hid_motion_clears[DM_PLAYERS], joy_mo
 void dm_motion_clear(int p) {assert(p>=0&&p<DM_PLAYERS);motion_clears[p]++;}
 void dm_motion_clear_hid(int p) {assert(p>=0&&p<DM_PLAYERS);hid_motion_clears[p]++;}
 void dm_motion_clear_joy(int p,int side) {assert(p>=0&&p<DM_PLAYERS&&side>=0&&side<2);joy_motion_clears[p][side]++;}
+// Stick motion belongs to the HID service. The input harness never opens the
+// game menu, and the engine's t_hid covers the real setting and sensor output.
+int dm_stick_motion_enabled(void) {abort();}
+void dm_stick_motion_set(int enabled) {(void)enabled;abort();}
 uint64_t now_ns(void) {
     struct timespec t;assert(clock_gettime(CLOCK_MONOTONIC_RAW,&t)==0);
     return (uint64_t)t.tv_sec*1000000000ull+(uint64_t)t.tv_nsec;
@@ -141,8 +164,20 @@ uint64_t now_ns(void) {
 - (GCControllerDirectionPad *)rightThumbstick {return self.backing.rightThumbstick;}
 @end
 
+static void set_window_focus(int focused) {
+#if __has_include("front_mac_input.h")
+    input_sync(focused, 0, 0);
+#else
+    if (focused) input_resume();
+    else input_release();
+#endif
+}
+
 int main(void) {
     @autoreleasepool {
+#if __has_include("input_map.h")
+        pad_map_default(&g_padmap);
+#endif
         GCController *snapshot=[GCController controllerWithExtendedGamepad];
         NamedController *c=[NamedController new];
         IdentityPad *pad=[IdentityPad new];pad.identity=c;pad.backing=snapshot.extendedGamepad;c.testPad=pad;
@@ -209,12 +244,12 @@ int main(void) {
         pads_motion_changed(nil);
         unsigned clearsBeforeRelease=hid_motion_clears[p];
 #endif
-        input_release();assert(received[p]==0&&axes[p][0]==0);pad_read(pad);assert(received[p]==0);
+        set_window_focus(0);assert(received[p]==0&&axes[p][0]==0);pad_read(pad);assert(received[p]==0);
 #if __has_include("motion_pro_mac.h")
         assert(hid_motion_clears[p]==clearsBeforeRelease+1);
         testControllers=@[other];
 #endif
-        g_input_on=1;pad_read(pad);assert(received[p]&DM_BTN_A);
+        set_window_focus(1);assert(received[p]&DM_BTN_A);
         pads_changed(c);assert(received[p]==0&&axes[p][0]==0);assert(g_held[p]==nil);
 #if __has_include("motion_pro_mac.h")
         assert(hid_motion_clears[p]==clearsBeforeRelease+2);
@@ -237,11 +272,11 @@ int main(void) {
         assert(rumbleSinks[bp]==dm_switch2_rumble);
         s2pad_read(&bluetooth);
         assert(received[bp]==(DM_BTN_A|DM_BTN_R)&&axes[bp][0]>0&&axes[bp][3]<0);
-        input_release();assert(switch2Active==0);
+        set_window_focus(0);assert(switch2Active==0);
         assert(received[bp]==0&&axes[bp][0]==0&&axes[bp][3]==0);
         assert(joyClears[bp][0]==1&&joyClears[bp][1]==1);
         s2pad_read(&bluetooth);assert(received[bp]==0);
-        g_input_on=1;s2pad_read(&bluetooth);assert(received[bp]==(DM_BTN_A|DM_BTN_R));
+        set_window_focus(1);assert(switch2Active==1&&received[bp]==(DM_BTN_A|DM_BTN_R));
         testSwitch2Pads=NULL;s2pad_detach(&bluetooth);
         assert(s2pad_player(&bluetooth)==-1&&rumbleSinks[bp]==NULL);
         assert(received[bp]==0&&axes[bp][0]==0&&axes[bp][3]==0);

@@ -4,6 +4,8 @@ Readers opt into Path/open/os/mmap here; the real filesystem is untouched. A pat
 like /game/RomFS.img/Data/archive is a bounded view of that image entry. Ordinary
 paths retain their normal behavior, including writes to generated outputs.
 """
+from __future__ import annotations
+
 import builtins
 from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
@@ -26,14 +28,14 @@ MAGIC = b'DMROMFS1'
 
 
 class Image:
-    def __init__(self, path):
+    def __init__(self, path, opener=None, logical_size=None):
         self.path = _os.path.abspath(path)
         self.stat = _os.stat(self.path)
-        with builtins.open(self.path, 'rb') as f:
+        with (opener or builtins.open)(self.path, 'rb') as f:
             head = f.read(HEAD.size)
             if len(head) < HEAD.size: raise ValueError(f'invalid RomFS image header: {path}')
             magic, off, size, count = HEAD.unpack(head)
-            if magic != MAGIC or not 0 < count <= 0xffffffff or off < HEAD.size or off > self.stat.st_size or size != self.stat.st_size - off or count > size // ENT.size:
+            if magic != MAGIC or not 0 < count <= 0xffffffff or off < HEAD.size or off > (logical_size if logical_size is not None else self.stat.st_size) or size != (logical_size if logical_size is not None else self.stat.st_size) - off or count > size // ENT.size:
                 raise ValueError(f'invalid RomFS image header: {path}')
             f.seek(off); self.index = f.read(size)
         if len(self.index) != size: raise ValueError(f'incomplete RomFS image: {path}')
@@ -80,7 +82,7 @@ class Image:
     def children(self, k):
         a, b, _, _, t, _ = self.entry(k)
         if t: raise NotADirectoryError(self.path)
-        return [(_os.fsdecode(self.name(j)), j) for j in range(a, a + b)]
+        return ((_os.fsdecode(self.name(j)), j) for j in range(a, a + b))
 
 
 @functools.lru_cache(maxsize=8)
@@ -266,7 +268,12 @@ class Path(type(_Path())):
         if not _resolve(self): yield from super().glob(pattern, **kwargs); return
         if '/' not in pattern:
             yield from (p for p in self.iterdir() if fnmatch.fnmatchcase(p.name, pattern)); return
+        tail = pattern[3:] if pattern.startswith('**/') and '/' not in pattern[3:] else None
         for directory, dirs, files in walk(self):
+            if tail is not None:
+                for name in dirs + files:
+                    if fnmatch.fnmatchcase(name, tail): yield Path(directory) / name
+                continue
             for name in dirs + files:
                 p = Path(directory) / name; rel = p.relative_to(self).as_posix()
                 if fnmatch.fnmatchcase(rel, pattern) or (pattern.startswith('**/') and fnmatch.fnmatchcase(rel, pattern[3:])): yield p

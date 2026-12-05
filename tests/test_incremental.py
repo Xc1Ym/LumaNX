@@ -3,6 +3,7 @@
 No player games, keys or native game code are read or executed.
 """
 import contextlib
+import gzip
 import io
 import json
 import os
@@ -29,6 +30,7 @@ class Progress:
 def event(logs, name):
     with (logs.parent/'events').open('a') as f: f.write(name+'\\n')
 def extract(nx, keys, ex, version, base, update, extra, logs, gp, app):
+    assert extra is None and gp.id == f'{app:016X}'
     event(logs,'unpack')
     d=ex/version;(d/'ExeFS').mkdir(parents=True);(d/'RomFS').mkdir()
     code,asset=(update or base).read_text().split('|')
@@ -167,6 +169,18 @@ class IncrementalBuildTests(unittest.TestCase):
     def delta(self, change):
         before=self.events();change();self.build();return self.events()[len(before):]
 
+    def test_container_build_uses_current_engine_extract_tail(self):
+        script = self.source / 'scripts/build_ipa_from_nsp.py'
+        script.write_text(SCRIPT.replace(
+            "def extract(nx, keys, ex, version, base, update, extra, logs, gp, app):\n"
+            "    assert extra is None and gp.id == f'{app:016X}'",
+            "def extract(nx, keys, ex, version, base, update, logs, app, repo):\n"
+            "    assert app == 0x0100000000010000 and repo == logs.parent / 'engine'"))
+        result = self.build()
+        self.assertEqual(self.events().count('unpack'), 1)
+        self.assertEqual((Path(result['path']) / 'romfs/marker').read_text(), 'asset')
+        self.assertEqual(self.delta(lambda: None), [])
+
     def test_controller_edit_updates_only_host_and_preserves_workspace(self):
         first=self.build();workspace=self.work
         delta=self.delta(lambda:(self.source/'dm/host/controller_native.h').write_text('controller revision 2'))
@@ -177,12 +191,146 @@ class IncrementalBuildTests(unittest.TestCase):
         self.assertTrue((Path(first['path'])/'romfs/empty').is_dir())
         self.assertEqual(self.delta(lambda:None),[])
 
+    def test_capture_helper_never_reads_rejected_paths(self):
+        from types import SimpleNamespace
+
+        patched = self.root / 'patched_v0'
+        capture = self.root / 'nro_v0'
+        target = self.root / 'other'
+        target.mkdir()
+        (target / 'nro.tsv').write_text('fixture')
+        locate = unittest.mock.Mock(return_value=capture)
+        upstream = SimpleNamespace(captured_nros=locate)
+        self.assertIsNone(build.verified_captured_nros(self.c, upstream, patched))
+
+        capture.symlink_to(target, target_is_directory=True)
+        with self.assertRaises(Failure):
+            build.verified_captured_nros(self.c, upstream, patched)
+        capture.unlink()
+        capture.mkdir()
+        manifest = capture / 'nro.tsv'
+        for mode in ('missing', 'symlink', 'directory', 'fifo'):
+            with self.subTest(mode=mode):
+                if mode == 'symlink':
+                    manifest.symlink_to(target / 'nro.tsv')
+                elif mode == 'directory':
+                    manifest.mkdir()
+                elif mode == 'fifo':
+                    os.mkfifo(manifest)
+                with self.assertRaises(Failure):
+                    build.verified_captured_nros(self.c, upstream, patched)
+                if mode == 'directory':
+                    manifest.rmdir()
+                elif mode != 'missing':
+                    manifest.unlink()
+        locate.assert_not_called()
+
+    def test_retry_regenerates_deleted_or_modified_captured_nro_before_shader_reuse(self):
+        self.profile.write_text(self.profile.read_text().replace('graphics\tvulkan', 'graphics\tnvn'))
+        (self.profile.parent/'shader_map.tsv').write_text('vs_data.bin\t0\tvs\tkey\tsynthetic\n')
+        script = self.source / 'scripts/build_ipa_from_nsp.py'
+        script.write_text(script.read_text() + r"""
+import hashlib
+original_rewrite = rewrite
+original_split = split_shaders
+def captured_nros(patched):
+    path = patched.with_name('nro_' + patched.name.removeprefix('patched_'))
+    return path if (path / 'nro.tsv').exists() else None
+def rewrite(py, repo, exefs, out, env, logs, gp):
+    original_rewrite(py, repo, exefs, out, env, logs, gp)
+    capture = out.with_name('nro_' + out.name.removeprefix('patched_'))
+    capture.mkdir()
+    body = b'synthetic capture'
+    (capture / 'nro0.nro').write_bytes(body)
+    (capture / 'nro.tsv').write_text(f'nro0\t{hashlib.sha256(body).hexdigest()}\t{len(body)}\tgame.nrr\tcapture\n')
+def split_shaders(py, repo, roms, mains, pkg, env, logs, gp, **kwargs):
+    assert (Path(env['DM_NRO_DIR']) / 'nro0.nro').read_bytes() == b'synthetic capture'
+    original_split(py, repo, roms, mains, pkg, env, logs, gp, **kwargs)
+""")
+        self.build()
+        capture = self.work / 'nro_v1114112' / 'nro0.nro'
+        for change in (lambda: capture.unlink(), lambda: capture.write_bytes(b'x' * len(b'synthetic capture'))):
+            with self.subTest(change=change):
+                self.assertIn('rewrite', self.delta(change))
+                self.assertEqual(capture.read_bytes(), b'synthetic capture')
+        self.assertEqual(self.delta(lambda: None), [])
+
     def test_registered_nvn_cache_survives_controller_fix_and_legacy_adoption(self):
         self.profile.write_text(self.profile.read_text().replace('graphics\tvulkan','graphics\tnvn'))
         (self.profile.parent/'shader_map.tsv').write_text('vs_data.bin\t0\tvs\tkey\tsynthetic\n')
         self.build();(self.work/'stage-inputs.json').unlink()
         self.assertEqual(self.delta(lambda:(self.source/'dm/host/controller_native.h').write_text('controller revision 2')),['host'])
         self.assertEqual(self.compiler_invocations,1)
+
+    def test_dlc_shader_profile_is_reused_only_with_verified_split_outputs(self):
+        self.profile.write_text(self.profile.read_text().replace('graphics\tvulkan','graphics\tnvn'))
+        registered = 'vs_data.bin\t0\tvs\tkey\tsynthetic\n'
+        (self.profile.parent/'shader_map.tsv').write_text(registered)
+        (self.source/'dm/tools/nacp.py').write_text('# synthetic helper')
+        (self.source/'scripts/build_ipa_from_nsp.py').write_text(SCRIPT + r"""
+original_split = split_shaders
+def derive_profile(gp, folder, version, selected, modules, shader_only=False):
+    assert shader_only
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder/'game.tsv').write_bytes(gp.table('game.tsv').read_bytes())
+def split_shaders(py, repo, roms, mains, pkg, env, logs, gp, dlc_roms=(), derive_dlc=None):
+    original_split(py, repo, roms, mains, pkg, env, logs, gp)
+    if dlc_roms:
+        profile = derive_dlc()
+        profile.table('shader_map.tsv').write_text(gp.table('shader_map.tsv').read_text() + 'dlc shader\n')
+        pkg.with_name('pkg.dlc.key').write_text('synthetic proof\n')
+""")
+        dlc = self.c.library/'dlc.nsp'
+        dlc.write_text('synthetic DLC')
+        self.packages.append(dict(type='dlc',version=0,titleId='0100000000011001',baseId=TITLE,
+            path=dlc.name,size=dlc.stat().st_size,sha256=digest(dlc),builds={}))
+        self.save_game()
+        self.build()
+        installed = self.c.library/'games'/TITLE/'current/profile/shader_map.tsv'
+        self.assertEqual(installed.read_text(), registered + 'dlc shader\n')
+        self.assertEqual(self.delta(lambda: None), [])
+        cached = self.work/'shader-profiles'/TITLE/'shader_map.tsv'
+        self.assertIn('split', self.delta(lambda: cached.write_text('edited table')))
+        self.assertIn('split', self.delta(cached.unlink))
+        self.assertEqual(cached.read_text(), registered + 'dlc shader\n')
+        self.packages.pop()
+        self.assertIn('split', self.delta(self.save_game))
+        self.assertFalse(cached.parent.exists())
+        self.assertFalse((self.work/'shader/pkg.dlc.key').exists())
+        self.assertEqual(installed.read_text(), registered)
+
+    def test_registered_profile_without_tables_generates_and_validates_them(self):
+        self.profile.write_text(self.profile.read_text().replace('graphics\tvulkan', 'graphics\tnvn'))
+        prewarm = gzip.compress(b'fixture prewarm list')
+        (self.profile.parent/'pso_manifest.tsv.gz').write_bytes(prewarm)
+        (self.source/'dm/tools/nacp.py').write_text('# bundled upstream helper')
+        script = self.source/'scripts/build_ipa_from_nsp.py'
+        script.write_text(SCRIPT + r"""
+import shutil
+original_split = split_shaders
+def derive_profile(gp, folder, version, selected, modules, shader_only=False):
+    assert shader_only and version == 'v1114112' and modules == ['main']
+    folder.mkdir(parents=True, exist_ok=True)
+    for name in ('game.tsv', 'pso_manifest.tsv.gz'):
+        shutil.copyfile(gp.table(name), folder/name)
+def split_shaders(py, repo, roms, mains, pkg, env, logs, gp, provisional=False, write_tables=None):
+    assert write_tables and not provisional
+    assert Path(env['DM_GAMES_DIR']) == gp.dir.parent and env['DM_GAMES_FIRST'] == '1'
+    assert [p.parent.name for p in roms] == ['v1114112'] and len(mains) == 1
+    for name in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv'):
+        gp.table(name).write_text('vs_data.bin\t0\tvs\tkey\tsynthetic\n')
+    original_split(py, repo, roms, mains, pkg, env, logs, gp)
+""")
+        runtime = Path(self.build()['path'])
+        self.assertEqual(read(runtime/'manifest.json')['preparationMode'], 'registered')
+        self.assertEqual((runtime/'profile/pso_manifest.tsv.gz').read_bytes(), prewarm)
+        table = self.work/'registered-shaders'/TITLE/'shader_map.tsv'
+        self.assertEqual(table.read_bytes(), (runtime/'profile/shader_map.tsv').read_bytes())
+        self.assertFalse((self.work/'engine/dm/games'/TITLE/'shader_map.tsv').exists())
+        self.assertEqual(self.delta(lambda: None), [])
+        self.assertIn('split', self.delta(table.unlink))
+        self.assertIn('split', self.delta(lambda: table.write_text('modified table')))
+        self.assertEqual(table.read_bytes(), (runtime/'profile/shader_map.tsv').read_bytes())
 
     def test_registered_nvn_installs_and_reuses_packed_shader_library(self):
         self.profile.write_text(self.profile.read_text().replace('graphics\tvulkan','graphics\tnvn'))
@@ -320,6 +468,16 @@ class IncrementalBuildTests(unittest.TestCase):
     def test_missing_empty_resource_directory_is_repaired_without_recompiling(self):
         self.build()
         self.assertEqual(self.delta(lambda:(self.work/'extract/v1114112/RomFS/empty').rmdir()),['unpack'])
+
+    def test_new_offline_build_records_bundled_engine_revision(self):
+        revision = dict(revision='a'*40, launcherVersion='0.4.7', launcherBuild='31')
+        first = self.build()
+        with patch('offline_engine.bundled_revision',return_value=revision):
+            repeated = self.build()
+            self.assertEqual(first['cacheKey'], repeated['cacheKey'])
+            self.tool_versions['metal']='new-metal'
+            built = self.build()
+        self.assertEqual(read(Path(built['path'])/'manifest.json')['offlineEngine'], revision)
 
     def test_corrupt_ready_runtime_is_reinstalled_without_recompiling(self):
         self.build();current=self.c.library/'games'/TITLE/'current';old=current.resolve()

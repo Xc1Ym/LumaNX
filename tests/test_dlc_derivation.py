@@ -113,8 +113,8 @@ class DLCDerivationTests(unittest.TestCase):
         self.assertTrue(calls['split']['dlc_roms'])
         self.assertTrue(calls['derived']['shader_only'])
         self.assertEqual(calls['derived']['version'],'v0')
-        self.assertEqual(calls['profile'].dir,work/'profiles'/TITLE)
-        self.assertEqual(env['DM_GAMES_DIR'].split(':')[0],str(work/'profiles'))
+        self.assertEqual(calls['profile'].dir,work/'shader-profiles'/TITLE)
+        self.assertEqual(env['DM_GAMES_DIR'].split(':')[0],str(work/'shader-profiles'))
         self.assertEqual(env['DM_GAMES_FIRST'],'1')
     def test_without_dlc_the_registered_profile_is_kept(self):
         calls,env,work=self.build(dlc=False)

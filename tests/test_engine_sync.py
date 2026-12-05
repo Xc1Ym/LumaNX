@@ -1,5 +1,6 @@
 """Daily engine synchronization uses committed sources and preserves good data on failure."""
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,7 +10,15 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/'Worker'),str(ROOT/'scripts')]
 from bundled_engine import inventory, verify_bundle
 from engine_fixture import make_engine
-from sync_engine import sync, patch_ci_compatibility, patch_sdk_compatibility
+from sync_engine import asset_compression_patches, patch_ci_compatibility, patch_sdk_compatibility, sync
+
+
+COMPRESSION_FILES = (
+    'dm/host/compressed_asset_image.h',
+    'dm/host/hle_fs.c',
+    'dm/host/romfs_image.h',
+    'dm/tools/romfs.py',
+)
 
 
 class EngineSyncTests(unittest.TestCase):
@@ -21,7 +30,15 @@ class EngineSyncTests(unittest.TestCase):
         self.front.write_text('#include "haptics_apple.h"\nK(g.buttonB, DM_BTN_A); K(g.buttonA, DM_BTN_B); K(g.buttonY, DM_BTN_X); K(g.buttonX, DM_BTN_Y);   // by position: right A, bottom B, top X, left Y\n')
         ios=self.source/'dm/ios/Sources/DmGamepad.m';ios.parent.mkdir(parents=True)
         ios.write_text('#include "haptics_apple.h"\nK(g.buttonB, B_A); K(g.buttonA, B_B); K(g.buttonY, B_X); K(g.buttonX, B_Y);   // by position: right A, bottom B, top X, left Y\n')
-        self.git('init','-q');self.commit()
+        self.git('init','-q')
+        # Recover the pre-patch files from the bundled snapshot for the upstream fixture.
+        for name in COMPRESSION_FILES:
+            dest = self.source/name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT/'Engine/nxnative'/name, dest)
+        for args in reversed(asset_compression_patches(self.source)):
+            self.git('apply', '--reverse', *args)
+        self.commit()
 
     def git(self,*args):
         return subprocess.check_output(['git','-C',str(self.source),*args],text=True,stderr=subprocess.STDOUT)
@@ -40,6 +57,24 @@ class EngineSyncTests(unittest.TestCase):
         for name in ('dm/host/front_mac.m','dm/ios/Sources/DmGamepad.m'):
             self.assertIn('luma_face_buttons(g)',(self.target/name).read_text())
         self.assertFalse((self.target/'untracked.keys').exists())
+
+    def test_asset_compression_is_reapplied_to_the_synchronized_tree(self):
+        sync(self.source, self.target)
+        for name in COMPRESSION_FILES:
+            self.assertEqual((self.target/name).read_bytes(), (ROOT/'Engine/nxnative'/name).read_bytes())
+        self.assertFalse((self.source/COMPRESSION_FILES[0]).exists())
+        verify_bundle(self.target)
+
+    def test_asset_compression_drift_preserves_previous_snapshot(self):
+        sync(self.source, self.target)
+        before = inventory(self.target)
+        romfs = self.source/'dm/tools/romfs.py'
+        romfs.write_text(romfs.read_text().replace('def __init__(self, path):', 'def __init__(self, path, extra):'))
+        self.commit()
+        with self.assertRaisesRegex(RuntimeError, 'asset compression interface changed'):
+            sync(self.source, self.target)
+        self.assertEqual(inventory(self.target), before)
+        verify_bundle(self.target)
 
     def test_interface_drift_preserves_previous_snapshot(self):
         sync(self.source,self.target);before=inventory(self.target)
@@ -173,7 +208,7 @@ class EngineSyncTests(unittest.TestCase):
                     input=source,text=True,capture_output=True)
                 self.assertEqual(result.returncode,0,result.stderr)
 
-    def metalfx_source(self, deferred=False, reactive=False):
+    def metalfx_source(self, deferred=False, reactive=False, staged=False):
         base='a.base' if deferred else 'c->base'
         indent='        ' if deferred else '    '
         assignments='\n'.join(f'{indent}    sc.{name} = (NSUInteger){base}[{kind}][{axis}];'
@@ -185,15 +220,20 @@ class EngineSyncTests(unittest.TestCase):
             for axis,name in enumerate(['outputOffsetX','outputOffsetY']))
         path=self.source/'dm/gfx/nvn/nvn_mtl.m';path.parent.mkdir(parents=True,exist_ok=True)
         available='if (@available(macOS 27.0, iOS 27.0, *)) {'
-        warning='if (c->base[DLSS_COLOR][0] || c->base[DLSS_OUTPUT][1]) {\n        MLOG("nonzero origin");\n    }\n'
+        warning_base='a.base' if staged else 'c->base'
+        warning=f'if ({warning_base}[DLSS_COLOR][0] || {warning_base}[DLSS_OUTPUT][1]) {{\n        MLOG("nonzero origin");\n    }}\n'
         block=indent+available+'   // SDK 27 offsets\n'+assignments+'\n'+indent+'}'
         availability='if (@available(macOS 27.0, iOS 27.0, *))'
         usage=('    if (bias) {\n        MTLTextureUsage u;\n        '+availability+' u = sc.reactiveMaskTextureUsage;\n'
                '#pragma clang diagnostic push\n#pragma clang diagnostic ignored "-Wdeprecated-declarations"\n'
                '        else u = sc.reactiveTextureUsage;\n#pragma clang diagnostic pop\n    }\n') if reactive else ''
+        if staged:
+            usage += usage.replace('MTLTextureUsage u;', 'MTLTextureUsage mask_usage = 0;').replace(' u =', ' mask_usage =')
         if deferred:
-            path.write_text(usage+'    '+available+'} else '+warning+
-                            '    const struct C a = *c;\n    void (^encode)(void) = ^{\n'+block+'\n    };\n    encode();\n')
+            capture='    const struct C a = *c;\n'
+            probe='    '+available+'} else '+warning
+            path.write_text(usage+(capture+probe if staged else probe+capture)+
+                            '    void (^encode)(void) = ^{\n'+block+'\n    };\n    encode();\n')
         else:
             path.write_text(usage+block+' else '+warning)
         return path
@@ -203,12 +243,15 @@ class EngineSyncTests(unittest.TestCase):
         self.check_metalfx_compilation(deferred=False,reactive=False)
         self.check_metalfx_compilation(deferred=True,reactive=False)
         self.check_metalfx_compilation(deferred=True,reactive=True)
+        self.check_metalfx_compilation(deferred=True,reactive=True,staged=True)
 
-    def check_metalfx_compilation(self, deferred, reactive):
-        path=self.metalfx_source(deferred,reactive);original=path.read_text();patch_sdk_compatibility(self.source)
+    def check_metalfx_compilation(self, deferred, reactive, staged=False):
+        path=self.metalfx_source(deferred,reactive,staged);original=path.read_text();patch_sdk_compatibility(self.source)
         guarded=path.read_text();patch_sdk_compatibility(self.source)
         self.assertEqual(path.read_text(),guarded)
-        self.assertIn('#endif\n    if (c->base[DLSS_COLOR][0]',guarded)
+        warning_base='a.base' if staged else 'c->base'
+        self.assertIn(f'#endif\n    if ({warning_base}[DLSS_COLOR][0]',guarded)
+        if staged: self.assertEqual(guarded.count('else\n#endif\n#pragma clang diagnostic push'),2)
         self.assertEqual(guarded.count('MLOG("nonzero origin")'),1)
         for target,macro in [('arm64-apple-macos26.0','__MAC_OS_X_VERSION_MAX_ALLOWED'),('arm64-apple-ios26.0','__IPHONE_OS_VERSION_MAX_ALLOWED')]:
             for sdk in (260600,270000):

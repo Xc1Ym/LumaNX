@@ -1,0 +1,80 @@
+diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
+--- a/dm/host/hle_fs.c
++++ b/dm/host/hle_fs.c
+@@ -1428,4 +1428,5 @@
+     uint64_t ard_size;
+     int base_fd, base_is_img;
++    ax_image *compressed;   // borrowed from the mounted image, like its descriptor
+     int refs, in_cache;
+ } vf_pair_t;
+@@ -1750,4 +1751,8 @@
+     free(mem);
+ }
++static int vf_read_index(int fd, const romfs_img *img, void *buf, size_t size, off_t offset) {
++    if (img && img->compressed) return ax_pread(img->compressed, buf, size, offset) == (ssize_t)size;
++    return romfs_image_read(fd, buf, size, offset);
++}
+ // Build a refcounted virtual archive pair off g_path_lock and g_vf_lock. Returns NULL when the archive is not ARH1, has no matching mod files, or fails validation.
+ static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name, const char *mnt_dir, const romfs_img *img,
+@@ -1766,5 +1771,5 @@
+     // Check magic before allocating the full index buffer: non-ARH1 .arh files exit quietly without a large read
+     uint8_t hdr[4];
+-    if (an < ARH1_HEADER || an > (1u << 30) || !romfs_image_read(afd, hdr, 4, (off_t)asrc) || memcmp(hdr, "arh1", 4)) {
++    if (an < ARH1_HEADER || an > (1u << 30) || !vf_read_index(afd, img, hdr, 4, (off_t)asrc) || memcmp(hdr, "arh1", 4)) {
+         if (!img) close(afd);
+         return NULL;
+@@ -1776,5 +1781,5 @@
+         return NULL;
+     }
+-    if (!romfs_image_read(afd, idx, an, (off_t)asrc) || arh1_open(idx, an, &a)) {
++    if (!vf_read_index(afd, img, idx, an, (off_t)asrc) || arh1_open(idx, an, &a)) {
+         LOG("[RED] fs archive %s:%s: not an ARH1 index the host can read; its mod folders' files are not packed in", mnt_name, arh_rest);
+         free(idx); if (!img) close(afd);
+@@ -1872,4 +1877,5 @@
+     p->ard_seg = segs; p->nard_seg = nmem + 1;
+     p->base_fd = base_fd; p->base_is_img = img != NULL;
++    p->compressed = img ? img->compressed : NULL;
+     segs[0] = (vf_seg){ .at = 0, .n = dn, .src = dsrc, .fd = img ? img->fd : base_fd, .path = NULL };
+     uint64_t at = (dn + 15) & ~15ull, added = 0;
+@@ -2037,8 +2043,9 @@
+ }
+ // sz bytes of fd at pos into the guest's buf (prepared by the caller); *got_out: how many came before the end of the file
+-static Result read_at(int fd, int64_t pos, void *buf, size_t sz, size_t *got_out, int *reprep) {
++static Result read_at(int fd, ax_image *compressed, int64_t pos, void *buf, size_t sz, size_t *got_out, int *reprep) {
+     size_t got = 0;
+     while (got < sz) {
+-        ssize_t r = pread(fd, (uint8_t *)buf + got, sz - got, pos + got);
++        ssize_t r = compressed ? ax_pread(compressed, (uint8_t *)buf + got, sz - got, pos + got)
++                               : pread(fd, (uint8_t *)buf + got, sz - got, pos + got);
+         if (r < 0) { if (errno == EINTR) continue;
+             // The graphics layer write-protects tracked pages again after each upload (nvn_dirty.c), so a page made writable above can be read-only again by the time pread
+@@ -2072,9 +2079,9 @@
+             int fd_slot = -1, mfd = vf_mod_fd_get(g->path, &fd_slot);
+             if (mfd < 0) return err_res("open", g->path);
+-            Result e = read_at(mfd, (int64_t)(pos - g->at), (uint8_t *)buf + got, n, &r, &reprep);
++            Result e = read_at(mfd, NULL, (int64_t)(pos - g->at), (uint8_t *)buf + got, n, &r, &reprep);
+             vf_mod_fd_put(mfd, fd_slot);
+             if (e != RES_OK) return e;
+         } else {
+-            Result e = read_at(g->fd, (int64_t)(g->src + (pos - g->at)), (uint8_t *)buf + got, n, &r, &reprep);
++            Result e = read_at(g->fd, p->compressed, (int64_t)(g->src + (pos - g->at)), (uint8_t *)buf + got, n, &r, &reprep);
+             if (e != RES_OK) return e;
+         }
+@@ -2089,8 +2096,10 @@
+     if (!h) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
+     size_t got = 0; int reprep = 0, fd = (int)h; int64_t base = 0;
++    ax_image *compressed = NULL;
+     vf_pair_t *vfp = NULL; int vf_is_arh = 0; char vf_lpath[600] = "";
+     if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end
+         const img_ent *x = &g_mnt[IMG_M(h)].img->e[IMG_K(h)];
+         fd = g_mnt[IMG_M(h)].img->fd; base = (int64_t)x->a;
++        compressed = g_mnt[IMG_M(h)].img->compressed;
+         sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - off) < sz ? (size_t)(x->b - off) : sz;
+     } else if (VF_H(h)) {
+@@ -2107,5 +2116,5 @@
+         vf_pair_unref(vfp);
+     } else {
+-        rr = read_at(fd, base + off, buf, sz, &got, &reprep);
++        rr = read_at(fd, compressed, base + off, buf, sz, &got, &reprep);
+     }
+     if (rr != RES_OK) return rr;
