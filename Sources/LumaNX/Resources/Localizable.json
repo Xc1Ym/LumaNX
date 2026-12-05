@@ -4030,5 +4030,73 @@
   {
     "source": "检查游戏库的访问权限后，可在下次重新准备时清理。",
     "en": "Check access to the game library. Cleanup can run on the next rebuild."
+  },
+  {
+    "source": "更新到 %@",
+    "en": "Update to %@"
+  },
+  {
+    "source": "安装 %@？",
+    "en": "Install %@?"
+  },
+  {
+    "source": "发现更新：%@",
+    "en": "Update available: %@"
+  },
+  {
+    "source": "此版本没有发布说明。",
+    "en": "This release has no changelog."
+  },
+  {
+    "source": "请等待当前任务结束后再安装更新。",
+    "en": "Wait for active tasks to finish before installing."
+  },
+  {
+    "source": "正在下载更新…",
+    "en": "Downloading update…"
+  },
+  {
+    "source": "正在安装更新…",
+    "en": "Installing update…"
+  },
+  {
+    "source": "仅下载",
+    "en": "Download Only"
+  },
+  {
+    "source": "安装并重新启动",
+    "en": "Install and Restart"
+  },
+  {
+    "source": "下载并安装",
+    "en": "Download and Install"
+  },
+  {
+    "source": "无法验证此版本的发布信息。",
+    "en": "This release could not be verified."
+  },
+  {
+    "source": "下载文件未通过校验。请重新下载更新。",
+    "en": "The download failed verification. Download the update again."
+  },
+  {
+    "source": "下载的应用未通过版本或签名校验。",
+    "en": "The downloaded app failed version or signature verification."
+  },
+  {
+    "source": "无法连接 LumaNX 发布服务。请稍后重试。",
+    "en": "Could not reach LumaNX releases. Try again later."
+  },
+  {
+    "source": "无法替换 LumaNX。请检查应用所在文件夹的写入权限。",
+    "en": "Could not replace LumaNX. Check that the application folder is writable."
+  },
+  {
+    "source": "无法完成更新，请稍后重试。",
+    "en": "Could not finish the update. Try again later."
+  },
+  {
+    "source": "写入",
+    "en": "Write"
   }
 ]

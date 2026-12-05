@@ -74,6 +74,10 @@ final class WorkerOutput: @unchecked Sendable {
     var metalInstalled: Bool { checks.contains { $0.name == "Metal 编译组件" && $0.ok } }
     var xcodeInstalled: Bool { checks.contains { $0.name == "Xcode" && $0.ok } }
     var xcodeInitialized: Bool { checks.contains { $0.name == "Xcode 初始设置" && $0.ok } }
+    lazy var appUpdater = AppUpdater(storage:privateRoot.appendingPathComponent("app-updates",isDirectory:true))
+    var canInstallAppUpdate: Bool {
+        !executionBusy && !checkingEnvironment && queue.isEmpty && processes.isEmpty && !tasks.contains { $0.active }
+    }
     var canManageToolchain: Bool { !executionBusy && queue.isEmpty && !checkingEnvironment }
     var importActionTitle: String { !environmentReady ? "准备环境" : hasImportedKeys ? "添加游戏" : "开始导入" }
     var importingKeys: Bool { tasks.contains { $0.operation == "keys" && $0.active } }

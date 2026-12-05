@@ -72,6 +72,10 @@ The next build automatically restores exact files locally before checking stage 
 
 Settings offers **Remove previous builds after a successful rebuild**, enabled by default. Disable it to keep old releases for rollback. Cleanup runs only after a new runtime is verified and activated; cache hits, failed builds, cancelled builds, partial shader results and IPA exports do not retire runtime releases. Active links and an interrupted NAS publication's local release remain protected. Build caches, managed sources and saves are separate from this policy.
 
+### In-app updates
+
+The app version footer checks for newer stable releases from the official GitHub repository. Open the update link to read the changelog, download the update, or download and install it. Downloaded images are checked against the release digest, and staged apps must match the expected bundle identifier, version, architecture and code signature. Installation waits until running, paused and queued tasks have finished. The replacement restarts with the same application-data directory. If it exits before the first window appears, the restart helper restores the previous version.
+
 ## Interface
 
 Captured on **2026-10-30** from a **0.2.19 UI preview build**, in light appearance with an isolated, empty data directory. No games, keys or player data are shown. The setup assistant illustrates components needing attention in this preview.
