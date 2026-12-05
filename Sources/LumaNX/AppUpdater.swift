@@ -217,6 +217,10 @@ private final class AppUpdateRedirects: NSObject, URLSessionTaskDelegate {
 
 
 enum AppUpdateInstaller {
+    private static let stagingPrefix = ".LumaNX-update-"
+    private static let startupArgument = "--lumanx-update-startup"
+    private static let startupReceipt = "startup-ready"
+
     private static func run(_ tool: String, _ arguments: [String]) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath:tool)
@@ -234,7 +238,7 @@ enum AppUpdateInstaller {
         let parent = destination.deletingLastPathComponent()
         guard destination.pathExtension == "app", destination.path == destination.resolvingSymlinksInPath().path,
               fm.isWritableFile(atPath:parent.path) else { throw AppUpdateError.installationFailed }
-        let work = parent.appendingPathComponent(".LumaNX-update-" + UUID().uuidString, isDirectory:true)
+        let work = parent.appendingPathComponent(stagingPrefix + UUID().uuidString, isDirectory:true)
         do {
             try fm.createDirectory(at:work,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         } catch { throw AppUpdateError.installationFailed }
@@ -283,34 +287,67 @@ enum AppUpdateInstaller {
               let version = dictionary["CFBundleShortVersionString"] as? String, release.isNewer(than:version) else {
             throw AppUpdateError.installationFailed
         }
+        let helper = try restartHelper(staged:staged,destination:destination,dataRoot:dataRoot,
+                                       exitingPID:ProcessInfo.processInfo.processIdentifier)
         try swap(staged,destination)
-        let helper = Process()
-        helper.executableURL = URL(fileURLWithPath:"/bin/sh")
-        // Pass paths as arguments. Once this process exits, open the replacement at the same path.
-        helper.arguments = ["-c","""
-            attempts=0
-            while [ "$attempts" -lt 150 ]; do
-                if ! /bin/kill -0 "$1" 2>/dev/null; then
-                    /usr/bin/open -n "$2" --args --data-root "$4" && exit 0
-                    if /bin/mv "$2" "$3/Failed.app"; then
-                        if /bin/mv "$3/Previous.app" "$2"; then
-                            /usr/bin/open -n "$2" --args --data-root "$4"
-                        else
-                            /bin/mv "$3/Failed.app" "$2"
-                        fi
-                    fi
-                    exit 1
-                fi
-                /bin/sleep 0.2
-                attempts=$((attempts + 1))
-            done
-            ""","lumanx-restart",String(ProcessInfo.processInfo.processIdentifier),destination.path,staged.deletingLastPathComponent().path,dataRoot.path]
-        helper.standardOutput = FileHandle.nullDevice
-        helper.standardError = FileHandle.nullDevice
         do { try helper.run() }
         catch {
             try swap(staged,destination)
             throw AppUpdateError.installationFailed
         }
+    }
+
+    static func acknowledgeStartup(bundle: URL = Bundle.main.bundleURL, arguments: [String] = CommandLine.arguments) {
+        guard let argument = arguments.firstIndex(of:startupArgument), argument + 1 < arguments.count,
+              let token = UUID(uuidString:arguments[argument + 1]) else { return }
+        let work = bundle.resolvingSymlinksInPath().deletingLastPathComponent()
+            .appendingPathComponent(stagingPrefix + token.uuidString,isDirectory:true)
+        let previous = work.appendingPathComponent("Previous.app",isDirectory:true)
+        guard work.path == work.resolvingSymlinksInPath().path,
+              previous.path == previous.resolvingSymlinksInPath().path,
+              (try? previous.resourceValues(forKeys:[.isDirectoryKey]).isDirectory) == true else { return }
+        try? Data().write(to:work.appendingPathComponent(startupReceipt),options:.atomic)
+    }
+
+    static func restartHelper(staged: URL, destination: URL, dataRoot: URL, exitingPID: Int32,
+                              opener: URL = URL(fileURLWithPath:"/usr/bin/open")) throws -> Process {
+        let work = staged.deletingLastPathComponent()
+        let name = work.lastPathComponent
+        guard name.hasPrefix(stagingPrefix), let token = UUID(uuidString:String(name.dropFirst(stagingPrefix.count))) else {
+            throw AppUpdateError.installationFailed
+        }
+        let helper = Process()
+        helper.executableURL = URL(fileURLWithPath:"/bin/sh")
+        helper.arguments = ["-c","""
+            attempts=0
+            while /bin/kill -0 "$1" 2>/dev/null; do
+                [ "$attempts" -lt 150 ] || exit 1
+                /bin/sleep 0.2
+                attempts=$((attempts + 1))
+            done
+            "$5" -W -n "$2" --args --data-root "$4" "$6" "$7" &
+            launch=$!
+            attempts=0
+            while /bin/kill -0 "$launch" 2>/dev/null; do
+                [ ! -f "$8" ] || exit 0
+                [ "$attempts" -lt 150 ] || exit 1
+                /bin/sleep 0.2
+                attempts=$((attempts + 1))
+            done
+            wait "$launch" 2>/dev/null
+            [ ! -f "$8" ] || exit 0
+            if /bin/mv "$2" "$3/Failed.app"; then
+                if /bin/mv "$3/Previous.app" "$2"; then
+                    "$5" -n "$2" --args --data-root "$4"
+                else
+                    /bin/mv "$3/Failed.app" "$2"
+                fi
+            fi
+            exit 1
+            ""","lumanx-restart",String(exitingPID),destination.path,work.path,dataRoot.path,opener.path,
+            startupArgument,token.uuidString,work.appendingPathComponent(startupReceipt).path]
+        helper.standardOutput = FileHandle.nullDevice
+        helper.standardError = FileHandle.nullDevice
+        return helper
     }
 }

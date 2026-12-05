@@ -97,6 +97,53 @@ final class AppUpdaterTests: XCTestCase {
         }
     }
 
+    func testRestartRestoresPreviousBundleIfNewAppExitsBeforeOpeningAWindow() throws {
+        try withFolder { folder in
+            let destination = folder.appendingPathComponent("LumaNX.app",isDirectory:true)
+            let work = folder.appendingPathComponent(".LumaNX-update-" + UUID().uuidString,isDirectory:true)
+            let previous = work.appendingPathComponent("Previous.app",isDirectory:true)
+            try writeBundle(destination,version:version)
+            try writeBundle(previous,version:"0.4.9")
+            let opener = folder.appendingPathComponent("open-fixture")
+            try Data("""
+                #!/bin/sh
+                if [ "$1" = "-W" ]; then exit 0; fi
+                /usr/bin/touch "$(dirname "$2")/previous-reopened"
+                """.utf8).write(to:opener)
+            try FileManager.default.setAttributes([.posixPermissions:0o700],ofItemAtPath:opener.path)
+            let helper = try AppUpdateInstaller.restartHelper(staged:previous,destination:destination,
+                dataRoot:folder,exitingPID:Int32.max,opener:opener)
+            try helper.run()
+            helper.waitUntilExit()
+            XCTAssertEqual(try bundleVersion(destination),"0.4.9")
+            XCTAssertEqual(try bundleVersion(work.appendingPathComponent("Failed.app")),version)
+            XCTAssertTrue(FileManager.default.fileExists(atPath:folder.appendingPathComponent("previous-reopened").path))
+        }
+    }
+
+    func testStartupReceiptKeepsTheNewBundleWhenTheAppExits() throws {
+        try withFolder { folder in
+            let token = UUID()
+            let destination = folder.appendingPathComponent("LumaNX.app",isDirectory:true)
+            let work = folder.appendingPathComponent(".LumaNX-update-" + token.uuidString,isDirectory:true)
+            let previous = work.appendingPathComponent("Previous.app",isDirectory:true)
+            try writeBundle(destination,version:version)
+            try writeBundle(previous,version:"0.4.9")
+            let receipt = work.appendingPathComponent("startup-ready")
+            AppUpdateInstaller.acknowledgeStartup(bundle:destination,arguments:["LumaNX","--lumanx-update-startup","invalid"])
+            XCTAssertFalse(FileManager.default.fileExists(atPath:receipt.path))
+            AppUpdateInstaller.acknowledgeStartup(bundle:destination,arguments:["LumaNX","--lumanx-update-startup",token.uuidString])
+            XCTAssertTrue(FileManager.default.fileExists(atPath:receipt.path))
+            let helper = try AppUpdateInstaller.restartHelper(staged:previous,destination:destination,
+                dataRoot:folder,exitingPID:Int32.max,opener:URL(fileURLWithPath:"/usr/bin/true"))
+            try helper.run()
+            helper.waitUntilExit()
+            XCTAssertEqual(helper.terminationStatus,0)
+            XCTAssertEqual(try bundleVersion(destination),version)
+            XCTAssertEqual(try bundleVersion(previous),"0.4.9")
+        }
+    }
+
     private func makeRelease(_ data: Data) -> AppUpdateRelease {
         let sha = SHA256.hash(data:data).map { String(format:"%02x",$0) }.joined()
         return AppUpdateRelease(version:version,notes:"",sha256:sha,size:Int64(data.count))
