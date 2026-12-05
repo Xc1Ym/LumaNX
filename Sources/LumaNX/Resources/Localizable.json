@@ -3962,5 +3962,57 @@
   {
     "source": "比较 nxnative 修订版本",
     "en": "Compare nxnative revisions"
+  },
+  {
+    "source": "内容归档",
+    "en": "Content archives"
+  },
+  {
+    "source": "展开内容",
+    "en": "Expanded contents"
+  },
+  {
+    "source": "内容大小未知",
+    "en": "Content size unavailable"
+  },
+  {
+    "source": "容器内数据",
+    "en": "Stored payload"
+  },
+  {
+    "source": "存储空间",
+    "en": "Storage"
+  },
+  {
+    "source": "游戏运行文件",
+    "en": "Game runtime files"
+  },
+  {
+    "source": "本地文件总计",
+    "en": "Total local files"
+  },
+  {
+    "source": "无法读取",
+    "en": "Unavailable"
+  },
+  {
+    "source": "源文件按容器计数一次。游戏运行文件包含已准备的资源、运行版本和着色器数据。大小按文件字节计算；APFS 克隆、压缩和共享数据可能使实际磁盘占用不同。",
+    "en": "Source containers are counted once. Game runtime files include prepared assets, runtime versions and shader data. Sizes are file bytes; APFS clones, compression and shared data can change actual disk usage."
+  },
+  {
+    "source": "展开内容是每个包的未压缩文件大小；容器内数据是其压缩后的数据大小。共享数据可能属于多个包，因此不能相加作为磁盘占用。",
+    "en": "Expanded contents show each package’s uncompressed files; stored payload shows its compressed data. Shared data may belong to several packages, so these sizes do not add up to disk usage."
+  },
+  {
+    "source": "托管源文件",
+    "en": "Managed sources"
+  },
+  {
+    "source": "构建缓存",
+    "en": "Build cache"
+  },
+  {
+    "source": "字节",
+    "en": "bytes"
   }
 ]
