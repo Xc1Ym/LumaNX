@@ -30,6 +30,13 @@ class StorageTests(unittest.TestCase):
         (self.root/'linked').symlink_to(outside.parent,target_is_directory=True)
         self.assertEqual(storage.file_bytes(self.c,[self.root/'missing',self.root/'linked/file']),0)
         self.assertIsNone(storage.file_bytes(self.c,[self.root/'../elsewhere']))
+
+    def test_nas_dump_keeps_its_registered_content_size_when_disconnected(self):
+        package = dict(path='sources/example.dump', sourceKind='dump', size=30,
+                       nasSource={'root':'/Volumes/disconnected'})
+        storage.package_contents(self.c, dict(packages=[package]))
+        self.assertEqual(package['contentSize'], 30)
+        self.assertEqual(package['contentSizeKind'], 'expanded')
     def test_dump_sizes_and_unsafe_game_id(self):
         self.write(f'sources/{TITLE}/base.dump/romfs/data',81)
         p=dict(path=f'sources/{TITLE}/base.dump',sourceKind='dump')

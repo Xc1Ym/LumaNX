@@ -223,6 +223,9 @@ struct GameDetail: View {
                             Link(L("比较 nxnative 修订版本"), destination:comparison).font(.caption)
                         }
                     }
+                    if game.sourcesOnNAS == true {
+                        Label(L("源文件位于 NAS"),systemImage:"externaldrive").font(.caption).foregroundStyle(.secondary)
+                    }
                     if !(game.missing ?? []).isEmpty {
                         Label(L("准备条件未满足"),systemImage:"exclamationmark.triangle").font(.subheadline).foregroundStyle(.orange)
                         ForEach(game.missing ?? [],id:\.self){Text(L($0)).font(.caption)}
@@ -379,6 +382,9 @@ struct GameDetail: View {
                             if game.playingFromNAS == true {
                                 Label(L("直接从 NAS 游玩"),systemImage:"externaldrive.connected.to.line.below")
                                     .font(.caption).foregroundStyle(.secondary)
+                                if game.canMoveManagedSources == true {
+                                    Button {store.publishManagedSources(game)} label:{GameToolLabel(title:"将托管源文件移至 NAS",symbol:"externaldrive.badge.plus")}
+                                }
                                 Button {store.moveNASGameBackToMac(game)} label:{GameToolLabel(title:"移回此 Mac",symbol:"arrow.down.to.line")}
                                     .help(L("校验并启用本地副本，保留 NAS 副本。"))
                             } else if game.archived == true {

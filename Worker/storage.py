@@ -60,7 +60,7 @@ def package_contents(c, game):
         if p.get('contentSize') is not None: continue
         kind=p.get('sourceKind',game.get('sourceKind'))
         if kind=='dump':
-            value=file_bytes(c,[c.library/p['path']])
+            value=p.get('size') if p.get('nasSource') else file_bytes(c,[c.library/p['path']])
             if value is not None: p.update(contentSize=value,contentSizeKind='expanded')
         elif kind=='nup': grouped.setdefault(p['path'],[]).append(p)
     for path,packages in grouped.items():

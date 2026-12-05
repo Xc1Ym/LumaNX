@@ -74,6 +74,16 @@ def clone_tree(src, dst, tick=None):
         clone(p, dst / p.relative_to(src),(lambda n,t:tick(done+n,total)) if tick else None); done += p.stat().st_size
         if tick: tick(done, total)
 
+def is_appledouble(path):
+    """Identify macOS metadata attached to a neighboring file or directory."""
+    if not path.name.startswith('._') or path.name[2:] in ('', '.', '..') or path.is_symlink():
+        return False
+    companion = path.with_name(path.name[2:])
+    if companion.is_symlink() or not companion.exists():
+        return False
+    with path.open('rb') as stream:
+        return stream.read(8) == b'\x00\x05\x16\x07\x00\x02\x00\x00'
+
 def contained(root, child):
     root, child = Path(root).resolve(), Path(child).resolve()
     if root == child or root not in child.parents: raise Failure('操作路径不属于托管游戏库。')
@@ -89,7 +99,7 @@ class Context:
         os.chmod(self.private, 0o700)
         self.jobpath = self.private / 'jobs' / (self.task + '.json')
         self.job = read(self.jobpath, {}) | {'schema': 1, 'id': self.task, 'operation': request['operation'], 'gameId': request.get('gameId'), 'state': 'running', 'started': time.time()}
-        for field in ('backupId','releaseId','libraryId'):
+        for field in ('backupId','releaseId','libraryId','archiveRoot','includeManagedSources'):
             if field in request: self.job[field]=request[field]
         if request['operation'] == 'exportIPA': self.job['outputPath'] = request.get('outputPath')
         if request['operation'] == 'convertFiles': self.job['conversion'] = request.get('conversion')

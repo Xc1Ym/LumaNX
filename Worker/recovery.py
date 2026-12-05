@@ -14,7 +14,7 @@ import tempfile
 import time
 import uuid
 
-from core import Cancelled, Failure, atomic, clone, contained, digest, read
+from core import Cancelled, Failure, atomic, clone, contained, digest, is_appledouble, read
 
 
 def game_root(c, category, game_id):
@@ -28,9 +28,10 @@ def game_root(c, category, game_id):
     return path
 
 
-def inventory(c, root, on_bytes=None):
+def inventory(c, root, on_bytes=None, *, nas_inventory=None):
     if root.is_symlink() or not root.is_dir(): raise Failure('存档或运行目录不可用。')
     files={}; directories=[]
+    known = set(nas_inventory['files']) | set(nas_inventory['directories']) if nas_inventory is not None else None
     for folder, dirs, names in os.walk(root,followlinks=False):
         c.check()
         for name in sorted(dirs+names):
@@ -40,6 +41,9 @@ def inventory(c, root, on_bytes=None):
             relative=path.relative_to(root).as_posix()
             if stat.S_ISDIR(mode): directories.append(relative)
             else:
+                if known is not None and relative not in known and is_appledouble(path):
+                    if path.with_name(name[2:]).relative_to(root).as_posix() in known:
+                        continue
                 progress = c.progress if on_bytes is None else lambda done, total: on_bytes(relative, done)
                 files[relative] = {'size': path.stat().st_size, 'sha256': digest(path, progress)}
     return {'files':files,'directories':sorted(directories)}
