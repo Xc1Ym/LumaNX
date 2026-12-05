@@ -180,7 +180,7 @@ def publish(c):
         if hashlib.sha256(data).hexdigest() != manifest_hash:
             raise Failure('Runtime verification failed. The local runtime was kept.')
         manifest = json.loads(data)
-        entry = dict(id=identifier, path=str(remote), manifestHash=manifest_hash,
+        entry = dict(id=identifier, path=str(remote), manifestHash=manifest_hash, localRelease=source.name,
                      version=manifest['version'], assetCompression=bool(manifest.get('assetCompression')),
                      inputConfig=manifest.get('inputConfig', True))
         if not manifest.get('artifacts'):

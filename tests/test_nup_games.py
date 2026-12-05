@@ -58,6 +58,34 @@ class NupGameTests(unittest.TestCase):
     def imported(self): return self.quiet(library.import_games,self.c)
     def game(self): return self.c.catalog()['games'][0]
 
+    def test_package_sizes_are_contents_not_container_and_legacy_catalogue_is_repaired(self):
+        self.imported();game=self.game()
+        expected=[sum(len(data) for folder in self.tree(base).values() for data in folder.values()) for base in (True,False)]
+        self.assertEqual([p['contentSize'] for p in game['packages']],expected+[len(b'synthetic DLC')])
+        self.assertTrue(all(p['contentSizeKind']=='expanded' for p in game['packages']))
+        self.assertLess(game['packages'][0]['storedSize'],expected[0])
+        import storage
+        for p in game['packages']:
+            p.pop('contentSize');p.pop('storedSize');p.pop('contentSizeKind')
+        # Reading old sizes must not decompress payloads or reimport the game.
+        with nup.opened(self.c,self.c.library/game['packages'][0]['path']) as (parser,container):
+            with patch.object(container,'copy',side_effect=AssertionError('payload read')):
+                nup.apply_package_sizes(self.c,parser,container,game['packages'])
+        self.assertEqual([p['contentSize'] for p in game['packages']],expected+[len(b'synthetic DLC')])
+        for p in game['packages']: p.pop('contentSize')
+        storage.package_contents(self.c,game)
+        self.assertEqual([p['contentSize'] for p in game['packages']],expected+[len(b'synthetic DLC')])
+
+    def test_base_record_version_is_normalized_for_package_sizes(self):
+        # Some producers put a nonzero version on the base record; LumaNX
+        # represents all base packages as v0, as does the runtime packer.
+        packages=[(0,int(TITLE,16),65536,self.tree(True),b''),
+                  (1,int(TITLE,16)+0x800,VERSION,self.tree(),self.meta)]
+        write_nup(self.source,packages)
+        self.imported();base=self.game()['packages'][0]
+        self.assertEqual(base['version'],0)
+        self.assertEqual(base['contentSize'],sum(len(data) for folder in self.tree(True).values() for data in folder.values()))
+
     def test_keyless_preflight_import_metadata_single_managed_copy_and_duplicate(self):
         preview = self.quiet(library.scan_import, self.c)
         entries = preview.pop('entries')

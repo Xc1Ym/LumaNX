@@ -62,9 +62,19 @@ NUP imports verify the container and every file hash, keep one managed copy for 
 
 Updates are used as complete trees without overlaying the base again. Missing required versions or mismatched build IDs block preparation. A game cannot mix NUP, package and directory sources. Directory imports use the library's existing caches, saves and runtime rollback. Only Mac preparation is enabled; IPA export is disabled. LumaNX automated checks use synthetic files; real-game acceptance still requires gameplay testing. Compare upstream's [folder format](https://github.com/seedds/nxnative#switch-2-games) and [game notes](https://github.com/seedds/nxnative/blob/main/dm/games/040074A01BF12000/README.md).
 
+### Compact rebuild caches
+
+After a successful build or IPA export, LumaNX stores large build artifacts in a per-game store shared by the macOS and iOS build workspaces. Artifacts that match installed runtimes use independent APFS clones to share existing disk blocks; unique data is losslessly compressed. Identical artifacts are stored once. Clones remain valid if the installed runtime is removed. Engine snapshots, checkpoints, shader compiler results and other rebuild inputs are retained; installed runtimes, managed sources and saves are unchanged.
+
+The next build automatically restores exact files locally before checking stage hashes. Unchanged stages reuse their results without extraction, rewriting or shader compilation. Restoration needs temporary space for the expanded files; changed game data or toolchains can still invalidate dependent stages. Objects are verified before originals are removed, and interrupted compaction or restoration is resumable. Databases with pending SQLite WAL data remain expanded. **Clear Build Cache** still removes both expanded and compressed rebuild caches.
+
+### Superseded runtime retention
+
+Settings offers **Remove previous builds after a successful rebuild**, enabled by default. Disable it to keep old releases for rollback. Cleanup runs only after a new runtime is verified and activated; cache hits, failed builds, cancelled builds, partial shader results and IPA exports do not retire runtime releases. Active links and an interrupted NAS publication's local release remain protected. Build caches, managed sources and saves are separate from this policy.
+
 ### In-app updates
 
-The app version footer checks for newer stable releases from the official GitHub repository. Open the update link to read the changelog, download the update, or download and install it. Downloaded images are checked against the release digest, and staged apps must match the expected bundle identifier, version, architecture and code signature. Installation waits until running, paused and queued tasks have finished. The replacement restarts with the same application-data directory.
+The app version footer checks for newer stable releases from the official GitHub repository. Open the update link to read the changelog, download the update, or download and install it. Downloaded images are checked against the release digest, and staged apps must match the expected bundle identifier, version, architecture and code signature. Installation waits until running, paused and queued tasks have finished. The replacement restarts with the same application-data directory. If it exits before the first window appears, the restart helper restores the previous version.
 
 ## Interface
 
