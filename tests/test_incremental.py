@@ -169,6 +169,16 @@ class IncrementalBuildTests(unittest.TestCase):
     def delta(self, change):
         before=self.events();change();self.build();return self.events()[len(before):]
 
+    def test_compacted_build_restores_without_rerunning_any_producer(self):
+        import compact_cache
+        with patch.object(compact_cache, 'MIN_BYTES', 1):
+            self.build()
+            before = self.events()
+            self.assertTrue(compact_cache.manifest(self.work)['files'])
+            self.build()
+            self.assertEqual(self.events(), before)
+            self.assertTrue(compact_cache.manifest(self.work)['files'])
+
     def test_container_build_uses_current_engine_extract_tail(self):
         script = self.source / 'scripts/build_ipa_from_nsp.py'
         script.write_text(SCRIPT.replace(
@@ -182,6 +192,7 @@ class IncrementalBuildTests(unittest.TestCase):
         self.assertEqual(self.delta(lambda: None), [])
 
     def test_controller_edit_updates_only_host_and_preserves_workspace(self):
+        self.c.r['removeOldBuildsAfterRebuild'] = False
         first=self.build();workspace=self.work
         delta=self.delta(lambda:(self.source/'dm/host/controller_native.h').write_text('controller revision 2'))
         self.assertEqual(delta,['host']);self.assertEqual(self.work,workspace)
@@ -261,6 +272,43 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, gp, **kwargs):
         self.build();(self.work/'stage-inputs.json').unlink()
         self.assertEqual(self.delta(lambda:(self.source/'dm/host/controller_native.h').write_text('controller revision 2')),['host'])
         self.assertEqual(self.compiler_invocations,1)
+
+    def test_dlc_shader_profile_is_reused_only_with_verified_split_outputs(self):
+        self.profile.write_text(self.profile.read_text().replace('graphics\tvulkan','graphics\tnvn'))
+        registered = 'vs_data.bin\t0\tvs\tkey\tsynthetic\n'
+        (self.profile.parent/'shader_map.tsv').write_text(registered)
+        (self.source/'dm/tools/nacp.py').write_text('# synthetic helper')
+        (self.source/'scripts/build_ipa_from_nsp.py').write_text(SCRIPT + r"""
+original_split = split_shaders
+def derive_profile(gp, folder, version, selected, modules, shader_only=False):
+    assert shader_only
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder/'game.tsv').write_bytes(gp.table('game.tsv').read_bytes())
+def split_shaders(py, repo, roms, mains, pkg, env, logs, gp, dlc_roms=(), derive_dlc=None):
+    original_split(py, repo, roms, mains, pkg, env, logs, gp)
+    if dlc_roms:
+        profile = derive_dlc()
+        profile.table('shader_map.tsv').write_text(gp.table('shader_map.tsv').read_text() + 'dlc shader\n')
+        pkg.with_name('pkg.dlc.key').write_text('synthetic proof\n')
+""")
+        dlc = self.c.library/'dlc.nsp'
+        dlc.write_text('synthetic DLC')
+        self.packages.append(dict(type='dlc',version=0,titleId='0100000000011001',baseId=TITLE,
+            path=dlc.name,size=dlc.stat().st_size,sha256=digest(dlc),builds={}))
+        self.save_game()
+        self.build()
+        installed = self.c.library/'games'/TITLE/'current/profile/shader_map.tsv'
+        self.assertEqual(installed.read_text(), registered + 'dlc shader\n')
+        self.assertEqual(self.delta(lambda: None), [])
+        cached = self.work/'shader-profiles'/TITLE/'shader_map.tsv'
+        self.assertIn('split', self.delta(lambda: cached.write_text('edited table')))
+        self.assertIn('split', self.delta(cached.unlink))
+        self.assertEqual(cached.read_text(), registered + 'dlc shader\n')
+        self.packages.pop()
+        self.assertIn('split', self.delta(self.save_game))
+        self.assertFalse(cached.parent.exists())
+        self.assertFalse((self.work/'shader/pkg.dlc.key').exists())
+        self.assertEqual(installed.read_text(), registered)
 
     def test_registered_profile_without_tables_generates_and_validates_them(self):
         self.profile.write_text(self.profile.read_text().replace('graphics\tvulkan', 'graphics\tnvn'))
@@ -379,6 +427,38 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, gp, provisional=False, 
         self.assertEqual(self.delta(lambda:(self.work/'tools/dmhost').write_text('tampered')),['host'])
         self.assertEqual(self.delta(lambda:(self.work/'extract/v1114112/RomFS/extra').write_text('extra')),['unpack'])
         self.assertEqual(self.delta(lambda:(self.work/'shader/vk/vk_shaders.metallib').unlink()),['shaders'])
+
+    def test_successful_rebuild_prunes_only_unreferenced_releases_in_its_slot(self):
+        first = Path(self.build()['path'])
+        slot = first.parent.parent
+        other = slot/'nextendo-shared/releases'/first.name
+        other.mkdir(parents=True)
+        atomic(other/'manifest.json',read(first/'manifest.json'))
+        self.c.r['removeOldBuildsAfterRebuild'] = False
+        self.tool_versions['metal'] = 'metal2'
+        retained = Path(self.build()['path'])
+        self.assertTrue(first.is_dir())
+        (slot/'previous-test').symlink_to(first.relative_to(slot))
+
+        del self.c.r['removeOldBuildsAfterRebuild']
+        self.tool_versions['metal'] = 'metal3'
+        result = self.build()
+        current = Path(result['path'])
+        self.assertEqual((slot/'current').resolve(),current)
+        self.assertEqual(result['oldBuildsRemoved'],1)
+        self.assertTrue(first.is_dir())
+        self.assertTrue(other.is_dir())
+        self.assertFalse(retained.exists())
+
+    def test_cached_prepare_keeps_existing_rollback_releases(self):
+        self.c.r['removeOldBuildsAfterRebuild'] = False
+        first = Path(self.build()['path'])
+        self.tool_versions['metal'] = 'metal-retained'
+        current = self.build()['path']
+        self.c.r['removeOldBuildsAfterRebuild'] = True
+        result = self.build()
+        self.assertEqual(result['path'], current)
+        self.assertTrue(first.exists())
 
     def test_failed_or_cancelled_host_preserves_old_release_and_retries_only_host(self):
         self.build();current=self.c.library/'games'/TITLE/'current';old=current.resolve()

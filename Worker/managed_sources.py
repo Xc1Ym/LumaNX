@@ -43,8 +43,17 @@ def resolve(c, package):
 
 
 def stamp(path):
-    info = path.stat()
+    info = path.lstat()
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def source_stamps(c, path, package):
+    paths = [path]
+    if package.get('sourceKind') == 'dump':
+        from dump import tree_entries
+        files, directories = tree_entries(c, path)
+        paths.extend(path/name for name in (*files, *directories))
+    return {item: stamp(item) for item in paths}
 
 
 def check_stamps(stamps):
@@ -68,15 +77,16 @@ def explain_disconnect(paths):
         raise
 
 
-def verify(c, package, path, progress=None):
+def verify(c, package, path, progress=None, *, nas=False):
     if path.is_symlink():
         raise Failure(CHANGED)
     if package.get('sourceKind') == 'dump':
         from dump import inventory, package_hash
-        actual = inventory(c, path)
-        if package_hash(package, actual['sha256']) != package['sha256'] or actual['size'] != package['size']:
-            raise Failure(CHANGED)
-        return actual
+        for nas_files in ((), None) if nas else (None,):
+            actual = inventory(c, path, nas_files=nas_files)
+            if actual['size'] == package['size'] and package_hash(package, actual['sha256']) == package['sha256']:
+                return actual
+        raise Failure(CHANGED)
     if not path.is_file() or (stamp_before := stamp(path))[2] != package['size']:
         raise Failure(CHANGED)
     if digest(path, progress or (lambda *_: c.check())) != package['sha256'] or stamp(path) != stamp_before:
@@ -85,7 +95,7 @@ def verify(c, package, path, progress=None):
 
 
 def publish(c, game, share):
-    """Verify each distinct container and return local files eligible for cleanup.
+    """Verify each container and record both copies before catalog commit.
 
     The caller commits the updated game in one catalog write before cleanup.
     Completed destination files can be reused after interrupted transfers.
@@ -94,6 +104,7 @@ def publish(c, game, share):
     for package in game['packages']:
         packages.setdefault(package['path'], []).append(package)
     cleanup = {}
+    installed = {}
     for rows in packages.values():
         package = rows[0]
         if any(row['sha256'] != package['sha256'] for row in rows):
@@ -104,12 +115,14 @@ def publish(c, game, share):
             raise Failure('The managed source path is invalid.')
         location = {'root': str(share), 'gameId': game['id']}
         remote = nas_path(package, location)
-        local_stamp = stamp(local) if local.exists() else None
+        local_stamps = source_stamps(c, local, package) if local.exists() else {}
+        if local_stamps:
+            local_tree = verify(c, package, local, c.progress)
         if remote.exists():
-            verify(c, package, remote, c.progress)
+            verify(c, package, remote, c.progress, nas=True)
         else:
-            incoming = resolve(c, package) if package.get('nasSource') and local_stamp is None else local
-            tree = verify(c, package, incoming, c.progress)
+            incoming = local if local_stamps else resolve(c, package)
+            tree = local_tree if local_stamps else verify(c, package, incoming, c.progress, nas=incoming != local)
             if shutil.disk_usage(share).free < package['size'] + 64*2**20:
                 raise Failure('Not enough NAS space for the managed source files.')
             remote.parent.mkdir(parents=True, exist_ok=True)
@@ -121,21 +134,31 @@ def publish(c, game, share):
                     verify(c, package, staging, c.progress)
                 else:
                     from dump import copy_tree
-                    copy_tree(c, incoming, staging, tree)
+                    source_nas_files = tree['files'] if incoming != local else None
+                    copy_tree(c, incoming, staging, tree, source_nas_files=source_nas_files,
+                              destination_is_nas=True)
                 c.check()
                 staging.rename(remote)
+        installed.update(source_stamps(c, remote, package))
         for row in rows:
             row['nasSource'] = location
-        if local_stamp is not None:
-            cleanup[local] = local_stamp
-    return cleanup
+        if local_stamps:
+            cleanup[local] = local_stamps
+    return cleanup, installed
 
 
-def remove_local_copies(c, catalog, candidates):
+def remove_local_copies(c, catalog, candidates, installed):
+    check_stamps(installed)
     referenced = {local_path(c, p) for game in catalog['games'] for p in game['packages'] if not p.get('nasSource')}
-    for path, old_stamp in candidates.items():
+    for path, local_stamps in candidates.items():
         c.check()
-        if path not in referenced and path.exists() and not path.is_symlink() and stamp(path) == old_stamp:
+        if path in referenced:
+            continue
+        try:
+            unchanged = all(stamp(item) == before for item, before in local_stamps.items())
+        except FileNotFoundError:
+            continue
+        if unchanged:
             if path.is_dir():
                 shutil.rmtree(path)
             else:

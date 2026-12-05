@@ -286,11 +286,15 @@ def catalog(c):
     if revision:
         try: notes = (c.resource/'docs/RELEASE_NOTES.md').read_text()
         except (OSError, UnicodeError): pass
-    if selected_engine: refresh_container_metadata(c)
+    if selected_engine:
+        refresh_container_metadata(c)
+        __import__('storage').refresh_archive_sizes(c)
     c.begin('读取游戏库',1,1); cat=c.catalog(); ps=profiles(c.engine) if selected_engine else {}
     from incremental import pipeline_version
     pipeline=pipeline_version()
     for g in cat['games']:
+        __import__('storage').package_contents(c,g)
+        g['storage']=__import__('storage').describe(c,g)
         g['buildMissing']=requirements(g,ps.get(g['id']),bool(selected_engine and selected_engine.get('derivedProfiles')))
         g['missing']=list(g['buildMissing']); g['compatibility']=ps.get(g['id'],{}).get('compatibility','unsupported')
         p=ps.get(g['id'])
@@ -306,6 +310,9 @@ def catalog(c):
         cover=c.library/'games'/g['id']/'cover.jpg'; g['cover']=str(cover) if cover.exists() else ''
         nas_runtime=g.get('nasRuntime',{}) if not manifest else {}
         g['playingFromNAS']=bool(nas_runtime)
+        if nas_path := nas_runtime.get('path'):
+            share = str(Path(nas_path).parent.parent)
+            g['canMoveManagedSources'] = any((p.get('nasSource') or {}).get('root') != share for p in g['packages'])
         g['ready']=bool(manifest or nas_runtime)
         g['assetCompression']=bool((manifest or nas_runtime).get('assetCompression'))
         g['assetCompressionCapable']=manifest.get('assetCompressionReader')==1

@@ -51,6 +51,37 @@ class Prefix:
         self.data.extend(data[:max(0,self.limit-len(self.data))])
 
 
+def package_sizes(c, parser, n):
+    """TOC sizes only: no decompression, hashing or game-file reads."""
+    sizes={}
+    for k in n.packages:
+        if k.kind not in (parser.BASE,parser.UPDATE,parser.ADDON): continue
+        pending=[k.root];dirs=set();files=set()
+        while pending:
+            c.check();directory=pending.pop()
+            if directory in dirs: continue
+            dirs.add(directory)
+            for _,isdir,i in n.children(directory):
+                if isdir: pending.append(i)
+                else: files.add(i)
+        # Shared extents are counted once within a package. Packages may still
+        # reference the same bytes; their payload sizes are not additive.
+        extents={(n.files[i][3],n.files[i][4]) for i in files}
+        sizes[(k.kind,k.title_id,0 if k.kind==parser.BASE else k.version)]=dict(contentSize=sum(n.files[i][1] for i in files),
+            storedSize=sum(size for _,size in extents))
+    return sizes
+
+def apply_package_sizes(c, parser, n, packages):
+    sizes=package_sizes(c,parser,n)
+    for p in packages:
+        kind={'base':parser.BASE,'update':parser.UPDATE,'dlc':parser.ADDON}[p['type']]
+        title=int(p['titleId'],16)
+        value=sizes.get((kind,title,p['version']))
+        if value is None and kind==parser.UPDATE:
+            value=sizes.get((kind,int(p['baseId'],16),p['version']))
+        if value is not None: p.update(value,contentSizeKind='expanded')
+
+
 def metadata(c, parser, n):
     app,base,updates,dlc=parser.scan(n);tid=f'{app:016X}'
     profile=profiles(c.engine).get(tid)
@@ -91,6 +122,7 @@ def metadata(c, parser, n):
             display=profile['builds'].get(f'v{version}',{}).get('display',f'v{version}'),builds=builds))
     packages.extend(dict(titleId=f'{title:016X}',baseId=tid,type='dlc',version=k.version,
                          name=profile['name'],display='',builds={}) for title,k in sorted(dlc.items()))
+    apply_package_sizes(c,parser,n,packages)
     return tid,profile,packages
 
 

@@ -7,7 +7,7 @@ import shutil
 import stat
 import struct
 import tempfile
-from core import Failure, clone, contained, digest, profiles
+from core import Failure, clone, contained, digest, is_appledouble, profiles
 
 
 def is_dump(path):
@@ -15,7 +15,7 @@ def is_dump(path):
     return (path/'base/exefs/main.npdm').is_file() and (path/'base/romfs').is_dir()
 
 
-def tree_entries(c, root):
+def tree_entries(c, root, *, nas_files=None):
     """Reject links and special files before reading or copying any file bytes."""
     root=Path(root)
     if root.is_symlink() or not root.is_dir(): raise Failure('解包目录无效或包含符号链接。')
@@ -26,13 +26,14 @@ def tree_entries(c, root):
             path=Path(parent)/name; mode=path.lstat().st_mode; rel=path.relative_to(root).as_posix()
             if stat.S_ISDIR(mode): directories.append(rel)
             elif stat.S_ISREG(mode):
+                if nas_files is not None and rel not in nas_files and is_appledouble(path): continue
                 files[rel]=path.stat().st_size
             else: raise Failure('解包目录无效或包含符号链接。')
     return files,directories
 
 
-def inventory(c, root):
-    sizes,directories=tree_entries(c,root)
+def inventory(c, root, *, nas_files=None):
+    sizes,directories=tree_entries(c,root,nas_files=nas_files)
     total=sum(sizes.values());done=0;files={}
     for name,size in sorted(sizes.items()):
         files[name]=(size,digest(Path(root)/name,lambda n,t:c.progress(done+n,total)))
@@ -44,15 +45,17 @@ def inventory(c, root):
     return dict(sha256=h.hexdigest(),size=sum(v[0] for v in files.values()),files=files,directories=directories)
 
 
-def copy_tree(c, source, destination, expected=None):
-    expected=expected or inventory(c,source)
+def copy_tree(c, source, destination, expected=None, *, source_nas_files=None, destination_is_nas=False):
+    expected=expected or inventory(c,source,nas_files=source_nas_files)
     destination=Path(destination);destination.mkdir(parents=True)
     for name in expected['directories']:
         c.check();(destination/name).mkdir(parents=True,exist_ok=True)
     done=0;total=expected['size']
     for name,(size,sha) in expected['files'].items():
         c.check();clone(Path(source)/name,destination/name,lambda n,t:c.progress(done+n,total));done+=size
-    if inventory(c,destination)!=expected or inventory(c,source)!=expected:
+    destination_nas_files=expected['files'] if destination_is_nas else None
+    if (inventory(c,destination,nas_files=destination_nas_files)!=expected
+            or inventory(c,source,nas_files=source_nas_files)!=expected):
         raise Failure('复制后校验失败，原始文件未改动。')
 
 
@@ -138,7 +141,7 @@ def import_game(c, folder):
                            and old['sha256']==package_hash(package,expected['sha256'])),None)
             if existing:
                 try:
-                    managed_sources.verify(c,existing,managed_sources.resolve(c,existing))
+                    managed_sources.verify(c,existing,managed_sources.resolve(c,existing),nas=True)
                 except (Failure,OSError):
                     pass
                 else:
@@ -153,7 +156,7 @@ def import_game(c, folder):
                     stage=Path(temporary)/'content';copy_tree(c,source,stage,expected)
                     c.check();stage.rename(dest)
             recorded.append(package|dict(sourceKind='dump',metadataSchema=2,path=str(dest.relative_to(c.library)),
-                size=expected['size'],treeSha256=expected['sha256'],sha256=package_hash(package,expected['sha256'])))
+                size=expected['size'],contentSize=expected['size'],contentSizeKind='expanded',treeSha256=expected['sha256'],sha256=package_hash(package,expected['sha256'])))
         duplicate=bool(game and game['packages']==recorded)
         if game is None:
             game=dict(id=tid,name=profile['name'],packages=[],hidden=False);cat['games'].append(game)
@@ -175,21 +178,23 @@ def package_hash(package, tree_hash):
 def verify(c, package):
     from managed_sources import resolve, verify as verify_source
     path=resolve(c,package)
-    verify_source(c,package,path)
+    verify_source(c,package,path,nas=bool(package.get('nasSource')))
     return path
 
 
-def extract(c, source, destination):
+def extract(c, source, destination, *, nas_files=None):
     """Updates already hold complete patched trees: never overlay the base."""
     destination.mkdir(parents=True)
-    copy_tree(c,source/'exefs',destination/'ExeFS')
-    copy_tree(c,source/'romfs',destination/'RomFS')
+    for folder, output in (('exefs','ExeFS'), ('romfs','RomFS')):
+        files = None if nas_files is None else {name[len(folder)+1:] for name in nas_files if name.startswith(folder+'/')}
+        copy_tree(c,source/folder,destination/output,source_nas_files=files)
 
 
-def extract_dlc(c, packages, destination, title):
+def extract_dlc(c, packages, destination, title, *, nas_dumps=None):
     from managed_sources import resolve
     destination.mkdir()
     if not packages: (destination/'.empty').write_text('no DLC')
     for package in packages:
         copy_tree(c,resolve(c,package),
-            destination/str(int(package['titleId'],16)-int(title,16)-0x1000))
+            destination/str(int(package['titleId'],16)-int(title,16)-0x1000),
+            source_nas_files=(nas_dumps or {}).get(package['path']))

@@ -36,18 +36,19 @@ import AppKit
         let option = NSButton(checkboxWithTitle:sourceTransferLabel(game),target:nil,action:nil)
         option.state = .off
         option.sizeToFit()
-        if (game.localManagedSourceSize ?? 0) > 0 { alert.accessoryView = option }
+        if !game.packages.isEmpty { alert.accessoryView = option }
         alert.addButton(withTitle:L("移至 NAS 并直接游玩"))
         alert.addButton(withTitle:L("取消"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         runtimeTransfer("publishNAS",game:game,extra:["archiveRoot":url.path,"includeManagedSources":option.state == .on])
     }
     private func sourceTransferLabel(_ game:Game) -> String {
+        if game.sourcesOnNAS == true { return L("包括托管源文件") }
         let size = ByteCountFormatter.string(fromByteCount:game.localManagedSourceSize ?? 0,countStyle:.file)
         return String(format:L("包括托管源文件（%@）"),size)
     }
     func publishManagedSources(_ game:Game) {
-        guard !executionBusy,queue.isEmpty,game.playingFromNAS==true,(game.localManagedSourceSize ?? 0)>0 else {return}
+        guard !executionBusy,queue.isEmpty,game.canMoveManagedSources == true else {return}
         let alert=NSAlert()
         alert.messageText=L("将托管源文件移至 NAS")
         alert.informativeText=sourceTransferLabel(game)+"\n"+L("未来的构建将在 Mac 上运行，并从此游戏已登记的 NAS 目录读取源文件。")

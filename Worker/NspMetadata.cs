@@ -60,6 +60,7 @@ static partial class P {
         public ulong Title, Base;
         public uint Version;
         public string Kind;
+        public long ContentSize;
         public List<Nca> Ncas = new List<Nca>();
     }
     static List<LumaNXContent> LumaNXContents(Dictionary<string,Nca> container) {
@@ -77,10 +78,10 @@ static partial class P {
                 if (offset + count * 0x38 > raw.Length || (kind != "base" && extended < 8)) throw new IOException("Short CNMT");
                 ulong title = BitConverter.ToUInt64(raw,0);
                 var content = new LumaNXContent { Title=title, Base=kind == "base" ? title : BitConverter.ToUInt64(raw,0x20),
-                    Version=BitConverter.ToUInt32(raw,8), Kind=kind };
+                    Version=BitConverter.ToUInt32(raw,8), Kind=kind, ContentSize=meta.Header.NcaSize };
                 for (int i=0; i<count; i++) {
                     string id = Convert.ToHexString(raw,offset+i*0x38+0x20,16).ToLowerInvariant();
-                    if (container.TryGetValue(id,out var nca)) content.Ncas.Add(nca);
+                    if (container.TryGetValue(id,out var nca)) { content.Ncas.Add(nca); content.ContentSize += nca.Header.NcaSize; }
                     else if (raw[offset+i*0x38+0x36] != 6) throw new IOException("Missing content NCA"); // optional delta fragment
                 }
                 result.Add(content);
@@ -139,7 +140,8 @@ static partial class P {
                     }
                 }
                 packages.Add(new { titleId=content.Title.ToString("X16"), baseId=content.Base.ToString("X16"),
-                    version=content.Version, type=content.Kind, name, display, builds });
+                    version=content.Version, type=content.Kind, name, display, builds,
+                    contentSize=content.ContentSize, contentSizeKind="archives" });
             }
             Console.WriteLine(JsonSerializer.Serialize(new { schema=2, packages }));
             return 0;

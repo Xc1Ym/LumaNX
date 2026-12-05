@@ -49,6 +49,7 @@ class ShaderProgress:
 class Stages:
     def __init__(self,c,root,graph=None,legacy=None):
         from incremental import cache_object, checkpoints
+        __import__('compact_cache').restore(c, root)
         self.c=c; self.root=root; self.file=root/'checkpoints.json'; self.saved=checkpoints(self.file)
         self.warningfile=root/'checkpoint-warnings.json';self.warnings=cache_object(self.warningfile)
         self.graph=graph;self.legacy=legacy or {}
@@ -427,12 +428,15 @@ def build(c,target='macos'):
         sources=list({x['path']:x for x in g['packages']}.values())
         source_paths={}
         remote_stamps={}
+        nas_dumps={}
         ms.enter(c,'verify','校验游戏源文件');source_total=sum(x['size'] for x in sources);source_done=0
         for x in sources:
             c.check(); p=managed_sources.resolve(c,x); source_paths[x['path']]=p
             try:
                 if x.get('nasSource'): remote_stamps[p]=managed_sources.stamp(p)
-                managed_sources.verify(c,x,p,lambda n,t:c.progress(source_done+n,source_total))
+                tree = managed_sources.verify(c,x,p,lambda n,t:c.progress(source_done+n,source_total),
+                                              nas=bool(x.get('nasSource')))
+                if x.get('nasSource') and tree is not None: nas_dumps[x['path']] = tree['files']
             except OSError as error:
                 if x.get('nasSource'): raise Failure(managed_sources.RECONNECT) from error
                 raise
@@ -450,11 +454,14 @@ def build(c,target='macos'):
         extraction={} if modern else ({'app':int(g['id'],16)} if 'app' in fields else {})
         tail=[logs,int(g['id'],16),repo] if modern else [None,logs,gp]
         for index,ver in enumerate(versions):
-            upd=next((source_paths[x['path']] for x in g['packages'] if x['type']=='update' and f"v{x['version']}"==ver),None)
+            update=next((x for x in g['packages'] if x['type']=='update' and f"v{x['version']}"==ver),None)
+            upd=source_paths[update['path']] if update else None
             d=root/'extract'/ver; dirs[ver]=d
             if g.get('sourceKind')=='dump':
                 import dump
-                st.run('解包与合并 '+ver,[d],lambda d=d,upd=upd: dump.extract(c,upd or source_paths[base['path']],d),milestone=f'unpack-{index}')
+                path=(update or base)['path']
+                st.run('解包与合并 '+ver,[d],lambda: dump.extract(c,source_paths[path],d,nas_files=nas_dumps.get(path)),
+                       milestone=f'unpack-{index}')
             elif g.get('sourceKind')=='nup':
                 import nup
                 package = next((p for p in g['packages'] if p['type'] in ('base', 'update') and f"v{p['version']}" == ver), None)
@@ -470,7 +477,7 @@ def build(c,target='macos'):
             c.emit('message','按实际游戏版本生成配置与着色器；可玩性仍需验证。')
         aoc=root/'aoc'; dlcs=[(int(x['titleId'],16),x['version'],source_paths[x['path']]) for x in g['packages'] if x['type']=='dlc']
         def dlc():
-            if g.get('sourceKind')=='dump': dump.extract_dlc(c,[p for p in g['packages'] if p['type']=='dlc'],aoc,gp.id)
+            if g.get('sourceKind')=='dump': dump.extract_dlc(c,[p for p in g['packages'] if p['type']=='dlc'],aoc,gp.id,nas_dumps=nas_dumps)
             elif g.get('sourceKind')=='nup': nup.extract_registered_dlc(c, g['packages'], aoc)
             elif dlcs: up.extract_aoc(c.nx(),c.keys,repo,root,int(gp.id,16),{'dlc':dlcs},logs)
             else: aoc.mkdir(); (aoc/'.empty').write_text('no DLC')
@@ -478,7 +485,7 @@ def build(c,target='macos'):
         managed_sources.check_stamps(remote_stamps)
         for package in sources:
             if package.get('nasSource') and package.get('sourceKind') == 'dump':
-                managed_sources.verify(c,package,source_paths[package['path']])
+                managed_sources.verify(c,package,source_paths[package['path']],nas=True)
         patched=root/('patched_'+gp.get('package')); selected=dirs[gp.get('package')]
         def rewrite():
             up.rewrite(sys.executable, repo, selected / 'ExeFS', patched, env, logs, gp)
@@ -530,6 +537,7 @@ def build(c,target='macos'):
                 # Upstream proves that only DLC-owned shader content changed before
                 # invoking this callback. Preserve registered module fixes/settings.
                 shader_profile=root/'shader-profiles'/gp.id
+                dlc_proof=sh/'pkg.dlc.key'
                 def derive_dlc_profile():
                     nonlocal gp
                     from derived import module
@@ -547,9 +555,10 @@ def build(c,target='macos'):
                 mains = [d/'ExeFS/main' for d in split_dirs]
                 st.run('提取并核对着色器', split_outputs,
                        lambda: up.split_shaders(sys.executable, repo, roms, mains, sh/'pkg', env, logs, gp, **split_options),
-                       milestone='extract')
+                       milestone='extract', optional_paths=(shader_profile, dlc_proof))
                 # A checkpoint can reuse the split without invoking its callback.
-                if 'derive_dlc' in split_options and (sh/'pkg.dlc.key').is_file() and (shader_profile/'game.tsv').is_file():
+                # Stages verifies the generated profile and discards it before an invalidated split.
+                if 'derive_dlc' in split_options and (shader_profile/'game.tsv').is_file():
                     gp=type(gp)(shader_profile)
                     env.update(DM_GAMES_DIR=str(shader_profile.parent),DM_GAMES_FIRST='1')
                 if st.graph: st.graph.profile=gp
@@ -673,3 +682,9 @@ def launch(c):
             elif 'unimplemented' in tail or '[RED]' in tail: summary='游戏运行遇到引擎兼容问题。请查看日志；实验性配置可能尚不能正常运行。'
             raise Failure(summary,error.diagnostic)
         return {'gameId':g['id']}
+
+
+# Storage maintenance changes no producer inputs or stage fingerprints.
+build = __import__('compact_cache').after_build(build)
+# Retention changes no stage inputs and must not invalidate compiler caches.
+build = __import__('recovery').after_build(build)

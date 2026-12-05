@@ -156,11 +156,12 @@ def share_folder(c, chosen):
     return share
 
 
-def finish_publish(c, catalog, candidates, current, source):
+def finish_publish(c, catalog, candidates, installed, current, source):
     c.begin('Release local compiled game space', 4, 4)
     if current.is_symlink() and current.resolve() != source:
         raise Failure('The active runtime changed. The local runtime was kept.')
-    managed_sources.remove_local_copies(c, catalog, candidates)
+    authenticated_runtime(c.game()['nasRuntime'])
+    managed_sources.remove_local_copies(c, catalog, candidates, installed)
     if current.is_symlink():
         current.unlink()
     if source.is_dir():
@@ -186,17 +187,18 @@ def publish(c):
             pending = contained(local/'releases', local/'releases'/name)
             if pending.is_dir() and (not current.exists() and not current.is_symlink() or current.resolve() == pending):
                 remote, _, _ = verified_nas_launch(c, game)
-                candidates = move_sources(c, game, share) if include_sources else {}
+                candidates, installed = move_sources(c, game, share) if include_sources else ({},{})
                 c.check()
+                managed_sources.check_stamps(installed)
                 c.save_catalog(catalog)
-                finish_publish(c, catalog, candidates, current, pending)
+                finish_publish(c, catalog, candidates, installed, current, pending)
                 return {'path': str(remote), 'savesKeptLocal': True}
 
         if not current.is_symlink() or not current.exists():
             raise Failure('Prepare a local runtime before publishing it to the NAS.')
         source = contained(local / 'releases', current.resolve(strict=True))
         validate_runtime(source)
-        candidates = move_sources(c, game, share) if include_sources else {}
+        candidates, installed = move_sources(c, game, share) if include_sources else ({},{})
         identifier = uuid.uuid4().hex
         destination = share / game['id']
         if destination.is_symlink():
@@ -233,13 +235,14 @@ def publish(c):
                 _copy(c, source, staging, expected)
                 c.begin('Verify playable NAS runtime', 3, 4)
                 size = sum(item['size'] for item in expected['files'].values())
-                if (inventory(c, staging, inventory_progress(c, expected)) != expected
+                if (inventory(c, staging, inventory_progress(c, expected), nas_inventory=expected) != expected
                         or inventory(c, source, inventory_progress(c, expected, offset=size)) != expected):
                     raise Failure('Runtime verification failed. The local runtime was kept.')
                 install_code(c, code, source / 'dmhost', source / 'modules', published['files']['dmhost'], modules)
                 installed_code = True
                 staging.rename(remote)
                 published_remote = True
+            managed_sources.check_stamps(installed)
             c.save_catalog(catalog)
         except Exception:
             if installed_code:
@@ -252,7 +255,7 @@ def publish(c):
             # NAS archives are user data. Only retire the superseded local cache.
             with suppress(Failure, OSError):
                 shutil.rmtree(local_code(c, game['id'], previous))
-        finish_publish(c, catalog, candidates, current, source)
+        finish_publish(c, catalog, candidates, installed, current, source)
         return {'path': str(remote), 'savesKeptLocal': True}
 
 
@@ -271,10 +274,11 @@ def publish_sources(c):
         if manifest.get('gameId') != game['id']:
             raise Failure('The playable NAS runtime belongs to another game.')
         share = share_folder(c, str(remote.parent.parent))
-        candidates = move_sources(c, game, share)
+        candidates, installed = move_sources(c, game, share)
         c.check()
+        managed_sources.check_stamps(installed)
         c.save_catalog(catalog)
-        managed_sources.remove_local_copies(c, catalog, candidates)
+        managed_sources.remove_local_copies(c, catalog, candidates, installed)
         return {'path': str(share/'managed-sources'/game['id'])}
 
 

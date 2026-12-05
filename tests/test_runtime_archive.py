@@ -114,6 +114,25 @@ class RuntimeArchiveTests(unittest.TestCase):
         self.assertTrue(moved.is_relative_to(other.resolve()))
         self.assertEqual(moved.read_bytes(), first.read_bytes())
 
+    def test_source_only_move_is_available_when_sources_are_on_a_different_share(self):
+        import nas_play
+        self.managed_nup()
+        self.archive.mkdir()
+        self.c.r['includeManagedSources'] = True
+        self.quiet(nas_play.publish, self.c)
+        self.quiet(nas_play.restore_local, self.c)
+        other = self.root/'second-share'
+        other.mkdir()
+        self.c.r.update(archiveRoot=str(other), includeManagedSources=False)
+        self.quiet(nas_play.publish, self.c)
+        with patch('engine.inspect_source', side_effect=Failure('synthetic engine unavailable')):
+            game = self.quiet(library.catalog, self.c)['games'][0]
+            self.assertEqual(game['localManagedSourceSize'], 0)
+            self.assertTrue(game['canMoveManagedSources'])
+            self.quiet(nas_play.publish_sources, self.c)
+            game = self.quiet(library.catalog, self.c)['games'][0]
+            self.assertFalse(game['canMoveManagedSources'])
+
     def test_source_verification_failure_and_cancelled_retry_keep_original_assets(self):
         import managed_sources, nas_play
         source=self.managed_nup()
@@ -141,6 +160,122 @@ class RuntimeArchiveTests(unittest.TestCase):
         self.assertEqual(result['path'],published)
         self.assertFalse(source.exists())
         self.assertFalse((self.local/'current').exists())
+
+    def test_nas_disconnect_during_catalog_commit_keeps_local_sources_and_runtime(self):
+        import nas_play
+        source = self.managed_nup()
+        self.archive.mkdir()
+        self.c.r['includeManagedSources'] = True
+        disconnected = self.archive.with_name('disconnected-share')
+        save = self.c.save_catalog
+
+        def commit_then_disconnect(catalog):
+            save(catalog)
+            self.archive.rename(disconnected)
+
+        with patch.object(self.c, 'save_catalog', side_effect=commit_then_disconnect):
+            with self.assertRaisesRegex(Failure, 'offline'):
+                self.quiet(nas_play.publish, self.c)
+        self.assertTrue(source.is_file())
+        self.assertTrue((self.local/'current/dmhost').is_file())
+        published = self.c.game()['nasRuntime']['path']
+        disconnected.rename(self.archive)
+        self.assertEqual(self.quiet(nas_play.publish,self.c)['path'], published)
+        self.assertFalse(source.exists())
+        self.assertFalse((self.local/'current').exists())
+
+    def test_source_only_move_keeps_local_copy_if_destination_disappears(self):
+        import managed_sources, nas_play
+        source = self.managed_nup()
+        self.archive.mkdir()
+        self.quiet(nas_play.publish, self.c)
+        save = self.c.save_catalog
+        remote = managed_sources.nas_path(self.c.game()['packages'][0],
+            {'root':str(self.archive.resolve()),'gameId':GAME})
+        interrupted = remote.with_suffix('.interrupted')
+
+        def commit_then_interrupt(catalog):
+            save(catalog)
+            remote.rename(interrupted)
+
+        with patch.object(self.c, 'save_catalog', side_effect=commit_then_interrupt):
+            with self.assertRaisesRegex(Failure, 'Reconnect the NAS share'):
+                self.quiet(nas_play.publish_sources, self.c)
+        self.assertTrue(source.is_file())
+        interrupted.rename(remote)
+        self.quiet(nas_play.publish_sources, self.c)
+        self.assertFalse(source.exists())
+
+    def test_source_cleanup_keeps_a_dump_with_modified_nested_files(self):
+        import dump
+        import managed_sources
+        source = self.library/'sources'/GAME/'base.dump'
+        original = source/'nested/asset'
+        original.parent.mkdir(parents=True)
+        original.write_bytes(b'original')
+        tree = self.quiet(dump.inventory, self.c, source)
+        package = dict(path=str(source.relative_to(self.library)), type='base', version=0,
+                       titleId=GAME, sourceKind='dump', size=tree['size'])
+        package['sha256'] = dump.package_hash(package, tree['sha256'])
+        catalog = self.c.catalog()
+        game = catalog['games'][0]
+        game['packages'] = [package]
+        self.archive.mkdir()
+        copies, installed = self.quiet(managed_sources.publish, self.c, game, self.archive.resolve())
+        self.c.save_catalog(catalog)
+        original.write_bytes(b'modified')
+        managed_sources.remove_local_copies(self.c, catalog, copies, installed)
+        self.assertEqual(original.read_bytes(), b'modified')
+        self.assertEqual((managed_sources.resolve(self.c, package)/'nested/asset').read_bytes(), b'original')
+
+    def test_nas_runtime_accepts_appledouble_only_for_known_entries(self):
+        import nas_play
+        self.archive.mkdir()
+        metadata = b'\x00\x05\x16\x07\x00\x02\x00\x00' + b'synthetic metadata'
+        original_copy = nas_play._copy
+
+        def add_sidecars(c, source, staging, expected):
+            original_copy(c, source, staging, expected)
+            if not (staging/'romfs').is_dir():
+                return
+            (staging/'._romfs').write_bytes(metadata)
+            (staging/'romfs/._assets').write_bytes(metadata)
+            if not accepted:
+                (staging/'._dmhost').write_bytes(b'extra payload with no AppleDouble header')
+
+        with patch.object(nas_play, '_copy', side_effect=add_sidecars):
+            accepted = False
+            with self.assertRaisesRegex(Failure, 'Runtime verification failed'):
+                self.quiet(nas_play.publish, self.c)
+            self.assertTrue((self.local/'current/dmhost').is_file())
+            accepted = True
+            self.quiet(nas_play.publish, self.c)
+        self.quiet(nas_play.restore_local, self.c)
+        self.assertFalse((self.local/'current/romfs/._assets').exists())
+
+    def test_nas_dump_filters_generated_sidecars_without_copying_them_to_build(self):
+        import dump
+        import managed_sources
+        source = self.library/'sources'/GAME/'base.dump'
+        for folder in ('exefs', 'romfs'):
+            (source/folder).mkdir(parents=True)
+            (source/folder/'data').write_bytes(folder.encode())
+        expected = self.quiet(dump.inventory, self.c, source)
+        local_path = str(source.relative_to(self.library))
+        package = dict(path=local_path, type='base', version=0, titleId=GAME,
+                       sourceKind='dump', size=expected['size'])
+        package['sha256'] = dump.package_hash(package, expected['sha256'])
+        self.archive.mkdir()
+        game = dict(id=GAME, packages=[package])
+        self.quiet(managed_sources.publish, self.c, game, self.archive.resolve())
+        remote = managed_sources.resolve(self.c, package)
+        (remote/'romfs/._data').write_bytes(b'\x00\x05\x16\x07\x00\x02\x00\x00')
+        tree = self.quiet(lambda: managed_sources.verify(self.c, package, remote, nas=True))
+        self.assertEqual(tree, expected)
+        extract = self.root/'extracted'
+        self.quiet(lambda: dump.extract(self.c, remote, extract, nas_files=tree['files']))
+        self.assertEqual((extract/'RomFS/data').read_bytes(), b'romfs')
+        self.assertFalse((extract/'RomFS/._data').exists())
 
     def test_publish_nas_launch_uses_verified_local_code_and_remote_assets(self):
         import nas_play
@@ -183,6 +318,43 @@ class RuntimeArchiveTests(unittest.TestCase):
         current.symlink_to(new_release.relative_to(self.local), target_is_directory=True)
         self.assertEqual(nas_play.launch_paths(self.c, self.c.game(), current),
                          (current, current / 'dmhost', current / 'modules'))
+
+    def test_interrupted_nas_publish_protects_its_local_runtime_on_rebuild(self):
+        import nas_play
+        import recovery
+        import shutil
+        self.archive.mkdir()
+        current = self.local/'current'
+        old = self.runtime.resolve().with_name('a'*24 + '-1')
+        self.runtime.rename(old)
+        current.unlink()
+        current.symlink_to(old.relative_to(self.local.resolve()))
+        manifest = json.loads((old/'manifest.json').read_text())
+        atomic(old/'manifest.json', dict(manifest, created=1))
+        rmtree = shutil.rmtree
+
+        def interrupt(path, *args, **kwargs):
+            if Path(path) == old:
+                raise OSError('interrupted after NAS registration')
+            return rmtree(path, *args, **kwargs)
+
+        with patch.object(nas_play.shutil, 'rmtree', side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, 'interrupted after NAS registration'):
+                self.quiet(nas_play.publish, self.c)
+        self.assertFalse(current.is_symlink())
+        self.assertEqual(self.c.game()['nasRuntime']['localRelease'], old.name)
+        installed = old.with_name('b'*24 + '-2')
+        installed.mkdir()
+        atomic(installed/'manifest.json', dict(manifest, created=2))
+        current.symlink_to(installed.relative_to(self.local.resolve()))
+        self.assertEqual(recovery.prune_old_releases(self.c, GAME, installed), 0)
+        self.assertTrue(old.is_dir())
+        # Publications from older app versions have only the manifest digest.
+        catalog = self.c.catalog()
+        del catalog['games'][0]['nasRuntime']['localRelease']
+        self.c.save_catalog(catalog)
+        self.assertEqual(recovery.prune_old_releases(self.c, GAME, installed), 0)
+        self.assertTrue(old.is_dir())
 
     def test_legacy_nas_launch_stages_modules_only_after_verification(self):
         import build

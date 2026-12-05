@@ -74,12 +74,20 @@ final class WorkerOutput: @unchecked Sendable {
     var metalInstalled: Bool { checks.contains { $0.name == "Metal 编译组件" && $0.ok } }
     var xcodeInstalled: Bool { checks.contains { $0.name == "Xcode" && $0.ok } }
     var xcodeInitialized: Bool { checks.contains { $0.name == "Xcode 初始设置" && $0.ok } }
+    lazy var appUpdater = AppUpdater(storage:privateRoot.appendingPathComponent("app-updates",isDirectory:true))
+    var canInstallAppUpdate: Bool {
+        !executionBusy && !checkingEnvironment && queue.isEmpty && processes.isEmpty && !tasks.contains { $0.active }
+    }
     var canManageToolchain: Bool { !executionBusy && queue.isEmpty && !checkingEnvironment }
     var importActionTitle: String { !environmentReady ? "准备环境" : hasImportedKeys ? "添加游戏" : "开始导入" }
     var importingKeys: Bool { tasks.contains { $0.operation == "keys" && $0.active } }
     var prepareAfterImport: Bool {
         get { preferences.prepareAfterImport ?? true }
         set { preferences.prepareAfterImport = newValue; savePreferences() }
+    }
+    var removeOldBuildsAfterRebuild: Bool {
+        get { preferences.removeOldBuildsAfterRebuild ?? true }
+        set { preferences.removeOldBuildsAfterRebuild = newValue; savePreferences() }
     }
     var appearance: AppAppearance {
         get { AppAppearance(rawValue:preferences.appearance ?? "system") ?? .system }
@@ -417,6 +425,7 @@ final class WorkerOutput: @unchecked Sendable {
         let id = UUID().uuidString.lowercased()
         if operation=="catalog" {catalogWorkers+=1}
         var req: [String:Any] = ["schema":1,"taskId":id,"operation":operation,"privateRoot":privateRoot.path,"resources":resources.path,"engineDir":preferences.engineDir ?? "","library":preferences.library.isEmpty ? privateRoot.appendingPathComponent("unconfigured").path : preferences.library,"libraryId":preferences.libraryId,"developerDir":preferences.developerDir,"parentPid":ProcessInfo.processInfo.processIdentifier]
+        if operation == "build" { req["removeOldBuildsAfterRebuild"] = removeOldBuildsAfterRebuild }
         extra.forEach { req[$0] = $1 }
         // Environment setup must remain available when an old library drive is offline.
         if ["preflight","prepareEngine","installMetal","uninstallMetal","converterStatus","conversionKeys","convertFiles"].contains(operation) {
