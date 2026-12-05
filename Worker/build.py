@@ -519,6 +519,7 @@ def build(c,target='macos'):
                 # Upstream proves that only DLC-owned shader content changed before
                 # invoking this callback. Preserve registered module fixes/settings.
                 shader_profile=root/'shader-profiles'/gp.id
+                dlc_proof=sh/'pkg.dlc.key'
                 def derive_dlc_profile():
                     nonlocal gp
                     from derived import module
@@ -536,9 +537,10 @@ def build(c,target='macos'):
                 mains = [d/'ExeFS/main' for d in split_dirs]
                 st.run('提取并核对着色器', split_outputs,
                        lambda: up.split_shaders(sys.executable, repo, roms, mains, sh/'pkg', env, logs, gp, **split_options),
-                       milestone='extract')
+                       milestone='extract', optional_paths=(shader_profile, dlc_proof))
                 # A checkpoint can reuse the split without invoking its callback.
-                if 'derive_dlc' in split_options and (sh/'pkg.dlc.key').is_file() and (shader_profile/'game.tsv').is_file():
+                # Stages verifies the generated profile and discards it before an invalidated split.
+                if 'derive_dlc' in split_options and (shader_profile/'game.tsv').is_file():
                     gp=type(gp)(shader_profile)
                     env.update(DM_GAMES_DIR=str(shader_profile.parent),DM_GAMES_FIRST='1')
                 if st.graph: st.graph.profile=gp

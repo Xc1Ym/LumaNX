@@ -262,6 +262,43 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, gp, **kwargs):
         self.assertEqual(self.delta(lambda:(self.source/'dm/host/controller_native.h').write_text('controller revision 2')),['host'])
         self.assertEqual(self.compiler_invocations,1)
 
+    def test_dlc_shader_profile_is_reused_only_with_verified_split_outputs(self):
+        self.profile.write_text(self.profile.read_text().replace('graphics\tvulkan','graphics\tnvn'))
+        registered = 'vs_data.bin\t0\tvs\tkey\tsynthetic\n'
+        (self.profile.parent/'shader_map.tsv').write_text(registered)
+        (self.source/'dm/tools/nacp.py').write_text('# synthetic helper')
+        (self.source/'scripts/build_ipa_from_nsp.py').write_text(SCRIPT + r"""
+original_split = split_shaders
+def derive_profile(gp, folder, version, selected, modules, shader_only=False):
+    assert shader_only
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder/'game.tsv').write_bytes(gp.table('game.tsv').read_bytes())
+def split_shaders(py, repo, roms, mains, pkg, env, logs, gp, dlc_roms=(), derive_dlc=None):
+    original_split(py, repo, roms, mains, pkg, env, logs, gp)
+    if dlc_roms:
+        profile = derive_dlc()
+        profile.table('shader_map.tsv').write_text(gp.table('shader_map.tsv').read_text() + 'dlc shader\n')
+        pkg.with_name('pkg.dlc.key').write_text('synthetic proof\n')
+""")
+        dlc = self.c.library/'dlc.nsp'
+        dlc.write_text('synthetic DLC')
+        self.packages.append(dict(type='dlc',version=0,titleId='0100000000011001',baseId=TITLE,
+            path=dlc.name,size=dlc.stat().st_size,sha256=digest(dlc),builds={}))
+        self.save_game()
+        self.build()
+        installed = self.c.library/'games'/TITLE/'current/profile/shader_map.tsv'
+        self.assertEqual(installed.read_text(), registered + 'dlc shader\n')
+        self.assertEqual(self.delta(lambda: None), [])
+        cached = self.work/'shader-profiles'/TITLE/'shader_map.tsv'
+        self.assertIn('split', self.delta(lambda: cached.write_text('edited table')))
+        self.assertIn('split', self.delta(cached.unlink))
+        self.assertEqual(cached.read_text(), registered + 'dlc shader\n')
+        self.packages.pop()
+        self.assertIn('split', self.delta(self.save_game))
+        self.assertFalse(cached.parent.exists())
+        self.assertFalse((self.work/'shader/pkg.dlc.key').exists())
+        self.assertEqual(installed.read_text(), registered)
+
     def test_registered_profile_without_tables_generates_and_validates_them(self):
         self.profile.write_text(self.profile.read_text().replace('graphics\tvulkan', 'graphics\tnvn'))
         prewarm = gzip.compress(b'fixture prewarm list')
