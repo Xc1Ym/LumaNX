@@ -12,13 +12,15 @@
 #   · TextAsset (class 49): name and bytes (text_assets), for games that keep whole GLSLC outputs of their own in one (FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition, Unity 2018.4)
 #   The pre-2019.3 layouts were found by armyja on Cuphead (Unity 2017.4.9f1, serialized format 17), GitHub pull request #2
 # Only depends on lz4 (the same package shader_split uses for NSOs)
-import lzma, struct
+import lzma, os, struct, sys
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
+from decomp import lz4_block
 
 CLASS_SHADER = 48
+UNITYFS = b'UnityFS\0'
 
 def _lz4(raw, size):
-    import lz4.block
-    return lz4.block.decompress(raw, uncompressed_size=size)
+    return lz4_block(raw, size)
 
 def _decomp(raw, size, kind):
     if kind == 0: return raw
@@ -33,13 +35,31 @@ def _decomp(raw, size, kind):
 def _cstr(d, p):
     e = d.index(b'\0', p); return d[p:e].decode('utf-8', 'replace'), e + 1
 
-def bundle_files(d):
-    """UnityFS bundle → [(path, bytes)]"""
-    if d[:8] != b'UnityFS\0': raise ValueError('not UnityFS')
+def _bundle_header(d):
     fmt = struct.unpack_from('>I', d, 8)[0]
     _, p = _cstr(d, 12); _, p = _cstr(d, p)
     size, csz, usz, flags = struct.unpack_from('>qIII', d, p); p += 20
     if fmt >= 7: p = (p + 15) & ~15
+    return fmt, size, csz, usz, flags, p
+
+def bundle_payload(d):
+    """Recognize a loose UnityFS bundle, including one with a short prefix and up to three zero padding bytes."""
+    if d[:8] == UNITYFS: return d
+    # PARANORMASIGHT: The Mermaid's Curse ships whole UnityFS bundles with 64–190 prefix bytes.
+    # Bound the search and require the declared bundle to account for the file through its padding.
+    start = d.find(UNITYFS, 1, 256)
+    if start < 0: return None
+    try: fmt, size, csz, usz, flags, p = _bundle_header(d[start:start + 128])
+    except (ValueError, struct.error): return None
+    end = start + size
+    if 6 <= fmt <= 8 and 0 < csz <= size - p and usz >= 24 and (flags & 0x3f) <= 3 and 0 <= len(d) - end <= 3 and not any(d[end:]):
+        return d[start:end]
+    return None
+
+def bundle_files(d):
+    """UnityFS bundle → [(path, bytes)]"""
+    if d[:8] != UNITYFS: raise ValueError('not UnityFS')
+    _, _, csz, usz, flags, p = _bundle_header(d)
     if flags & 0x80: info_raw = d[len(d) - csz:]
     else: info_raw = d[p:p + csz]; p += csz
     info = _decomp(info_raw, usz, flags & 0x3f)

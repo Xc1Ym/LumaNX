@@ -240,6 +240,19 @@ class DynamicImages(Translated):
         self.assertEqual(b['cp_i3d_cb0_40000000_']['kind'], abi.KIND_IMG_POOL)
         self.assertIn('cp_i_tcb_4A_r32ui', msl)   # image slot 1 (c2 0x128), a 32-bit unsigned image
 
+    def test_image_load_takes_its_handle_from_a_uniform_register(self):
+        mov_handle = (0x000fe20000000000, 0x000000000c0473c2)   # R2UR UR4, R12
+        load = (0x000f6200081e0f00, 0x6000040002047f97)         # SULD.P.2D.IGN R4, [R2], UR4
+        consume = (0x020ea200001ee000, 0x00000c04030c7593)      # add R4 into a bound image after the load's barrier
+        msl = self.translate(b''.join(inst(*i) for i in (self.MOV_R12_C4, self.AND_R12, mov_handle, load, consume, EXIT)))
+        self.assertIn('array<texture2d<float>, 1048576> cp_i2d_cb0_40000000_', msl)
+
+    def test_image_store_takes_its_handle_from_a_uniform_register(self):
+        mov_handle = (0x000fe20000000000, 0x000000000c0473c2)   # R2UR UR4, R12
+        store = (0x0001e20008100f00, 0x6000040402007f9b)        # SUST.P.2D.IGN [R2], R4, UR4
+        msl = self.translate(b''.join(inst(*i) for i in (self.MOV_R12_C4, self.AND_R12, mov_handle, store, EXIT)))
+        self.assertIn('array<texture2d<float, access::write>, 1048576> cp_i2d_cb0_40000000_', msl)
+
     def test_images_come_after_the_separate_handles(self):   # 1 texture, 1 separate texture, 1 separate sampler from 0x10: word 12 (0x30) is image slot 1 still, past both tables (Star Fox's 1002069a331ceded)
         msl = self.translate(inst(*SUATOM) + inst(*EXIT), nvn2_cs=[0, 0, 1, 0x40, 0, 1, 1])
         self.assertIn('cp_i_tcb_4A_r32ui', msl)
@@ -281,6 +294,15 @@ class Bmsk(Translated):
 
     def test_a_wrapping_mask_tests_only_their_sum(self):
         self.assertEqual(self.msl(self.WRAP).count('>= 32u'), 1)
+
+    def test_uniform_masks_use_uniform_sources_and_destination(self):
+        to_uniform = inst(0x000fe20000000000, 0x00000000030373c2) + inst(0x000fe20000000000, 0x00000000040473c2)
+        from_uniform = inst(0x000fe20000000f00, 0x0000000600037c02)   # MOV R3, UR6
+        for name, lo, expected_checks in (('register', 0x000000040306729b, 3), ('immediate', 0x000000070306789b, 1)):
+            with self.subTest(form=name):
+                mask = inst(0x000fe40008000000, lo)   # UBMSK UR6, UR3, UR4 or 7
+                msl = self.translate(self.MOVS + to_uniform + mask + from_uniform + inst(*SUATOM) + inst(*EXIT))
+                self.assertGreaterEqual(msl.count('>= 32u'), expected_checks)
 
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
@@ -647,6 +669,17 @@ class Shared(Translated):
         store = msl.index('[8] = ')   # the STS after it: byte 0x20, word 8
         self.assertEqual(len(barriers), 2, msl)
         self.assertTrue(reads and barriers[0] < reads[0] and reads[-1] < barriers[1] < store, msl)
+
+    # ... and on macOS 27 (an M2 Pro) the second of them does not wait for the reads: the build's rewrite has both order device memory as well
+    # (dm/gfx/tests/test_dmsh_ldsm_barriers.py; Tears of the Kingdom - Switch 2 Edition's movie network wrote channels 10 and 11 of whole threadgroups wrong, elsewhere each run)
+    def test_the_build_s_rewrite_takes_both_brackets(self):
+        import dmsh_rewrite
+        msl = dmsh_rewrite.ldsm_barriers(self.msl(mov(3, 0x40), inst(*self.LDSM_MT88), sts(0x20, 20)))
+        barriers = [m.start() for m in re.finditer(re.escape(dmsh_rewrite.LDSM_BARRIER_DEVICE), msl)]
+        reads = [m.start() for m in re.finditer(r'spvSubgroupShuffle\(', msl)]
+        self.assertEqual(len(barriers), 2, msl)
+        self.assertNotIn(dmsh_rewrite.LDSM_BARRIER, msl)
+        self.assertTrue(reads and barriers[0] < reads[0] and reads[-1] < barriers[1], msl)
 
 
 class Pokopia(Translated):

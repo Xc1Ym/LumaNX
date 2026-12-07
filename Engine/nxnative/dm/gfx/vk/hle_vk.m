@@ -25,8 +25,6 @@
 #import <Metal/Metal.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -69,8 +67,9 @@ typedef struct { VkFormat vk; MTLPixelFormat pf; MTLVertexFormat vf; uint8_t byt
 #define FV(v, x, b) {VK_FORMAT_##v, MTLPixelFormatInvalid, MTLVertexFormat##x, b, 1, 1, K_COLOR}
 // Packed formats Metal has no texture for: the texture is the wider format and the host unpacks the texels into it (conv_unpack for linear images the CPU fills
 // through their memory, GPU compute conv_b2i / conv_i2b for buffer <-> image copies). Super Mario 3D All-Stars' Super Mario 64 keeps its N64 textures so, R4G4 among them
-enum { CV_NONE, CV_R4G4, CV_B4G4R4A4, CV_B5G6R5, CV_B5G5R5A1, CV_A4R4G4B4, CV_A4B4G4R4 };
+enum { CV_NONE, CV_R4G4, CV_B4G4R4A4, CV_B5G6R5, CV_B5G5R5A1, CV_A4R4G4B4, CV_A4B4G4R4, CV_D24 };
 #define FX(v, p, b, c) {VK_FORMAT_##v, MTLPixelFormat##p, MTLVertexFormatInvalid, b, 1, 1, K_COLOR, c}
+#define FDX(v, p, b, k, c) {VK_FORMAT_##v, MTLPixelFormat##p, MTLVertexFormatInvalid, b, 1, 1, k, c}
 static const fmt_t g_fmts[] = {
     FC(R8_UNORM, R8Unorm, UCharNormalized, 1), FC(R8_SNORM, R8Snorm, CharNormalized, 1), FI(R8_UINT, R8Uint, UChar, 1), FI(R8_SINT, R8Sint, Char, 1),
     FC(R8G8_UNORM, RG8Unorm, UChar2Normalized, 2), FC(R8G8_SNORM, RG8Snorm, Char2Normalized, 2), FI(R8G8_UINT, RG8Uint, UChar2, 2), FI(R8G8_SINT, RG8Sint, Char2, 2),
@@ -94,8 +93,8 @@ static const fmt_t g_fmts[] = {
     FI(R32G32_UINT, RG32Uint, UInt2, 8), FI(R32G32_SINT, RG32Sint, Int2, 8), FC(R32G32_SFLOAT, RG32Float, Float2, 8),
     FI(R32G32B32_UINT, Invalid, UInt3, 12), FI(R32G32B32_SINT, Invalid, Int3, 12), FC(R32G32B32_SFLOAT, Invalid, Float3, 12),
     FI(R32G32B32A32_UINT, RGBA32Uint, UInt4, 16), FI(R32G32B32A32_SINT, RGBA32Sint, Int4, 16), FC(R32G32B32A32_SFLOAT, RGBA32Float, Float4, 16),
-    FD(D16_UNORM, Depth16Unorm, 2, K_DEPTH), FD(X8_D24_UNORM_PACK32, Depth32Float, 4, K_DEPTH), FD(D32_SFLOAT, Depth32Float, 4, K_DEPTH),
-    FD(S8_UINT, Stencil8, 1, K_STENCIL), FD(D24_UNORM_S8_UINT, Depth32Float_Stencil8, 4, K_DS), FD(D32_SFLOAT_S8_UINT, Depth32Float_Stencil8, 8, K_DS),
+    FD(D16_UNORM, Depth16Unorm, 2, K_DEPTH), FDX(X8_D24_UNORM_PACK32, Depth32Float, 4, K_DEPTH, CV_D24), FD(D32_SFLOAT, Depth32Float, 4, K_DEPTH),
+    FD(S8_UINT, Stencil8, 1, K_STENCIL), FDX(D24_UNORM_S8_UINT, Depth32Float_Stencil8, 4, K_DS, CV_D24), FD(D32_SFLOAT_S8_UINT, Depth32Float_Stencil8, 8, K_DS),
     FB(BC1_RGB_UNORM_BLOCK, BC1_RGBA, 8, 4, 4), FB(BC1_RGB_SRGB_BLOCK, BC1_RGBA_sRGB, 8, 4, 4), FB(BC1_RGBA_UNORM_BLOCK, BC1_RGBA, 8, 4, 4),
     FB(BC1_RGBA_SRGB_BLOCK, BC1_RGBA_sRGB, 8, 4, 4), FB(BC2_UNORM_BLOCK, BC2_RGBA, 16, 4, 4), FB(BC2_SRGB_BLOCK, BC2_RGBA_sRGB, 16, 4, 4),
     FB(BC3_UNORM_BLOCK, BC3_RGBA, 16, 4, 4), FB(BC3_SRGB_BLOCK, BC3_RGBA_sRGB, 16, 4, 4), FB(BC4_UNORM_BLOCK, BC4_RUnorm, 8, 4, 4),
@@ -201,8 +200,16 @@ static id<MTLSamplerState> ab_sampler_fail(void) {
 // p is the push-constant block; U / B / T / S are members of a set's argument buffer at buffer slot `slot`, with a separate Metal ID (+ element);
 // o is a dynamic offset's index in q, and q is the slot of that offset buffer
 typedef struct { char kind; uint8_t set, slot; uint16_t count, binding, arg_id; } shres;
-typedef struct { char key[17], entry[17], metal[52]; int frag, comp, nres, geom_vp; uint16_t wg[3]; shres *res; } shinfo;   // res: owned for the loaded table's lifetime; geom_vp: location + 1
-enum { ST_VERT, ST_FRAG, ST_COMP };
+typedef struct { unsigned stride; char signature[17]; } tess_layout;
+typedef struct {
+    char key[17], entry[17], metal[52];
+    int frag, comp, nres, geom_vp;   // geom_vp: location + 1
+    uint16_t wg[3]; shres *res;     // res: owned for the loaded table's lifetime
+    unsigned tess_domain, tess_points, tess_partition, tess_winding;
+    tess_layout tess_input, tess_control, tess_patch;
+} shinfo;
+enum { ST_VERT, ST_FRAG, ST_COMP, ST_TESS_VERT, ST_TESS_CTRL, ST_TESS_EVAL, ST_COUNT };
+static int compute_encoder_stage(int st) { return st == ST_COMP || st == ST_TESS_VERT || st == ST_TESS_CTRL; }
 static int is_arg(char k) { return k && strchr("UBTS", k); }
 static shinfo *g_sh; static int g_nsh;
 static id<MTLLibrary> g_lib;
@@ -212,6 +219,17 @@ static int sh_number(const char **p, unsigned *out) {
     char *end; unsigned long value = strtoul(*p, &end, 10);
     if (value > UINT16_MAX) return 0;   // every numeric table field fits in the metadata's uint16_t
     *p = end; *out = (unsigned)value; return 1;
+}
+static int sh_tess_layout(const char **p, tess_layout *layout) {
+    if (!sh_number(p, &layout->stride) || **p != ',') return 0;
+    (*p)++;
+    if (strspn(*p, "0123456789abcdef") != 16) return 0;
+    memcpy(layout->signature, *p, 16);
+    *p += 16;
+    return !**p || *(*p)++ == ',';
+}
+static int sh_tess_mode(const char **p, unsigned *value, unsigned max) {
+    return sh_number(p, value) && *value && *value <= max && *(*p)++ == ',';
 }
 static int sh_read_resources(shinfo *s, char *res) {
     size_t count = 0;
@@ -244,16 +262,18 @@ static int sh_read_resources(shinfo *s, char *res) {
     s->res = entries; return 1;
 }
 static void sh_read_table(FILE *f) {
-    char *line = NULL; size_t length = 0; int cap = 0;
-    while (getline(&line, &length, f) >= 0) {
-        if (line[0] == '#' || line[0] == '\n') continue;
-        char *rest = line, *key = strsep(&rest, "\t"), *stage = strsep(&rest, "\t"), *res = strsep(&rest, "\t\n");   // strsep keeps the empty resource field of a shader without resources
+    char *line = NULL; size_t length = 0; int cap = g_nsh;
+    ssize_t n;
+    while ((n = getline(&line, &length, f)) >= 0) {
+        if (n && line[n - 1] == '\n') { line[--n] = 0; if (n && line[n - 1] == '\r') line[--n] = 0; }
+        if (!n || line[0] == '#') continue;
+        char *rest = line, *key = strsep(&rest, "\t"), *stage = strsep(&rest, "\t"), *res = strsep(&rest, "\t");   // strsep keeps the empty resource field of a shader without resources
         if (!key || !stage || !res || strlen(key) != 16) { LOG("[vk] [RED] malformed shader table row; shader refused"); continue; }
         shinfo s = {0}; memcpy(s.key, key, 16); s.frag = !strcmp(stage, "frag");
         if (rest) {
-            strsep(&rest, "\t\n");   // source path, present in both table formats
-            const char *entry = strsep(&rest, "\t\n"), *metal = strsep(&rest, "\t\r\n");
-            if (entry && metal && strlen(entry) == 16 && strlen(metal) < sizeof s.metal) {
+            strsep(&rest, "\t");   // source path, present in both table formats
+            const char *entry = strsep(&rest, "\t"), *metal = strsep(&rest, "\t");
+            if (entry && metal && strlen(entry) == 16 && metal[0] && strlen(metal) < sizeof s.metal) {
                 strlcpy(s.entry, entry, sizeof s.entry); strlcpy(s.metal, metal, sizeof s.metal);
             }
         }
@@ -265,6 +285,17 @@ static void sh_read_table(FILE *f) {
             const char *p = stage + 7; unsigned loc;
             if (!sh_number(&p, &loc) || *p || loc >= 32) goto invalid_stage;
             s.geom_vp = (int)loc + 1;
+        } else if (!strncmp(stage, "vert:", 5)) {
+            const char *p = stage + 5;
+            if (!sh_tess_layout(&p, &s.tess_input) || *p || !s.tess_input.stride) goto invalid_stage;
+        } else if (!strncmp(stage, "tesc:", 5) || !strncmp(stage, "tese:", 5)) {
+            const char *p = stage + 5;
+            int control = stage[3] == 'c';
+            if (control && !sh_tess_mode(&p, &s.tess_points, 32)) goto invalid_stage;
+            if (!sh_tess_mode(&p, &s.tess_domain, 4) || s.tess_domain < 3) goto invalid_stage;
+            if (control && (!sh_tess_mode(&p, &s.tess_partition, 3) || !sh_tess_mode(&p, &s.tess_winding, 2) ||
+                            !sh_tess_layout(&p, &s.tess_input) || !s.tess_input.stride)) goto invalid_stage;
+            if (!sh_tess_layout(&p, &s.tess_control) || !sh_tess_layout(&p, &s.tess_patch) || *p) goto invalid_stage;
         } else if (strcmp(stage, "vert") && !s.frag) goto invalid_stage;
         if (!sh_read_resources(&s, res)) continue;
         if (g_nsh == cap) { cap = cap ? cap * 2 : 128; shinfo *q = realloc(g_sh, cap * sizeof *g_sh); if (!q) die("[vk] out of memory for the shader table"); g_sh = q; }
@@ -356,7 +387,8 @@ static const shinfo *shader_entry(VkShaderModule m, const VkPipelineShaderStageC
     while (s > g_sh && !memcmp(s[-1].key, m->key, 16)) s--;
     for (; s < g_sh + g_nsh && !memcmp(s->key, m->key, 16); s++) {
         VkShaderStageFlagBits kind = s->frag ? VK_SHADER_STAGE_FRAGMENT_BIT : s->comp ? VK_SHADER_STAGE_COMPUTE_BIT :
-            s->geom_vp ? VK_SHADER_STAGE_GEOMETRY_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+            s->geom_vp ? VK_SHADER_STAGE_GEOMETRY_BIT : s->tess_points ? VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT :
+            s->tess_domain ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT;
         if (kind == stage->stage && !strcmp(s->entry, key)) return s;
     }
     LOG("[vk] [RED] shader %s has no entry %s for stage %#x", m->key, stage->pName, stage->stage);
@@ -428,6 +460,8 @@ struct VkPipeline_T {
     __strong id<MTLRenderPipelineState> pso; __strong id<MTLDepthStencilState> dss;
     const shinfo *vs, *fs; uint32_t vb_mask; uint8_t vb_slot[14]; uint32_t vb_stride[14];
     __strong id<MTLComputePipelineState> cpso; const shinfo *cs; MTLSize wg;
+    __strong id<MTLComputePipelineState> tess_vertex[3], tess_control;
+    const shinfo *tc, *te; uint32_t input_points;
     uint32_t pc_size, nset; VkDescriptorSetLayout set[8]; uint64_t compat[8];   // copied from its pipeline layout, which may be destroyed first
     MTLPrimitiveType prim; MTLCullMode cull; int cull_both; MTLWinding wind; MTLTriangleFillMode fill; MTLDepthClipMode clip;
     int fan, restart;   // a triangle fan, drawn as a list (fan_arrays, fan_indexed), and its primitive restart
@@ -436,7 +470,7 @@ struct VkPipeline_T {
     char keys[64]; int told;   // its shaders' keys, for the report of draws skipped (told: reported)
     uint32_t nviewport, eds;
     MTLViewport vp0, *vp; VkRect2D sc0, *sc;   // static state, with heap storage only for multiple viewports
-    abuf_t ab[3][2]; int nab[3];   // at most two argument buffers per stage (ST_*)
+    abuf_t ab[ST_COUNT][2]; int nab[ST_COUNT];   // at most two argument buffers per stage
     // Dynamic depth/stencil state: reference is the encoder's; depth/stencil test, write, compare, ops and masks resolve a cached MTLDepthStencilState
     VkLogicOp logic;   // not implemented (0 = none: VK_LOGIC_OP_CLEAR is not met)
     int has_depth, has_stencil, dtest, dwrite; MTLCompareFunction dcmp;
@@ -457,7 +491,7 @@ static int ab_init(VkPipeline p, int st, id<MTLFunction> fn, const shinfo *si) {
     return 1;
 }
 static void ab_free(VkPipeline p) {
-    for (int st = 0; st < 3; st++)
+    for (int st = 0; st < ST_COUNT; st++)
         for (int k = 0; k < 2; k++) { abuf_t *a = &p->ab[st][k]; a->enc = nil; a->buf = nil; a->keep = nil; free(a->ro); free(a->rw); a->ro = a->rw = NULL; }
 }
 static int argbuf_ok(const shinfo *si) {
@@ -494,7 +528,7 @@ static VkResult fill_names(const char *const *names, uint32_t n, uint32_t *count
 static const char *const g_inst_ext[] = {"VK_KHR_surface", "VK_NN_vi_surface", "VK_KHR_get_physical_device_properties2", "VK_KHR_get_surface_capabilities2"};
 static const char *const g_dev_ext[] = {"VK_KHR_swapchain", "VK_KHR_descriptor_update_template", "VK_KHR_maintenance1", "VK_KHR_get_memory_requirements2",
                                         "VK_KHR_dedicated_allocation", "VK_KHR_bind_memory2", "VK_EXT_extended_dynamic_state", "VK_EXT_4444_formats",
-                                        VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
+                                        VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME};
 static void join_names(char *out, size_t n, const char *const *names, uint32_t count) {
     out[0] = 0; size_t o = 0;
     for (uint32_t i = 0; i < count && o + 2 < n; i++) o += snprintf(out + o, n - o, "%s%s", i ? " " : "", names[i]);
@@ -567,7 +601,7 @@ static void pdev_props(VkPhysicalDeviceProperties *p) {
 static void pdev_feats(VkPhysicalDeviceFeatures *f) {
     memset(f, 0, sizeof *f);
     f->robustBufferAccess = f->fullDrawIndexUint32 = f->imageCubeArray = f->independentBlend = f->sampleRateShading = f->dualSrcBlend = 1;
-    f->drawIndirectFirstInstance = f->depthClamp = f->depthBiasClamp = f->fillModeNonSolid = f->largePoints = f->samplerAnisotropy = 1;
+    f->multiDrawIndirect = f->drawIndirectFirstInstance = f->depthClamp = f->depthBiasClamp = f->fillModeNonSolid = f->largePoints = f->samplerAnisotropy = 1;
     f->textureCompressionBC = f->textureCompressionASTC_LDR = f->occlusionQueryPrecise = f->fragmentStoresAndAtomics = 1;
     f->shaderImageGatherExtended = f->shaderClipDistance = f->shaderResourceMinLod = 1;
     f->multiViewport = max_viewports() > 1;
@@ -658,8 +692,21 @@ VK(vkGetPhysicalDeviceImageFormatProperties, VkResult, VkPhysicalDevice pd, VkFo
     p->maxResourceSize = 1ull << 32;
     return VK_SUCCESS;
 }
+// An image format list restricts the possible views. Mutable images already request Metal's pixel format view usage.
+// A supported base format is insufficient when a format in the list cannot be represented by a texture view.
+static int image_view_formats_supported(const void *next) {
+    for (const VkBaseInStructure *s = next; s; s = s->pNext) if (s->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+        const VkImageFormatListCreateInfo *list = (const VkImageFormatListCreateInfo *)(const void *)s;
+        for (uint32_t i = 0; i < list->viewFormatCount; i++) {
+            const fmt_t *f = fmt_of(list->pViewFormats[i]);
+            if (!f || f->pf == MTLPixelFormatInvalid) return 0;
+        }
+    }
+    return 1;
+}
 VK(vkGetPhysicalDeviceImageFormatProperties2, VkResult, VkPhysicalDevice pd, const VkPhysicalDeviceImageFormatInfo2 *i, VkImageFormatProperties2 *p) {
     memset(&p->imageFormatProperties, 0, sizeof p->imageFormatProperties);
+    if (!image_view_formats_supported(i->pNext)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     for (const VkBaseInStructure *x = i->pNext; x; x = x->pNext)
         if (x->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO && ((const VkPhysicalDeviceExternalImageFormatInfo *)x)->handleType)
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -867,6 +914,7 @@ static void conv_sync(void) {
 }
 VKB(vkCreateImage, VkResult, VkDevice d, const VkImageCreateInfo *ci, const VkAllocationCallbacks *a, VkImage *out) {
     (void)d; (void)a; dev_init();
+    if (!image_view_formats_supported(ci->pNext)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     const fmt_t *f = fmt_of(ci->format);
     if (!f || f->pf == MTLPixelFormatInvalid) { LOG("[vk] [RED] image format %d not mapped", ci->format); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
     // Linear 2D images with one level and layer alias their memory, as on the Switch: the texture is made over the bound buffer at vkBindImageMemory, with rows at
@@ -1281,11 +1329,11 @@ VKB(vkCreateShaderModule, VkResult, VkDevice d, const VkShaderModuleCreateInfo *
     sh_capture(m->key, ci->pCode, ci->codeSize);
     m->si = sh_find(m->key);
     @autoreleasepool {
-        if (m->si && !m->si->entry[0] && !m->si->geom_vp && g_lib) {
+        if (m->si && !m->si->entry[0] && !m->si->geom_vp && (!m->si->tess_domain || m->si->tess_points) && g_lib) {
             m->fn = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", m->key]];
         }
     }
-    if (!m->fn && !(m->si && (m->si->geom_vp || m->si->entry[0]))) LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library", m->key, ci->codeSize);
+    if (!m->fn && !(m->si && (m->si->geom_vp || m->si->entry[0] || m->si->tess_domain))) LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library", m->key, ci->codeSize);
     else OLOG("CreateShaderModule %s", m->key);
     *out = m; return VK_SUCCESS;
 }
@@ -1386,6 +1434,75 @@ static id<MTLDepthStencilState> dss_get(const dss_key_t *k) {
     g_dss_cache[slot].used = 1; g_dss_cache[slot].k = *k; g_dss_cache[slot].dss = dss;
     return dss;
 }
+static int tess_layout_matches(const tess_layout *a, const tess_layout *b) {
+    return a->stride == b->stride && !strcmp(a->signature, b->signature);
+}
+static int tess_build(VkPipeline p, MTLRenderPipelineDescriptor *pd, MTLVertexDescriptor *vd,
+                      const VkPipelineShaderStageCreateInfo *vs, const VkPipelineShaderStageCreateInfo *cs,
+                      const VkPipelineShaderStageCreateInfo *es, uint32_t points) {
+    if (!vs || !cs || !es || !points || points > 32 || (p->eds & EDS_PRIM)) return 0;
+    p->tc = shader_entry(cs->module, cs); p->te = shader_entry(es->module, es);
+    if (!p->vs || !p->tc || !p->te || !p->vs->tess_input.stride || !p->tc->tess_points || p->te->tess_points ||
+        p->tc->tess_domain != p->te->tess_domain || !tess_layout_matches(&p->vs->tess_input, &p->tc->tess_input) ||
+        !tess_layout_matches(&p->tc->tess_control, &p->te->tess_control) || !tess_layout_matches(&p->tc->tess_patch, &p->te->tess_patch)) return 0;
+    id<MTLFunction> vertex = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_tv", shader_metal_key(vs->module, p->vs)]];
+    id<MTLFunction> control = shader_function(cs->module, p->tc);
+    id<MTLFunction> eval = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_te%u", shader_metal_key(es->module, p->te), p->tc->tess_points]];
+    vertex = spec_fn(vertex, vs->pSpecializationInfo);
+    control = spec_fn(control, cs->pSpecializationInfo);
+    eval = spec_fn(eval, es->pSpecializationInfo);
+    if (!vertex || !control || !eval || !argbuf_ok(p->tc) || !argbuf_ok(p->te)) return 0;
+    NSError *err = nil;
+    p->tess_control = [g_dev newComputePipelineStateWithFunction:control error:&err];
+    if (!p->tess_control) {
+        LOG("[vk] [RED] tessellation control pipeline %s: %s", p->tc->key, err.localizedDescription.UTF8String);
+        return 0;
+    }
+    MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+    cd.computeFunction = vertex;
+    MTLStageInputOutputDescriptor *input = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+    input.indexBufferIndex = 30;
+    for (uint32_t i = 0; i < 31; i++) {
+        MTLVertexAttributeDescriptor *a = vd.attributes[i];
+        if (a.format == MTLVertexFormatInvalid) continue;
+        // Metal uses the same format numbers for vertex attributes and compute stage inputs, except for formats exclusive to one encoder.
+        if (a.format > MTLVertexFormatFloatRGB9E5) return 0;
+        input.attributes[i].format = (MTLAttributeFormat)a.format;
+        input.attributes[i].offset = a.offset;
+        input.attributes[i].bufferIndex = a.bufferIndex;
+    }
+    for (uint32_t i = 0; i < 14; i++) if (p->vb_mask >> i & 1) {
+        unsigned slot = p->vb_slot[i];
+        MTLVertexBufferLayoutDescriptor *old = vd.layouts[slot];
+        input.layouts[slot].stride = old.stride;
+        input.layouts[slot].stepRate = old.stepRate;
+        input.layouts[slot].stepFunction = old.stepFunction == MTLVertexStepFunctionConstant ? MTLStepFunctionConstant :
+                                           old.stepFunction == MTLVertexStepFunctionPerInstance ? MTLStepFunctionThreadPositionInGridY : MTLStepFunctionThreadPositionInGridX;
+    }
+    for (int i = 0; i < 3; i++) {
+        if (i) {
+            input.indexType = i == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+            for (unsigned j = 0; j < 14; j++) if (p->vb_mask >> j & 1) {
+                MTLBufferLayoutDescriptor *layout = input.layouts[p->vb_slot[j]];
+                if (layout.stepFunction == MTLStepFunctionThreadPositionInGridX) layout.stepFunction = MTLStepFunctionThreadPositionInGridXIndexed;
+            }
+        }
+        cd.stageInputDescriptor = input;
+        p->tess_vertex[i] = [g_dev newComputePipelineStateWithDescriptor:cd options:MTLPipelineOptionNone reflection:NULL error:&err];
+        if (!p->tess_vertex[i]) {
+            LOG("[vk] [RED] tessellation vertex pipeline %s: %s", p->vs->key, err.localizedDescription.UTF8String);
+            return 0;
+        }
+    }
+    pd.vertexFunction = eval;
+    pd.tessellationPartitionMode = (MTLTessellationPartitionMode)p->tc->tess_partition;
+    // The evaluation shader flips clip-space Y. Reverse the generated patch order so normal Vulkan culling still applies.
+    pd.tessellationOutputWindingOrder = p->tc->tess_winding == 1 ? MTLWindingCounterClockwise : MTLWindingClockwise;
+    pd.maxTessellationFactor = 64;
+    pd.tessellationFactorStepFunction = MTLTessellationFactorStepFunctionPerPatch;
+    p->input_points = points;
+    return ab_init(p, ST_TESS_VERT, vertex, p->vs) && ab_init(p, ST_TESS_CTRL, control, p->tc) && ab_init(p, ST_TESS_EVAL, eval, p->te);
+}
 static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
     VkPipeline p = zalloc(sizeof *p);
     pipe_layout_hold(p, ci->layout);
@@ -1393,6 +1510,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
         char keys[64] = ""; int dual = dual_source(ci->pColorBlendState), lacking = 0;   // lacking: the pipeline requests a fragment stage whose Metal function is missing from the library
         int geom_vp = 0;
+        const VkPipelineShaderStageCreateInfo *vs_stage = NULL, *tc_stage = NULL, *te_stage = NULL;
         for (uint32_t s = 0; s < ci->stageCount; s++) {
             const VkPipelineShaderStageCreateInfo *st = &ci->pStages[s];
             if (st->stage == VK_SHADER_STAGE_GEOMETRY_BIT) {
@@ -1401,9 +1519,11 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             }
         }
         VkPrimitiveTopology topology = ci->pInputAssemblyState ? ci->pInputAssemblyState->topology : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        int tess = topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
         for (uint32_t s = 0; s < ci->stageCount; s++) {
             const VkPipelineShaderStageCreateInfo *st = &ci->pStages[s]; VkShaderModule m = st->module;
             if (st->stage == VK_SHADER_STAGE_VERTEX_BIT) {
+                vs_stage = st;
                 const shinfo *si = shader_entry(m, st);
                 id<MTLFunction> fn = shader_function(m, si);
                 if (geom_vp) {
@@ -1427,7 +1547,12 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                 pd.fragmentFunction = spec_fn(variant ?: fn, st->pSpecializationInfo); p->fs = si;
                 lacking |= !pd.fragmentFunction;
             }
-            else if (st->stage != VK_SHADER_STAGE_GEOMETRY_BIT || !geom_vp) RED1("shader stage %#x not implemented", st->stage);
+            else if (tess && st->stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) tc_stage = st;
+            else if (tess && st->stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) te_stage = st;
+            else if (st->stage != VK_SHADER_STAGE_GEOMETRY_BIT || !geom_vp) {
+                RED1("shader stage %#x not implemented", st->stage);
+                if (tess) lacking = 1;
+            }
             strlcat(keys, s ? " " : "", sizeof keys); strlcat(keys, m->key, sizeof keys);
         }
         strlcpy(p->keys, keys, sizeof p->keys);
@@ -1464,7 +1589,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         }
         const VkPipelineVertexInputStateCreateInfo *vi = ci->pVertexInputState;
         MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
-        uint32_t buffer_used = 0, used = 0;   // descriptor/push buffers are allocated first; vertex inputs take free slots below 31
+        uint32_t buffer_used = tess ? (1u << 28) | (1u << 30) : 0, used = 0;   // tessellation captures output at 28 and indexes at 30
         if (p->vs) for (int i = 0; i < p->vs->nres; i++) {
             const shres *r = &p->vs->res[i];
             if (r->slot >= 31) continue;
@@ -1497,8 +1622,17 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
             const VkVertexInputAttributeDescription *at = &vi->pVertexAttributeDescriptions[i];
             if (at->location < 31 && at->binding < 14) vd.attributes[at->location].bufferIndex = p->vb_slot[at->binding];
         }
-        pd.vertexDescriptor = vd;
-        p->prim = prim_of(topology, &p->fan);
+        if (tess) {
+            uint32_t points = ci->pTessellationState ? ci->pTessellationState->patchControlPoints : 0;
+            if (!tess_build(p, pd, vd, vs_stage, tc_stage, te_stage, points)) {
+                LOG("[vk] [RED] tessellation pipeline %s: stages or patch layouts not supported", keys);
+                return p;
+            }
+            p->prim = MTLPrimitiveTypeTriangle;
+        } else {
+            pd.vertexDescriptor = vd;
+            p->prim = prim_of(topology, &p->fan);
+        }
         if (topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) pd.inputPrimitiveTopology = MTLPrimitiveTopologyClassPoint;
         else if (topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST || topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) pd.inputPrimitiveTopology = MTLPrimitiveTopologyClassLine;
         p->restart = ci->pInputAssemblyState ? ci->pInputAssemblyState->primitiveRestartEnable != 0 : 0;
@@ -1574,7 +1708,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
         NSError *err = nil;
         p->pso = [g_dev newRenderPipelineStateWithDescriptor:pd error:&err];
         if (!p->pso) { static int n; if (n++ < 20) LOG("[vk] [RED] cannot build the pipeline (%s): %s", keys, err.localizedDescription.UTF8String); }
-        else if (!ab_init(p, ST_VERT, pd.vertexFunction, p->vs) || !ab_init(p, ST_FRAG, pd.fragmentFunction, p->fs)) {
+        else if ((!tess && !ab_init(p, ST_VERT, pd.vertexFunction, p->vs)) || !ab_init(p, ST_FRAG, pd.fragmentFunction, p->fs)) {
             p->pso = nil; ab_free(p); LOG("[vk] [RED] graphics pipeline %s refused: argument-buffer initialization failed", keys);
         } else {
             g_n_pso++;
@@ -1627,6 +1761,8 @@ VKB(vkDestroyPipeline, void, VkDevice d, VkPipeline p, const VkAllocationCallbac
     (void)d; (void)a;
     if (!p) return;
     p->pso = nil; p->dss = nil; p->cpso = nil; p->dss_dyn = nil; ab_free(p);
+    p->tess_control = nil;
+    for (int i = 0; i < 3; i++) p->tess_vertex[i] = nil;
     for (uint32_t i = 0; i < p->nset; i++) dsl_put(p->set[i]);
     if (p->nviewport > 1) { free(p->vp); free(p->sc); }
     free(p);
@@ -1989,7 +2125,7 @@ typedef struct {
     VkBuffer vb[14]; VkDeviceSize vbo[14]; VkDeviceSize vbs[14]; uint32_t vb_smask;
     VkBuffer ib; VkDeviceSize ibo; MTLIndexType it; uint32_t isz;
     VkViewport vp[MAX_VIEWPORTS]; VkRect2D sc[MAX_VIEWPORTS]; uint32_t have_vp, have_sc, vp_n, sc_n; int vp_dirty, sc_dirty;
-    uint8_t pc[3][256];   // push writes can address the same bytes independently by shader stage
+    uint8_t pc[ST_COUNT][256];   // push writes can address the same bytes independently by shader stage
     subq_t *sq;
     // The current render pass: its descriptor (attachments created with deferred store actions) and the store actions it ends with; cut = its encoder was ended
     // for a copy or dispatch in the middle of the pass and is resumed (loading the attachments) at the next draw
@@ -2194,13 +2330,13 @@ static void begin_rp(rs_t *s, const c_brp *c) {
 }
 // Bind the resources a shader's table row lists, for one stage (ST_*)
 static void put_buf(rs_t *s, int st, id<MTLBuffer> b, NSUInteger off, NSUInteger i) {
-    if (st == ST_COMP) [s->ce setBuffer:b offset:off atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentBuffer:b offset:off atIndex:i]; else [s->re setVertexBuffer:b offset:off atIndex:i];
+    if (compute_encoder_stage(st)) [s->ce setBuffer:b offset:off atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentBuffer:b offset:off atIndex:i]; else [s->re setVertexBuffer:b offset:off atIndex:i];
 }
 static void put_tex(rs_t *s, int st, id<MTLTexture> t, NSUInteger i) {
-    if (st == ST_COMP) [s->ce setTexture:t atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentTexture:t atIndex:i]; else [s->re setVertexTexture:t atIndex:i];
+    if (compute_encoder_stage(st)) [s->ce setTexture:t atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentTexture:t atIndex:i]; else [s->re setVertexTexture:t atIndex:i];
 }
 static void put_smp(rs_t *s, int st, id<MTLSamplerState> m, NSUInteger i) {
-    if (st == ST_COMP) [s->ce setSamplerState:m atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentSamplerState:m atIndex:i]; else [s->re setVertexSamplerState:m atIndex:i];
+    if (compute_encoder_stage(st)) [s->ce setSamplerState:m atIndex:i]; else if (st == ST_FRAG) [s->re setFragmentSamplerState:m atIndex:i]; else [s->re setVertexSamplerState:m atIndex:i];
 }
 typedef __typeof__(((rs_t *)0)->set[0]) replay_set;
 static VkDescriptorSet shader_set(const replay_set *sets, VkPipeline p, uint32_t i) {
@@ -2254,7 +2390,7 @@ static void bind_push(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // th
     for (int i = 0; i < si->nres; i++) {
         if (si->res[i].kind != 'p') continue;
         uint32_t n = (umax(p->pc_size, 16) + 15) & ~15u; NSUInteger slot = si->res[i].slot;
-        if (st == ST_COMP) [s->ce setBytes:s->pc[st] length:n atIndex:slot];
+        if (compute_encoder_stage(st)) [s->ce setBytes:s->pc[st] length:n atIndex:slot];
         else if (st == ST_FRAG) [s->re setFragmentBytes:s->pc[st] length:n atIndex:slot];
         else [s->re setVertexBytes:s->pc[st] length:n atIndex:slot];
     }
@@ -2307,7 +2443,7 @@ static int bind_args(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // a s
         put_buf(s, st, a->buf, 0, a->slot);
         if (a->enc_id == s->enc_id) continue;
         a->enc_id = s->enc_id;
-        if (st == ST_COMP) {
+        if (compute_encoder_stage(st)) {
             if (a->nro) [s->ce useResources:a->ro count:a->nro usage:MTLResourceUsageRead];
             if (a->nrw) [s->ce useResources:a->rw count:a->nrw usage:MTLResourceUsageRead | MTLResourceUsageWrite];
         } else {
@@ -2327,7 +2463,7 @@ static int bind_args(rs_t *s, VkPipeline p, const shinfo *si, int st) {   // a s
     }
     if (q >= 0) {
         NSUInteger len = ((NSUInteger)umax(4, n * 4) + 15) & ~(NSUInteger)15;
-        if (st == ST_COMP) [s->ce setBytes:off length:len atIndex:q]; else if (st == ST_FRAG) [s->re setFragmentBytes:off length:len atIndex:q]; else [s->re setVertexBytes:off length:len atIndex:q];
+        if (compute_encoder_stage(st)) [s->ce setBytes:off length:len atIndex:q]; else if (st == ST_FRAG) [s->re setFragmentBytes:off length:len atIndex:q]; else [s->re setVertexBytes:off length:len atIndex:q];
     }
     return 1;
 }
@@ -2456,8 +2592,11 @@ static int pre_draw(rs_t *s) {
         s->s_dirty = 0;
     }
     if (s->vp_dirty || s->sc_dirty) apply_viewports(s, p);
-    bind_res(s, p, p->vs, ST_VERT); bind_res(s, p, p->fs, ST_FRAG); bind_push(s, p, p->vs, ST_VERT); bind_push(s, p, p->fs, ST_FRAG);
-    if (!bind_args(s, p, p->vs, ST_VERT) || !bind_args(s, p, p->fs, ST_FRAG)) return 0;
+    const shinfo *vert = p->input_points ? p->te : p->vs;
+    int vert_stage = p->input_points ? ST_TESS_EVAL : ST_VERT;
+    bind_res(s, p, vert, vert_stage); bind_res(s, p, p->fs, ST_FRAG); bind_push(s, p, vert, vert_stage); bind_push(s, p, p->fs, ST_FRAG);
+    if (!bind_args(s, p, vert, vert_stage) || !bind_args(s, p, p->fs, ST_FRAG)) return 0;
+    if (p->input_points) return 1;
     for (uint32_t i = 0; i < 14; i++)
         if (p->vb_mask >> i & 1) {
             VkBuffer b = s->vb[i]; if (!b || !b->mem) { RED1("vertex buffer %u not bound", i); return 0; }
@@ -2469,6 +2608,72 @@ static int pre_draw(rs_t *s) {
             }
         }
     return 1;
+}
+// Native Metal tessellation consumes three kinds of records produced by the control kernel: output vertices,
+// per-patch varyings, and the half-precision factors used by the hardware tessellator. Each draw may reuse
+// the same private buffer after the previous render encoder ends; Metal orders tracked resources on g_q.
+static id<MTLBuffer> g_tess_scratch;
+static NSUInteger tess_align(NSUInteger bytes) { return (bytes + 255) & ~(NSUInteger)255; }
+static void tess_draw(rs_t *s, uint32_t count, uint32_t instances, uint32_t first, int32_t base, uint32_t first_instance, int indexed) {
+    VkPipeline p = s->pipe;
+    if (!count || !instances || !p->pso) return;
+    if (!s->rpd || (indexed && (!s->ib || !s->ib->mem || (s->isz != 2 && s->isz != 4)))) {
+        RED1("tessellation draw has no render pass or supported index buffer"); return;
+    }
+    uint32_t per_instance = count / p->input_points;
+    if (!per_instance) return;
+    count = per_instance * p->input_points;
+    uint64_t patches = (uint64_t)per_instance * instances;
+    if (patches > UINT32_MAX / 32) { RED1("tessellation patch count exceeds supported draw size"); return; }
+    NSUInteger capture = tess_align(patches * p->input_points * p->vs->tess_input.stride);
+    NSUInteger varyings = tess_align(patches * p->tc->tess_points * p->tc->tess_control.stride);
+    NSUInteger per_patch = tess_align(patches * p->tc->tess_patch.stride);
+    NSUInteger factors = tess_align(patches * (p->tc->tess_domain == 3 ? sizeof(MTLTriangleTessellationFactorsHalf) : sizeof(MTLQuadTessellationFactorsHalf)));
+    NSUInteger total = capture + varyings + per_patch + factors;
+    if (total > g_dev.maxBufferLength) { RED1("tessellation scratch exceeds Metal buffer limits"); return; }
+    if (g_tess_scratch.length < total) g_tess_scratch = [g_dev newBufferWithLength:total options:MTLResourceStorageModePrivate];
+    if (!g_tess_scratch) { RED1("cannot allocate tessellation scratch"); return; }
+    for (uint32_t i = 0; i < 14; i++) if ((p->vb_mask >> i & 1) && (!s->vb[i] || !s->vb[i]->mem)) {
+        RED1("tessellation vertex buffer %u not bound", i); return;
+    }
+    if (s->re) { end_rp(s, 0); s->cut = 1; }
+    end_blit(s); end_comp(s);
+    s->ce = [s->cb computeCommandEncoder]; s->enc_id = ++g_enc_id;
+    if (!s->ce) { RED1("cannot create tessellation compute encoder"); return; }
+    id<MTLComputePipelineState> vp = p->tess_vertex[indexed ? s->isz / 2 : 0];
+    [s->ce setComputePipelineState:vp];
+    bind_res(s, p, p->vs, ST_TESS_VERT); bind_push(s, p, p->vs, ST_TESS_VERT);
+    if (!bind_args(s, p, p->vs, ST_TESS_VERT)) { end_comp(s); return; }
+    [s->ce setBuffer:g_tess_scratch offset:0 atIndex:28];
+    for (uint32_t i = 0; i < 14; i++) if (p->vb_mask >> i & 1) {
+        VkBuffer b = s->vb[i];
+        if (p->eds & EDS_STRIDE) {
+            NSUInteger stride = s->vb_smask >> i & 1 ? s->vbs[i] : p->vb_stride[i];
+            [s->ce setBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] attributeStride:stride atIndex:p->vb_slot[i]];
+        } else [s->ce setBuffer:mem_buf(b->mem) offset:b->off + s->vbo[i] atIndex:p->vb_slot[i]];
+    }
+    if (indexed) [s->ce setBuffer:mem_buf(s->ib->mem) offset:s->ib->off + s->ibo + (VkDeviceSize)first * s->isz atIndex:30];
+    [s->ce setStageInRegion:MTLRegionMake2D(indexed ? (NSUInteger)base : first, first_instance, count, instances)];
+    [s->ce dispatchThreads:MTLSizeMake(count, instances, 1) threadsPerThreadgroup:MTLSizeMake(vp.threadExecutionWidth, 1, 1)];
+    [s->ce memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [s->ce setComputePipelineState:p->tess_control];
+    bind_res(s, p, p->tc, ST_TESS_CTRL); bind_push(s, p, p->tc, ST_TESS_CTRL);
+    if (!bind_args(s, p, p->tc, ST_TESS_CTRL)) { end_comp(s); return; }
+    uint32_t params[] = {p->input_points, (uint32_t)patches};
+    [s->ce setBytes:params length:sizeof params atIndex:29];
+    [s->ce setBuffer:g_tess_scratch offset:0 atIndex:22];
+    [s->ce setBuffer:g_tess_scratch offset:capture atIndex:28];
+    [s->ce setBuffer:g_tess_scratch offset:capture + varyings atIndex:27];
+    [s->ce setBuffer:g_tess_scratch offset:capture + varyings + per_patch atIndex:26];
+    [s->ce dispatchThreadgroups:MTLSizeMake(patches, 1, 1) threadsPerThreadgroup:MTLSizeMake(p->tc->tess_points, 1, 1)];
+    end_comp(s);
+    if (!pre_draw(s)) return;
+    [s->re setVertexBuffer:g_tess_scratch offset:capture atIndex:22];
+    [s->re setVertexBuffer:g_tess_scratch offset:capture + varyings atIndex:20];
+    [s->re setVertexBuffer:g_tess_scratch offset:capture + varyings + per_patch atIndex:26];
+    [s->re setTessellationFactorBuffer:g_tess_scratch offset:capture + varyings + per_patch instanceStride:0];
+    [s->re drawPatches:p->tc->tess_points patchStart:0 patchCount:patches patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+    g_n_draw++;
 }
 // ---------- Triangle fans ----------
 // Metal has no fan topology: a fan draws as a triangle list whose triangle i is (i+1, i+2, 0), Vulkan's order, so the first (provoking) vertex is the rim's; putting the anchor
@@ -2968,8 +3173,8 @@ static void clear_attachments(rs_t *s, const c_cleara *x) {
 }
 // GPU compute unpack/pack for converted formats (fmt_t.conv) in buffer <-> image copies: executes on the command buffer's serial Metal queue so
 // GPU-written staging buffers and render-target readbacks observe exact submission order with no pipeline stall.
-_Static_assert(CV_R4G4 == 1 && CV_B4G4R4A4 == 2 && CV_B5G6R5 == 3 && CV_B5G5R5A1 == 4 && CV_A4R4G4B4 == 5 && CV_A4B4G4R4 == 6,
-               "conv_msl expects CV_* enum values 1..6");
+_Static_assert(CV_R4G4 == 1 && CV_B4G4R4A4 == 2 && CV_B5G6R5 == 3 && CV_B5G5R5A1 == 4 && CV_A4R4G4B4 == 5 && CV_A4B4G4R4 == 6 && CV_D24 == 7,
+               "conv_msl expects CV_* enum values 1..7");
 typedef struct {
     uint64_t pack_off, pack_bpr, pack_bpi, exp_bpr, exp_bpi;
     uint32_t conv, w, h, d, ob, pad;
@@ -2992,6 +3197,13 @@ static const char conv_msl[] =
     "    ulong so = p.pack_off + ulong(gid.z) * p.pack_bpi + ulong(gid.y) * p.pack_bpr;\n"
     "    ulong eo = ulong(gid.z) * p.exp_bpi + ulong(gid.y) * p.exp_bpr + ulong(gid.x) * p.ob;\n"
     "    if (p.conv == 1u) { uchar b = src[so + gid.x]; dst[eo] = uchar(cx4(b >> 4)); dst[eo + 1] = uchar(cx4(b & 15u)); return; }\n"
+    "    if (p.conv == 7u) {\n"
+    "        ulong sp = so + ulong(gid.x) * 4u;\n"
+    "        uint w = uint(src[sp]) | (uint(src[sp + 1]) << 8) | (uint(src[sp + 2]) << 16);\n"
+    "        uint bits = as_type<uint>(float(w) / 16777215.0f);\n"
+    "        dst[eo] = uchar(bits); dst[eo + 1] = uchar(bits >> 8); dst[eo + 2] = uchar(bits >> 16); dst[eo + 3] = uchar(bits >> 24);\n"
+    "        return;\n"
+    "    }\n"
     "    ulong sp = so + ulong(gid.x) * 2u;\n"
     "    uint v = uint(src[sp]) | (uint(src[sp + 1]) << 8);\n"
     "    uint r = 0, g = 0, b = 0, a = 255;\n"
@@ -3008,6 +3220,15 @@ static const char conv_msl[] =
     "    ulong eo = ulong(gid.z) * p.exp_bpi + ulong(gid.y) * p.exp_bpr + ulong(gid.x) * p.ob;\n"
     "    ulong so = p.pack_off + ulong(gid.z) * p.pack_bpi + ulong(gid.y) * p.pack_bpr;\n"
     "    if (p.conv == 1u) { dst[so + gid.x] = uchar((cp4(src[eo]) << 4) | cp4(src[eo + 1])); return; }\n"
+    "    if (p.conv == 7u) {\n"
+    "        uint bits = uint(src[eo]) | (uint(src[eo + 1]) << 8) | (uint(src[eo + 2]) << 16) | (uint(src[eo + 3]) << 24);\n"
+    "        float d = as_type<float>(bits);\n"
+    "        float c = isnan(d) ? 0.0f : clamp(d, 0.0f, 1.0f);\n"
+    "        uint v = min(uint(rint(c * 16777215.0f)), 0xffffffu);\n"
+    "        ulong dp = so + ulong(gid.x) * 4u;\n"
+    "        dst[dp] = uchar(v); dst[dp + 1] = uchar(v >> 8); dst[dp + 2] = uchar(v >> 16); dst[dp + 3] = 0u;\n"
+    "        return;\n"
+    "    }\n"
     "    uint r = src[eo], g = src[eo + 1], b = src[eo + 2], a = src[eo + 3], v = 0;\n"
     "    if (p.conv == 2u) v = (cp4(b) << 12) | (cp4(g) << 8) | (cp4(r) << 4) | cp4(a);\n"
     "    else if (p.conv == 3u) v = (cp5(b) << 11) | (cp6(g) << 5) | cp5(r);\n"
@@ -3023,7 +3244,18 @@ static id<MTLComputePipelineState> conv_copy_pso(int pack) {
     static int failed;
     if (psos[pack] || failed) return psos[pack];
     NSError *err = nil;
-    if (!lib) lib = [g_dev newLibraryWithSource:@(conv_msl) options:nil error:&err];
+    if (!lib) {
+        MTLCompileOptions *opts = [MTLCompileOptions new];
+        if (@available(macOS 15.0, iOS 18.0, *)) {
+            opts.mathMode = MTLMathModeSafe;
+        } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
+        lib = [g_dev newLibraryWithSource:@(conv_msl) options:opts error:&err];
+    }
     if (lib) {
         id<MTLFunction> fn = [lib newFunctionWithName:pack ? @"conv_pack_buf" : @"conv_unpack_buf"];
         if (fn) psos[pack] = [g_dev newComputePipelineStateWithFunction:fn error:&err];
@@ -3069,7 +3301,7 @@ static void conv_copy_dispatch(rs_t *s, id<MTLComputePipelineState> pso, id<MTLB
     [ce dispatchThreadgroups:MTLSizeMake((p->w + 15) / 16, (p->h + 15) / 16, p->d) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     [ce endEncoding];
 }
-static void conv_b2i(rs_t *s, id<MTLBuffer> sb, uint64_t src_off, VkImage im, const VkBufferImageCopy *r, NSUInteger pitch, NSUInteger bpi) {
+static void conv_b2i(rs_t *s, id<MTLBuffer> sb, uint64_t src_off, VkImage im, const VkBufferImageCopy *r, NSUInteger pitch, NSUInteger bpi, MTLBlitOption opt) {
     conv_copy_params_t p; uint64_t total_exp = 0;
     if (!conv_copy_setup(im, sb, src_off, r, pitch, bpi, &p, &total_exp)) return;
     id<MTLComputePipelineState> pso = conv_copy_pso(0);
@@ -3083,17 +3315,17 @@ static void conv_b2i(rs_t *s, id<MTLBuffer> sb, uint64_t src_off, VkImage im, co
         [be copyFromBuffer:tb sourceOffset:0 sourceBytesPerRow:(NSUInteger)p.exp_bpr sourceBytesPerImage:(NSUInteger)p.exp_bpi
                 sourceSize:MTLSizeMake(p.w, p.h, p.d) toTexture:im->tex
           destinationSlice:0 destinationLevel:r->imageSubresource.mipLevel
-         destinationOrigin:MTLOriginMake(r->imageOffset.x, r->imageOffset.y, r->imageOffset.z)];
+         destinationOrigin:MTLOriginMake(r->imageOffset.x, r->imageOffset.y, r->imageOffset.z) options:opt];
     } else {
         for (uint32_t l = 0; l < p.d; l++)
             [be copyFromBuffer:tb sourceOffset:(NSUInteger)(l * p.exp_bpi) sourceBytesPerRow:(NSUInteger)p.exp_bpr
            sourceBytesPerImage:im->layers > 1 ? (NSUInteger)p.exp_bpi : 0
                     sourceSize:MTLSizeMake(p.w, p.h, 1) toTexture:im->tex
               destinationSlice:r->imageSubresource.baseArrayLayer + l destinationLevel:r->imageSubresource.mipLevel
-             destinationOrigin:MTLOriginMake(r->imageOffset.x, r->imageOffset.y, 0)];
+             destinationOrigin:MTLOriginMake(r->imageOffset.x, r->imageOffset.y, 0) options:opt];
     }
 }
-static void conv_i2b(rs_t *s, VkImage im, id<MTLBuffer> db, uint64_t dst_off, const VkBufferImageCopy *r, NSUInteger pitch, NSUInteger bpi) {
+static void conv_i2b(rs_t *s, VkImage im, id<MTLBuffer> db, uint64_t dst_off, const VkBufferImageCopy *r, NSUInteger pitch, NSUInteger bpi, MTLBlitOption opt) {
     conv_copy_params_t p; uint64_t total_exp = 0;
     if (!conv_copy_setup(im, db, dst_off, r, pitch, bpi, &p, &total_exp)) return;
     id<MTLComputePipelineState> pso = conv_copy_pso(1);
@@ -3106,13 +3338,13 @@ static void conv_i2b(rs_t *s, VkImage im, id<MTLBuffer> db, uint64_t dst_off, co
         [be copyFromTexture:im->tex sourceSlice:0 sourceLevel:r->imageSubresource.mipLevel
                sourceOrigin:MTLOriginMake(r->imageOffset.x, r->imageOffset.y, r->imageOffset.z)
                  sourceSize:MTLSizeMake(p.w, p.h, p.d)
-                   toBuffer:tb destinationOffset:0 destinationBytesPerRow:(NSUInteger)p.exp_bpr destinationBytesPerImage:(NSUInteger)p.exp_bpi];
+                   toBuffer:tb destinationOffset:0 destinationBytesPerRow:(NSUInteger)p.exp_bpr destinationBytesPerImage:(NSUInteger)p.exp_bpi options:opt];
     } else {
         for (uint32_t l = 0; l < p.d; l++)
             [be copyFromTexture:im->tex sourceSlice:r->imageSubresource.baseArrayLayer + l sourceLevel:r->imageSubresource.mipLevel
                    sourceOrigin:MTLOriginMake(r->imageOffset.x, r->imageOffset.y, 0)
                      sourceSize:MTLSizeMake(p.w, p.h, 1)
-                       toBuffer:tb destinationOffset:(NSUInteger)(l * p.exp_bpi) destinationBytesPerRow:(NSUInteger)p.exp_bpr destinationBytesPerImage:(NSUInteger)p.exp_bpi];
+                       toBuffer:tb destinationOffset:(NSUInteger)(l * p.exp_bpi) destinationBytesPerRow:(NSUInteger)p.exp_bpr destinationBytesPerImage:(NSUInteger)p.exp_bpi options:opt];
     }
     conv_copy_dispatch(s, pso, tb, db, &p);
 }
@@ -3231,6 +3463,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             }
             case C_DRAWIND: {
                 const c_drawind *x = c;
+                if (s->pipe && s->pipe->input_points) { RED1("indirect tessellation draw not implemented"); break; }
                 if (!x->count || !pre_draw(s)) break;
                 if (!x->b->mem) { RED1("indirect draw: the buffer has no bound memory"); break; }
                 if (x->indexed && (!s->ib || !s->ib->mem)) { RED1("index buffer not bound"); break; }
@@ -3335,6 +3568,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             }
             case C_DRAWI: {
                 const c_drawi *x = c;
+                if (s->pipe && s->pipe->input_points) { tess_draw(s, x->count, x->inst, x->first, x->voff, x->first_inst, 1); break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
                 if (!s->ib || !s->ib->mem) { RED1("index buffer not bound"); break; }
                 int fan = 0; MTLPrimitiveType prim = draw_prim(s, &fan);
@@ -3360,7 +3594,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                     const VkBufferImageCopy *r = &x->r[i];
                     NSUInteger bpr, bpi; MTLBlitOption opt;
                     buf_img_layout(f, r, &bpr, &bpi, &opt);
-                    if (f->conv) { conv_b2i(s, sb, x->src->off + r->bufferOffset, im, r, bpr, bpi); continue; }
+                    if (f->conv && opt != MTLBlitOptionStencilFromDepthStencil) { conv_b2i(s, sb, x->src->off + r->bufferOffset, im, r, bpr, bpi, opt); continue; }
                     id<MTLBlitCommandEncoder> be = blit(s, h->op);
                     int is3d = im->type == VK_IMAGE_TYPE_3D;
                     for (uint32_t l = 0; l < (is3d ? 1 : r->imageSubresource.layerCount); l++)
@@ -3374,6 +3608,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             }
             case C_DRAW: {
                 const c_draw *x = c;
+                if (s->pipe && s->pipe->input_points) { tess_draw(s, x->count, x->inst, x->first, 0, x->first_inst, 0); break; }
                 if (!x->count || !x->inst || !pre_draw(s)) break;
                 int fan = 0; MTLPrimitiveType prim = draw_prim(s, &fan);
                 if (fan) { fan_arrays(s, x); g_n_draw++; break; }
@@ -3383,8 +3618,9 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             }
             case C_PUSH: {
                 const c_push *x = c;
-                const VkShaderStageFlags stages[] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT};
-                for (int st = 0; st < 3; st++) if (x->stages & stages[st]) memcpy(s->pc[st] + x->off, x->data, x->size);
+                const VkShaderStageFlags stages[ST_COUNT] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT, VK_SHADER_STAGE_COMPUTE_BIT,
+                    VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT};
+                for (int st = 0; st < ST_COUNT; st++) if (x->stages & stages[st]) memcpy(s->pc[st] + x->off, x->data, x->size);
                 break;
             }
             case C_COPYI: {
@@ -3413,7 +3649,7 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                     const VkBufferImageCopy *r = &x->r[i]; int is3d = im->type == VK_IMAGE_TYPE_3D;
                     NSUInteger bpr, bpi; MTLBlitOption opt;
                     buf_img_layout(f, r, &bpr, &bpi, &opt);
-                    if (f->conv) { conv_i2b(s, im, db, x->dst->off + r->bufferOffset, r, bpr, bpi); continue; }
+                    if (f->conv && opt != MTLBlitOptionStencilFromDepthStencil) { conv_i2b(s, im, db, x->dst->off + r->bufferOffset, r, bpr, bpi, opt); continue; }
                     id<MTLBlitCommandEncoder> be = blit(s, h->op);
                     for (uint32_t l = 0; l < (is3d ? 1 : r->imageSubresource.layerCount); l++)
                         [be copyFromTexture:im->tex sourceSlice:is3d ? 0 : r->imageSubresource.baseArrayLayer + l sourceLevel:r->imageSubresource.mipLevel
@@ -3438,35 +3674,49 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
             }
             case C_STENCIL: { const c_stencil *x = c; if (x->faces & VK_STENCIL_FACE_FRONT_BIT) s->sdyn[x->what][0] = x->v; if (x->faces & VK_STENCIL_FACE_BACK_BIT) s->sdyn[x->what][1] = x->v;
                               s->sdyn_set[x->what] = 1; s->s_dirty = 1; break; }
-            case C_CLEARI: {   // an image cleared outside a render pass (Super Mario 3D All-Stars' Super Mario 64 clears its depth buffer so): a pass per level and layer that only clears
+            case C_CLEARI: {   // an image cleared outside a render pass (Super Mario 3D All-Stars' Super Mario 64 clears its depth buffer so): a pass per level and layer/depth plane that only clears
                 const c_cleari *x = c; VkImage im = x->im;
                 if (!im || !im->tex) { RED1("a cleared image was not created"); break; }
                 if (s->re) { end_rp(s, 0); s->cut = 1; }
                 end_blit(s); end_comp(s);
+                int is3d = im->type == VK_IMAGE_TYPE_3D;
                 for (uint32_t i = 0; i < x->n; i++) {
                     const VkImageSubresourceRange *r = &x->r[i];
-                    uint32_t nm = r->levelCount == VK_REMAINING_MIP_LEVELS ? im->mips - r->baseMipLevel : r->levelCount;
-                    uint32_t nl = im->type == VK_IMAGE_TYPE_3D ? 1 : r->layerCount == VK_REMAINING_ARRAY_LAYERS ? im->layers - r->baseArrayLayer : r->layerCount;
-                    for (uint32_t m = 0; m < nm; m++)
+                    if (r->baseMipLevel >= im->mips) continue;
+                    uint32_t rem_m = im->mips - r->baseMipLevel;
+                    uint32_t nm = r->levelCount == VK_REMAINING_MIP_LEVELS ? rem_m : umin(r->levelCount, rem_m);
+                    uint32_t nl_arr = 0;
+                    if (!is3d) {
+                        if (r->baseArrayLayer >= im->layers) continue;
+                        uint32_t rem_l = im->layers - r->baseArrayLayer;
+                        nl_arr = r->layerCount == VK_REMAINING_ARRAY_LAYERS ? rem_l : umin(r->layerCount, rem_l);
+                    }
+                    for (uint32_t m = 0; m < nm; m++) {
+                        uint32_t level = r->baseMipLevel + m;
+                        uint32_t nl = is3d ? mip_dim(im->d, level) : nl_arr;
                         for (uint32_t l = 0; l < nl; l++) {
                             MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
                             if (!x->ds) {
-                                MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[0]; a.texture = im->tex; a.level = r->baseMipLevel + m; a.slice = r->baseArrayLayer + l;
+                                MTLRenderPassColorAttachmentDescriptor *a = d.colorAttachments[0]; a.texture = im->tex; a.level = level;
+                                if (is3d) { a.slice = 0; a.depthPlane = l; } else a.slice = r->baseArrayLayer + l;
                                 a.loadAction = MTLLoadActionClear; a.storeAction = MTLStoreActionStore;
                                 a.clearColor = fmt_clear_color(im->f, &x->v.color);
                             } else {
                                 if (fmt_has_depth(im->f) && (r->aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT)) {
-                                    MTLRenderPassDepthAttachmentDescriptor *a = d.depthAttachment; a.texture = im->tex; a.level = r->baseMipLevel + m; a.slice = r->baseArrayLayer + l;
+                                    MTLRenderPassDepthAttachmentDescriptor *a = d.depthAttachment; a.texture = im->tex; a.level = level;
+                                    if (is3d) { a.slice = 0; a.depthPlane = l; } else a.slice = r->baseArrayLayer + l;
                                     a.loadAction = MTLLoadActionClear; a.storeAction = MTLStoreActionStore; a.clearDepth = x->v.depthStencil.depth;
                                 }
                                 if (fmt_has_stencil(im->f) && (r->aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT)) {
-                                    MTLRenderPassStencilAttachmentDescriptor *a = d.stencilAttachment; a.texture = im->tex; a.level = r->baseMipLevel + m; a.slice = r->baseArrayLayer + l;
+                                    MTLRenderPassStencilAttachmentDescriptor *a = d.stencilAttachment; a.texture = im->tex; a.level = level;
+                                    if (is3d) { a.slice = 0; a.depthPlane = l; } else a.slice = r->baseArrayLayer + l;
                                     a.loadAction = MTLLoadActionClear; a.storeAction = MTLStoreActionStore; a.clearStencil = x->v.depthStencil.stencil;
                                 }
                                 if (!d.depthAttachment.texture && !d.stencilAttachment.texture) continue;
                             }
                             [[s->cb renderCommandEncoderWithDescriptor:d] endEncoding];
                         }
+                    }
                 }
                 break;
             }
@@ -3842,7 +4092,7 @@ VKB(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
 static void *vk_lookup(const char *name) {
     static const hle_ent *sec; static unsigned long sz;
     if (!name || strncmp(name, "vk", 2)) return NULL;
-    if (!sec) sec = (const hle_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swhle", &sz);
+    if (!sec) sec = (const hle_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swhle", &sz);
     void *fn = NULL; size_t n = strlen(name);
     for (int pass = 0; pass < 2 && !fn; pass++) {
         size_t len = pass ? n - 3 : n;

@@ -19,7 +19,7 @@ dm/gfx/nvn/nvn_geometry.inc	clang-analyzer-unix.Malloc	1
 dm/gfx/nvn/nvn_hmap.h	clang-analyzer-unix.cstring.UninitializedRead	2
 dm/gfx/nvn/nvn_mtl.m	bugprone-misplaced-widening-cast	1
 dm/gfx/nvn/nvn_mtl.m	bugprone-signed-char-misuse	1
-dm/gfx/nvn/nvn_mtl.m	bugprone-suspicious-memory-comparison	5
+dm/gfx/nvn/nvn_mtl.m	bugprone-suspicious-memory-comparison	2
 dm/gfx/nvn/nvn_mtl.m	clang-analyzer-core.NullDereference	1
 dm/gfx/nvn/nvn_mtl.m	clang-analyzer-nullability.NullableDereferenced	4
 dm/gfx/nvn/nvn_mtl.m	clang-analyzer-nullability.NullablePassedToNonnull	14
@@ -92,7 +92,6 @@ dm/host/tests/t_movie_vpx.c	clang-analyzer-core.UndefinedBinaryOperatorResult	1
 dm/host/tests/t_nro.c	bugprone-unsafe-functions	1
 dm/host/tests/t_oe.c	bugprone-signal-handler	1
 dm/host/tests/t_preempt.c	clang-analyzer-nullability.NullableDereferenced	1
-dm/host/tests/t_save_sync.c	bugprone-command-processor	1
 dm/host/tests/t_save_sync.c	bugprone-unsafe-functions	1
 dm/host/tests/t_save_sync.c	clang-analyzer-unix.Errno	1
 dm/host/tests/t_save_sync.c	clang-analyzer-unix.StdCLibraryFunctions	1

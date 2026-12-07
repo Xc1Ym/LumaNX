@@ -26,8 +26,18 @@ def dynsyms(img):
         if s: out.append((s, shndx != 0, info >> 4))
     return out
 
-# Only the SDK polling overload the host serves. Legacy AudioIn and the event-based overload have separate ABIs.
+# Supported audio input opens: SDK 20+/21/22 InputStream (polling and event-based) and legacy AudioIn (all four overloads).
+# ListAudioIns alone does not open capture.
 _INPUT_STREAM_OPEN = '_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi'
+_INPUT_STREAM_OPEN_EVENT = '_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPNS_2os11SystemEventEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEii'
+_AUDIO_INPUT_OPENS = frozenset((
+    _INPUT_STREAM_OPEN,
+    _INPUT_STREAM_OPEN_EVENT,
+    '_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE',
+    '_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE',
+    '_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInEPNS_2os11SystemEventERKNS0_16AudioInParameterE',
+    '_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInERKNS0_16AudioInParameterE',
+))
 
 
 def audio_input_capable(modules):
@@ -35,7 +45,7 @@ def audio_input_capable(modules):
         if not module.name.endswith('.patched.bin'): continue
         try: symbols = dynsyms(module.read_bytes())
         except (AssertionError, KeyError, IndexError, ValueError, struct.error): continue
-        if any(name == _INPUT_STREAM_OPEN and not defined for name, defined, _ in symbols): return True
+        if any(name in _AUDIO_INPUT_OPENS and not defined for name, defined, _ in symbols): return True
     return False
 
 
