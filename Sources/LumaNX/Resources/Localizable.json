@@ -1128,6 +1128,10 @@
     "en": "Rewrite native code"
   },
   {
+    "source": "检查游戏内存地址区域",
+    "en": "Check game memory address regions"
+  },
+  {
     "source": "采集运行时 GLSLC 着色器",
     "en": "Capture runtime GLSLC shaders"
   },

@@ -492,13 +492,17 @@ def build(c,target='macos'):
             verified_captured_nros(c, up, patched)
 
         nro_cache = patched.with_name('nro_' + patched.name.removeprefix('patched_'))
+        rewrite_outputs = (nro_cache, nro_cache.with_name(nro_cache.name + '.key'))
+        if own:
+            rewrite_outputs += (patched.with_name(patched.name + '.key'),)
         st.run('重写原生代码', [patched], rewrite, milestone='rewrite',
-               optional_paths=(nro_cache, nro_cache.with_name(nro_cache.name + '.key')))
+               optional_paths=rewrite_outputs)
         # nxnative needs captured runtime NROs to read some RomFS archive indexes.
         if nro_dir := verified_captured_nros(c, up, patched):
             env = dict(env, DM_NRO_DIR=str(nro_dir))
         if own:
-            gp=up.refine_after_rewrite(gp,selected,patched);derived.seal_profile(st,gp)
+            gp = derived.check_after_rewrite(c, up, repo, root, env, gp, selected, patched, target)
+            derived.seal_profile(st,gp)
             if st.graph: st.graph.profile=gp
             sh=derived.shaders(c,st,up,repo,root,env,gp,selected,patched,dirs,sources_info,target)
         else:
