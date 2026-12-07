@@ -27,6 +27,11 @@ int dm_players_reported(void) {abort();}
 void dm_touch_set(const dm_touch *t,int n) {(void)t;(void)n;}
 void dm_focus_set(int s) {(void)s;}
 void dm_audio_suspend(int s) {(void)s;}
+// Window focus pause belongs to the audio and clock services. The controller
+// harness must not enter it. Older snapshots do not reference these stubs.
+void dm_audio_pause(int on) {(void)on;abort();}
+void dm_audren_pause(int on) {(void)on;abort();}
+void guest_clock_freeze_for(int reason,int on) {(void)reason;(void)on;abort();}
 void dm_gfx_suspend(int s) {(void)s;}
 // The input tests never start a game window or drive its frame scheduler.
 void dm_lan_apply_saved_peers(void) {abort();}
