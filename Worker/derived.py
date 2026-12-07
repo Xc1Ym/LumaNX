@@ -8,8 +8,9 @@ import sys
 from pathlib import Path
 from core import Failure, atomic, chain_of, digest
 
-REQUIRED = {'derive_profile','provisional_prep','refine_after_rewrite','split_shaders',
-            'build_shaders','chain_tables','set_keys','capture_shaders','decode_ue_shaders'}
+REQUIRED = {'derive_profile','provisional_prep','split_shaders','build_shaders',
+            'chain_tables','set_keys','capture_shaders','decode_ue_shaders'}
+MODERN_LAYOUT = {'apple_silicon','region_checked','region_check','boot_mac'}
 TABLES = ('shader_map.tsv','shader_facts.tsv','shader_pairs.tsv')
 PROFILE_STAGE = '生成版本配置'
 
@@ -20,7 +21,8 @@ def supported(engine):
     try:
         tree=ast.parse((root/'scripts/build_ipa_from_nsp.py').read_text())
         functions={n.name:n for n in tree.body if isinstance(n,ast.FunctionDef)}
-        return REQUIRED<=functions.keys() and 'provisional' in [a.arg for a in functions['split_shaders'].args.args] and all(
+        layout = 'refine_after_rewrite' in functions or MODERN_LAYOUT <= functions.keys()
+        return layout and REQUIRED<=functions.keys() and 'provisional' in [a.arg for a in functions['split_shaders'].args.args] and all(
             (root/p).is_file() for p in ('dm/games/profile_guess.py','dm/tools/nacp.py',
                 'dm/gfx/tools/own_compilers.py','dm/gfx/tools/cb_extent.py'))
     except (OSError,SyntaxError): return False
@@ -113,6 +115,40 @@ def prepare_profile(c, st, up, registered, root, repo, env, selected, version):
     return gp,sources
 
 
+def check_after_rewrite(c, up, repo, root, env, gp, selected, patched, target):
+    legacy = getattr(up, 'refine_after_rewrite', None)
+    if legacy is not None:
+        return legacy(gp, selected, patched)
+
+    # A version derived from a registered profile inherits the heap layout.
+    # Upstream measures regions for these versions when the NPDM uses VA.
+    mac_only = target == 'macos'
+    if (not up.HEAP_CHECK or not up.apple_silicon() or not up.pg.has_va(selected/'ExeFS')
+            or up.region_checked(gp, patched, mac_only)):
+        return gp
+
+    c.begin('检查游戏内存地址区域')
+    c.check()
+    boot_mac = up.boot_mac
+
+    def cancellable_boot(host, modules, host_env, cwd, log, seconds, done):
+        def check_done():
+            c.check()
+            return done()
+
+        return boot_mac(host, modules, host_env, cwd, log, seconds, check_done, group=True)
+
+    up.boot_mac = cancellable_boot
+    try:
+        # Use the engine's temporary save directory without cloud sync.
+        result = up.region_check(repo, selected, patched, root, dict(env, DM_SAVE_SYNC='0'),
+                                 root/'logs', gp, mac_only)
+        c.check()
+        return result
+    finally:
+        up.boot_mac = boot_mac
+
+
 def seal_profile(st,gp):
     # The upstream refinement may update game.tsv; generated shader tables have
     # their own checkpoints and must not make the profile stage discard them.
@@ -148,7 +184,8 @@ def shaders(c,st,up,repo,root,env,gp,selected,patched,dirs,sources,target):
         addons={'dlc_roms':dlc_sources(root/'aoc')} if 'dlc_roms' in signature(up.split_shaders).parameters else {}
         st.run('提取并核对着色器',[sh/'pkg',*[gp.table(t) for t in TABLES]],lambda:up.split_shaders(
             sys.executable,repo,[romfs_source(d) for d in dirs.values()],[d/'ExeFS/main' for d in dirs.values()],
-            sh/'pkg',env,logs,gp,provisional=True,oodle=oodle,**addons),milestone='extract')
+            sh/'pkg',env,logs,gp,provisional=True,oodle=oodle,**addons),milestone='extract',
+            optional_paths=[gp.table(t) for t in getattr(up,'SPLIT_SIDE_TABLES',())])
         outputs=[sh/'cache',gp.table('c1_full.tsv'),gp.table('cb_extent.tsv')]+([sh/'ios'] if target=='ios' else [])
         def nvn():
             up.build_shaders(sys.executable,repo,sh,repo/'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate',env,logs,gp,mac=target=='macos')

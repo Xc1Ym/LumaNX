@@ -3,6 +3,7 @@ import contextlib
 import io
 import json
 import os
+import struct
 from pathlib import Path
 import sys
 import tempfile
@@ -69,11 +70,22 @@ class DerivedPlanTests(unittest.TestCase):
     def test_capability_requires_complete_upstream_derived_api(self):
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp);script=root/'scripts/build_ipa_from_nsp.py';script.parent.mkdir()
-            script.write_text('\n'.join('def '+n+'('+('provisional=False' if n=='split_shaders' else '')+'): pass' for n in derived.REQUIRED))
+            def write_api(layout):
+                functions = sorted(derived.REQUIRED | layout)
+                script.write_text('\n'.join('def '+n+'('+('provisional=False' if n=='split_shaders' else '')+'): pass'
+                                            for n in functions))
+            write_api(set())
             for name in ('dm/games/profile_guess.py','dm/tools/nacp.py','dm/gfx/tools/own_compilers.py','dm/gfx/tools/cb_extent.py'):
                 p=root/name;p.parent.mkdir(parents=True,exist_ok=True);p.write_text('# synthetic')
-            self.assertTrue(derived.supported(root))
-            (root/'dm/gfx/tools/own_compilers.py').unlink();self.assertFalse(derived.supported(root))
+            self.assertFalse(derived.supported(root))
+            for layout in ({'refine_after_rewrite'}, derived.MODERN_LAYOUT):
+                write_api(layout)
+                self.assertTrue(derived.supported(root))
+            write_api(derived.MODERN_LAYOUT - {'region_checked'})
+            self.assertFalse(derived.supported(root))
+            write_api(derived.MODERN_LAYOUT)
+            (root/'dm/gfx/tools/own_compilers.py').unlink()
+            self.assertFalse(derived.supported(root))
 
 
 class SourceDetectionTests(unittest.TestCase):
@@ -87,8 +99,75 @@ class SourceDetectionTests(unittest.TestCase):
                 self.assertEqual(sys.path.count(str(repo/'dm/tools')),1)
 
 
+class UpstreamLayoutTests(unittest.TestCase):
+    def test_va_probe_uses_real_upstream_verdict_and_target_specific_stamps(self):
+        repo = Path(__file__).resolve().parents[1]/'Engine/nxnative'
+        with tempfile.TemporaryDirectory() as temp, patch.object(sys,'path',list(sys.path)):
+            root = Path(temp)
+            logs = root/'logs'
+            logs.mkdir()
+            profile = root/TITLE
+            profile.mkdir()
+            table = profile/'game.tsv'
+            table.write_text('mem_alias\t0x20000000\n')
+            selected = root/'extract'
+            (selected/'ExeFS').mkdir(parents=True)
+            patched = root/'patched_v65536'
+            key = patched.with_suffix('.key')
+            key.write_text('a'*64+'\n')
+            up = derived.module(repo/'scripts/build_ipa_from_nsp.py','lumanx_test_layout')
+            up.pg = derived.module(repo/'dm/games/profile_guess.py','lumanx_test_profile_guess')
+            up.PROG = up.Progress('off')
+            c = SimpleNamespace(begin=lambda *_:None, check=lambda:None)
+            boots = []
+            messages = []
+
+            def boot(host, modules, env, cwd, log, seconds, done, *, group=False):
+                self.assertTrue(group)
+                self.assertEqual(env['DM_SAVE_SYNC'],'0')
+                self.assertEqual(modules, patched)
+                self.assertFalse(done())
+                boots.append(cwd)
+                log.write_text('>>> nnMain\n[nvn] depth mode near=0\n')
+                Path(env['DM_REGIONS']).write_text(
+                    '# alias region 0x1000000000; offset\tsize\twho\tmapped\tfirst opened\tend\tvia\n'
+                    '0x7000000\t0x940000000\tmain+0x10\t0x14800000\t0\t0x947000000\t0\n')
+                return None
+
+            def probe(target):
+                return derived.check_after_rewrite(c,up,repo,root,{},Profile(profile),selected,patched,target)
+
+            self.assertTrue(derived.supported(repo))
+            with patch.object(up,'apple_silicon',return_value=True), patch.object(up,'build_mac_host'), \
+                    patch.object(up,'boot_mac',side_effect=boot) as boot_mock, patch.object(up,'say',messages.append):
+                probe('macos')
+                self.assertEqual(boots, [])
+                npdm = bytearray(0x80)
+                npdm[:4] = b'META'
+                struct.pack_into('<I',npdm,0x14,0x1000000)
+                (selected/'ExeFS/main.npdm').write_bytes(npdm)
+                self.assertEqual(probe('macos').get('depth_mode'),'zero')
+                self.assertTrue(up.region_checked(Profile(profile),patched,True))
+                self.assertFalse(up.region_checked(Profile(profile),patched,False))
+                self.assertIn('(rewrite aaaaaaaaaaaa, Mac only)',table.read_text())
+                probe('macos')
+                self.assertEqual(len(boots),1)
+                probe('ios')
+                self.assertEqual(len(boots),2)
+                self.assertTrue(up.region_checked(Profile(profile),patched,False))
+                self.assertTrue(any('iPhone layout' in msg for msg in messages), messages)
+                key.write_text('b'*64+'\n')
+                with patch.object(c,'check',side_effect=[None,Cancelled()]):
+                    with self.assertRaises(Cancelled):
+                        probe('macos')
+                self.assertFalse(up.region_checked(Profile(profile),patched,True))
+                self.assertIs(up.boot_mac,boot_mock)
+                probe('macos')
+                self.assertEqual(len(boots),3)
+
+
 class DerivedPipelineTests(unittest.TestCase):
-    def pipeline(self,target='macos',fail=None):
+    def pipeline(self,target='macos',fail=None,modern=False):
         with tempfile.TemporaryDirectory(prefix='luma-derived-') as temp:
             folder=Path(temp);library_root=folder/'library';library_root.mkdir()
             c=Context(dict(operation='build',gameId=TITLE,library=str(library_root),privateRoot=str(folder/'private')))
@@ -131,7 +210,8 @@ class DerivedPipelineTests(unittest.TestCase):
                 calls.append('split');self.assertTrue(provisional)
                 self.assertEqual(len(roms),1);self.assertIn('v65536',str(roms[0]))
                 pkg.mkdir();(pkg/'own.bin').write_bytes(b'new shaders')
-                for name in derived.TABLES: gp.table(name).write_text('OWN TABLE v65536\n')
+                for name in (*derived.TABLES, *getattr(up,'SPLIT_SIDE_TABLES',())):
+                    gp.table(name).write_text('OWN TABLE v65536\n')
             def shaders(py,engine,sh,xlate,env,logs,gp,pkg_key=None,mac=False):
                 calls.append('shaders');attempts.append(1);self.assertEqual(mac,target=='macos')
                 if fail in ('error','cancel') and len(attempts)==1: raise Cancelled() if fail=='cancel' else Failure('synthetic failure')
@@ -150,6 +230,22 @@ class DerivedPipelineTests(unittest.TestCase):
             up=SimpleNamespace(extract=extract,derive_profile=derive,set_keys=set_keys,
                 provisional_prep=lambda *a:None,refine_after_rewrite=refine,rewrite=rewrite,
                 split_shaders=split,build_shaders=shaders)
+            if modern:
+                del up.refine_after_rewrite
+                up.HEAP_CHECK = True
+                up.apple_silicon = lambda: True
+                up.boot_mac = lambda *args,**kwargs: None
+                up.SPLIT_SIDE_TABLES = ('pso_pairs.tsv','geo_pairs.tsv')
+                up.region_checked = lambda gp,patched,mac_only: gp.get('mem_used') == '42'
+                def region(repo,selected,patched,root,env,logs,gp,mac_only):
+                    calls.append('region')
+                    self.assertEqual(mac_only,target=='macos')
+                    self.assertEqual(env['DM_SAVE_SYNC'],'0')
+                    return refine(gp)
+                up.region_check = region
+                # Supply the same predicate used by the dynamically loaded guesser.
+                with (repo/'dm/games/profile_guess.py').open('a') as stream:
+                    stream.write('\ndef has_va(exefs): return True\n')
             old=library_root/'games'/TITLE/'releases/old';old.mkdir(parents=True);(old/'sentinel').write_text('keep')
             current=old.parent.parent/'current';current.symlink_to('releases/old')
             prepared=(work,repo,c.env(),up,Profile(profile),'synthetic')
@@ -167,6 +263,7 @@ class DerivedPipelineTests(unittest.TestCase):
             self.assertEqual(calls.count('extract'),1);self.assertEqual(calls.count('derive'),1)
             self.assertEqual(calls.count('rewrite'),1);self.assertEqual(calls.count('split'),1)
             self.assertEqual(calls.count('shaders'),2 if fail else 1)
+            self.assertEqual(calls.count('region'),1 if modern else 0)
             self.assertEqual(profile.joinpath('shader_map.tsv').read_text(),'OLD TABLE MUST NOT BE REUSED')
             if target=='macos':
                 m=read(current/'manifest.json');self.assertEqual(m['version'],'1.0.1');self.assertEqual(m['preparationMode'],'derived')
@@ -177,6 +274,8 @@ class DerivedPipelineTests(unittest.TestCase):
                 with self.assertRaises(Failure): build.validate_runtime(current)
     def test_mac_derived_pipeline_and_cached_retry(self): self.pipeline()
     def test_ios_derived_pipeline_and_cached_retry(self): self.pipeline('ios')
+    def test_modern_derived_pipeline_reuses_checked_profile_and_shader_tables(self):
+        self.pipeline(fail='error',modern=True)
     def test_failed_shader_build_keeps_previous_runtime_and_retries(self): self.pipeline(fail='error')
     def test_cancellation_keeps_previous_runtime_and_retries(self): self.pipeline(fail='cancel')
     def test_wrong_stamp_is_not_checkpointed_and_can_retry(self): self.pipeline(fail='stamp')

@@ -15,9 +15,10 @@ from core import atomic, contained, digest, read
 SCHEMA = 1
 WORKER = Path(__file__).parent
 GENERATED_TABLES = {'shader_map.tsv','shader_facts.tsv','shader_pairs.tsv',
-    'shader_map.tsv.conflicts.tsv','c1_full.tsv','cb_extent.tsv','dmsh_chain.h'}
+    'shader_map.tsv.conflicts.tsv','c1_full.tsv','cb_extent.tsv','dmsh_chain.h','pso_pairs.tsv','geo_pairs.tsv'}
 HOST_KEYS = {'name','ipa','app_category','pad_layout','op_mode','romfs_marker','zip_store',
-    'mem_used','mem_reserve','mem_alias','mem_stack','app_pool','sys_resource','render_cond'}
+    'mem_used','mem_reserve','mem_alias','mem_stack','app_pool','sys_resource','render_cond',
+    'stdalloc_cap','depth_mode'}
 
 
 def hash_value(value):
