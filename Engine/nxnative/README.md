@@ -15,18 +15,23 @@ The full [tested games table](dm/games/README.md#games) includes original Switch
 These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup` file or a dump folder](#switch-2-games):
 
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
+- [Devil May Cry 5](dm/games/0400CA902660C000/README.md) — opening tested
 - [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
 - [Fast Fusion](dm/games/040041E0212AE000/README.md)
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
+- [Hogwarts Legacy](dm/games/04009570209F8000/README.md) — opening tested
+- [Hollow Knight: Silksong – Nintendo Switch 2 Edition](dm/games/040013C00E930000/README.md) — opening tested
 - [Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md)
 - [Kirby Air Riders](dm/games/040077201BE50000/README.md)
 - [Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World](dm/games/04004D300C5AE001/README.md)
+- [Kunitsu-Gami: Path of the Goddess](dm/games/04000470212CE000/README.md) — title and Mt. Kafuku Summit tested
 - [Mario Kart World](dm/games/0400C3F00006E000/README.md)
 - [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md)
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md) — Area A tested; exhibits need further testing
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
 - [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2
+- [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](dm/games/0100F43008C44000/README.md#nintendo-switch-2-edition) — opening and Lumiose Station tested
 - [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md)
 - [PRAGMATA](dm/games/0400C76024710000/README.md)
 - [Red Dead Redemption: Nintendo Switch 2 Edition](dm/games/040000B0196AA000/README.md)
@@ -34,6 +39,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
 - [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
+- [The Elder Scrolls V: Skyrim Anniversary Edition](dm/games/04008C6024BB4000/README.md) — opening tested
 - [The Legend of Zelda: Ocarina of Time](dm/games/0400486024DEC000/README.md)
 - [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](dm/games/0400F2C0115B6001/README.md) — prologue tested
 - [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](dm/games/040012F028BC2000/README.md)
