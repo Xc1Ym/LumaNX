@@ -5,6 +5,20 @@ from product import ROOT, RELEASE, PRODUCT, checksums
 from build_dmg import build_dmg
 from runtime_size import compact_runtime
 def run(a,**kw):return subprocess.run([str(x) for x in a],check=True,**kw)
+
+def sign_adhoc(path):
+    command = ['codesign', '--force', '--timestamp=none', '--sign', '-', str(path)]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode and 'timestamps differ by ' in result.stderr and 'check your system clock' in result.stderr:
+        # codesign can replace the vendor signature and still return this error.
+        # Sign that staged file again and strictly verify the replacement.
+        print(result.stderr.strip(), file=sys.stderr)
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode == 0:
+            run(['codesign', '--verify', '--strict', path])
+    if result.returncode:
+        raise RuntimeError(f'Could not ad-hoc sign {path}: {result.stderr.strip()}')
+
 def macho(p):
     try:
         with p.open('rb') as f:return f.read(4) in (b'\xcf\xfa\xed\xfe',b'\xca\xfe\xba\xbe',b'\xca\xfe\xba\xbf')
@@ -132,10 +146,12 @@ def main():
             # keep its manifest and the matching reader fingerprint stable here.
             if p.is_relative_to(resources/'Engine'):
                 run(['codesign','--verify','--strict',p])
-            else: run(['codesign','--force','--sign','-',p],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            else:
+                sign_adhoc(p)
         # Python's framework launcher is itself a nested application.
-        for p in sorted(app.rglob('*.app'),key=lambda p:len(p.parts),reverse=True):run(['codesign','--force','--sign','-',p],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        run(['codesign','--force','--sign','-',app],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+        for p in sorted(app.rglob('*.app'), key=lambda p: len(p.parts), reverse=True):
+            sign_adhoc(p)
+        sign_adhoc(app)
         run(['codesign','--verify','--deep','--strict',app])
         files=audit(app)
         verify_app_runtime(app,env)

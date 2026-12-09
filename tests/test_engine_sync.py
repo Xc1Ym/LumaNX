@@ -280,6 +280,50 @@ class EngineSyncTests(unittest.TestCase):
         self.assertEqual(imported.read_text(),before)
         verify_bundle(self.target)
 
+    @unittest.skipUnless(sys.platform == 'darwin', 'SDK compilation needs Apple clang')
+    def test_metalfx_output_motion_compiles_on_old_and_new_mac_and_ios_sdks(self):
+        path = self.source/'dm/gfx/nvn/nvn_mtl.m'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        original = '''int motion(id<Descriptor> d, int out_mv, int g_dlss_no_native_out_mv) {
+    int native_out_mv = 0;
+    if (out_mv && !g_dlss_no_native_out_mv) {
+        if (@available(macOS 27.0, iOS 27.0, *)) native_out_mv = 1;
+    }
+    if (@available(macOS 27.0, iOS 27.0, *)) {
+        if (native_out_mv) d.outputResolutionMotionVectorsEnabled = YES;
+    }
+    if (native_out_mv && !make_scaler()) {
+        if (@available(macOS 27.0, iOS 27.0, *)) d.outputResolutionMotionVectorsEnabled = NO;
+        native_out_mv = 0;
+    }
+    return native_out_mv;
+}
+'''
+        path.write_text(original)
+        patch_sdk_compatibility(self.source)
+        patched = path.read_text()
+        patch_sdk_compatibility(self.source)
+        self.assertEqual(path.read_text(), patched)
+
+        for platform, macro in [('macos', '__MAC_OS_X_VERSION_MAX_ALLOWED'), ('ios', '__IPHONE_OS_VERSION_MAX_ALLOWED')]:
+            command = ['xcrun', 'clang', '-target', f'arm64-apple-{platform}26.0',
+                       '-x', 'objective-c', '-Werror=unguarded-availability', '-fsyntax-only', '-']
+            for sdk in (260600, 270000):
+                with self.subTest(platform=platform, sdk=sdk):
+                    property_decl = '@property int outputResolutionMotionVectorsEnabled;\n' if sdk >= 270000 else ''
+                    preamble = (f'#define {macro} {sdk}\n#define YES 1\n#define NO 0\n'
+                                f'int make_scaler(void);\n@protocol Descriptor\n{property_decl}@end\n')
+                    result = subprocess.run(command, input=preamble+patched, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    preprocessed = subprocess.run(command[:-2]+['-E', '-P', '-'],
+                                                  input=preamble+patched, text=True, capture_output=True)
+                    self.assertEqual(preprocessed.returncode, 0, preprocessed.stderr)
+                    self.assertEqual('native_out_mv = 1;' in preprocessed.stdout, sdk >= 270000)
+                    if sdk < 270000:
+                        broken = subprocess.run(command, input=preamble+original, text=True, capture_output=True)
+                        self.assertNotEqual(broken.returncode, 0)
+                        self.assertIn('outputResolutionMotionVectorsEnabled', broken.stderr)
+
     def test_metalfx_interface_drift_preserves_previous_snapshot(self):
         for deferred in (False,True):
             with self.subTest(deferred=deferred):
