@@ -133,10 +133,13 @@ def patch_dyld_tests(tests):
 def patch_metalfx_compatibility(root):
     path = root/'dm/gfx/nvn/nvn_mtl.m'
     if not path.exists(): return
-    text = path.read_text()
-    if 'colorContentOffsetX' not in text: return
     guard = '#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)'
     availability = 'if (@available(macOS 27.0, iOS 27.0, *))'
+    original = path.read_text()
+    text = guard_metalfx_output_motion(original, path, guard, availability)
+    if 'colorContentOffsetX' not in text:
+        if text != original: path.write_text(text)
+        return
     available = availability+' {'
     warning = 'if (c->base[DLSS_COLOR][0]'
     # Keep the nonzero-origin warning on older SDKs as well as older systems.
@@ -211,6 +214,51 @@ def patch_metalfx_compatibility(root):
     if any(text.count('sc.'+prop) != guarded_usages for prop in ('reactiveMaskTextureUsage', 'reactiveTextureUsage')):
         raise RuntimeError('Upstream MetalFX reactive-mask interface changed: '+str(path))
     path.write_text(text)
+
+
+def guard_metalfx_output_motion(text, path, guard, availability):
+    if 'd.outputResolutionMotionVectorsEnabled' not in text:
+        return text
+    # SDK 26 builds must keep native_out_mv at zero even when run on OS 27,
+    # so the scaler uses the existing downscale path and matching cache key.
+    blocks = (
+        ('    if (out_mv && !g_dlss_no_native_out_mv) {\n'
+         f'        {availability} native_out_mv = 1;\n'
+         '    }'),
+        (f'    {availability} {{\n'
+         '        if (native_out_mv) d.outputResolutionMotionVectorsEnabled = YES;\n'
+         '    }'),
+        f'        {availability} d.outputResolutionMotionVectorsEnabled = NO;',
+    )
+    if (text.count('d.outputResolutionMotionVectorsEnabled') != 2
+            or any(text.count(block) != 1 for block in blocks)):
+        raise RuntimeError('Upstream MetalFX output motion interface changed: '+str(path))
+    for block in blocks:
+        guarded = f'{guard}\n{block}\n#endif'
+        if guarded not in text:
+            text = text.replace(block, guarded)
+
+    # The graphics test includes nvn_mtl.m and checks which path allocated a
+    # downscale texture. Its expectation must agree with the build SDK too.
+    test = path.parent.parent/'tests/t_dlss_mfx.m'
+    if test.is_file():
+        test_text = test.read_text()
+        native_check = (
+            f'    {availability} {{\n'
+            '        CHECK(sc22 && sc22->out_mv && !sc22->mv_in, "macOS / iOS 27+ uses MetalFX outputResolutionMotionVectorsEnabled with no downscale texture");\n'
+            '    }'
+        )
+        sdk_check = (
+            f'{guard}\n{native_check} else\n#endif\n'
+            '    {\n'
+            '        CHECK(sc22 && !sc22->out_mv && sc22->mv_in, "without native output-size motion vectors, MetalFX uses the downscale texture");\n'
+            '    }'
+        )
+        if sdk_check not in test_text:
+            if test_text.count(native_check) != 1:
+                raise RuntimeError('Upstream MetalFX output motion test changed: '+str(test))
+            test.write_text(test_text.replace(native_check, sdk_check))
+    return text
 
 
 def asset_compression_patches(root):
