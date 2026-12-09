@@ -86,7 +86,7 @@
 
 - **Symptom:** `merge_prewarm_seeds.py` reports `profile package v0` and `missing shader` for rows captured on an update. A capture with only duplicates and missing shaders can disappear from the local inbox.
 - **Cause:** the importer checked every capture against the repository profile's shader map. Its cleanup treated a key absent from that map as missing from the capture's version. Separately, once `shader_map.tsv` was no longer committed in `dm/games/`, falling back to format-only validation when no shader map was found allowed cross-game `pso_user.tsv` uploads (e.g., from shared-directory launchers) to pollute `pso_manifest.tsv.gz`.
-- **Fix:** resolve the capture's version against shader coverage in local build profiles (`--games-dir`, `REGRESS_GAMES`, `DM_GAMES_DIR`). Reject unfiltered captures (require `# prewarm-filtered-v1` produced by `PrewarmUpload.swift` against the app's bundled `dm/shader_map.tsv`); validate against available local shader maps when present, and when no local map is available allow `# prewarm-filtered-v1` captures with pipeline format validation and Switch 1 `M`-row rejection. Keep the capture if any rows remain unresolved. `--prune` cleans existing manifests against local shader maps. [Prewarm import usage](../development.md#prewarm-lists)
+- **Fix:** resolve the capture's version against shader coverage in local build profiles (`--games-dir`, `REGRESS_GAMES`, `DM_GAMES_DIR`). Reject unfiltered captures (require `# prewarm-filtered-v2` produced by `PrewarmUpload.swift` against the app's bundled `dm/shader_map.tsv` and diffed against GitHub's `pso_manifest.tsv.gz`; `merge_prewarm_seeds.py` also still imports existing `# prewarm-filtered-v1` files); validate against available local shader maps when present, and when no local map is available allow filtered captures with pipeline format validation and Switch 1 `M`-row rejection. Keep the capture if any rows remain unresolved. `--prune` cleans existing manifests against local shader maps. [Prewarm import usage](../development.md#prewarm-lists)
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#180) (update map mismatch) and [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (cross-game manifest contamination).
 
 ### A NUP or a dump of a game with no profile stops before the survey
@@ -273,6 +273,13 @@
 - **Cause:** the reader only understood layout -13. Layout -11 uses a 32-bit path hash with multiplier `0x199933` and a full 64-bit member offset. Its compressed shader members use headerless RFPK streams inside the same 12-byte chunk framing as OODL and DFLT.
 - **Fix:** select the hash width, hash algorithm, and offset decoding from the index layout. Read the RFPK commands within the enclosing chunk's input and output lengths, including overlapping backreferences. The reader still decodes only named `.nnx_shaders` members.
 - **Found on:** [LEGO CITY UNDERCOVER](../../dm/games/01003A30012C0000/README.md) 1.0.2. [Wanneshey reported the format and diagnosed the missing shaders](https://github.com/seedds/nxnative/issues/3595). The Mac development build reproduced the increase from 331 to 24,063 unique stages, with all five DAT archives readable.
+
+### TT Games CC4 layout -12 shader archives are unreadable
+
+- **Symptom:** the shader split reports `unsupported CC4 version 2, layout -12` for all five DAT archives and finds only the shaders in the executable.
+- **Cause:** layout -12 uses the full 64-bit member offsets of layout -11 and the 64-bit FNV-1a path hashes of layout -13. The reader recognized only -11 and -13. [QuickBMS DAT format reference](https://github.com/xmusjackson/ttgames-quickbms/blob/main/ttgames.bms)
+- **Fix:** read layout -12 with 64-bit path hashes and preserve all offset bits. The existing bounded RFPK decoder reads its compressed shader members.
+- **Found on:** [The LEGO NINJAGO Movie Video Game](../../dm/games/01007FC00206E000/README.md) 1.0.2. The five indices identify 2,166 RFPK shader members. All decoded and the split rose from 431 to 7,716 unique stages with no unreadable archives.
 
 ### TT Games / Double Eleven .DATNX gameplay shaders are missing
 
