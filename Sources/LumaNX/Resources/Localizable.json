@@ -4138,5 +4138,81 @@
   {
     "source": "传输",
     "en": "Transfer"
+  },
+  {
+    "source": "源文件",
+    "en": "Source files"
+  },
+  {
+    "source": "引擎副本",
+    "en": "Engine snapshots"
+  },
+  {
+    "source": "日志与任务记录",
+    "en": "Logs and task history"
+  },
+  {
+    "source": "其他",
+    "en": "Other"
+  },
+  {
+    "source": "未引用的构建缓存",
+    "en": "Unreferenced build cache"
+  },
+  {
+    "source": "旧引擎副本",
+    "en": "Older engine snapshots"
+  },
+  {
+    "source": "旧的自动存档备份",
+    "en": "Older automatic save backups"
+  },
+  {
+    "source": "旧日志",
+    "en": "Old logs"
+  },
+  {
+    "source": "旧任务记录",
+    "en": "Old task records"
+  },
+  {
+    "source": "选择游戏库后可查看存储空间。",
+    "en": "Select a game library to view storage usage."
+  },
+  {
+    "source": "无法读取存储空间。",
+    "en": "Could not read storage usage."
+  },
+  {
+    "source": "正在计算存储空间…",
+    "en": "Calculating storage usage…"
+  },
+  {
+    "source": "重新计算",
+    "en": "Recalculate"
+  },
+  {
+    "source": "合计",
+    "en": "Total"
+  },
+  {
+    "source": "游戏库磁盘可用",
+    "en": "Available on library disk"
+  },
+  {
+    "source": "磁盘占用为估算值，APFS 克隆的共享空间计入一次。",
+    "en": "Usage is estimated. Shared APFS clone space is counted once."
+  },
+  {
+    "source": "部分内容无法读取，清理预览可能不完整。",
+    "en": "Some items could not be read. The cleanup preview may be incomplete."
+  },
+  {
+    "source": "清理预览 · 预计可释放 %@",
+    "en": "Cleanup preview · About %@ reclaimable"
+  },
+  {
+    "source": "清理预览 · 未找到可释放空间",
+    "en": "Cleanup preview · No reclaimable space found"
   }
 ]
