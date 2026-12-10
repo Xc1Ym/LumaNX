@@ -652,6 +652,9 @@ struct SettingsView: View {
                     }
                     Divider()
                     Toggle(L("导入后自动准备支持的游戏"),isOn:Binding(get:{store.prepareAfterImport},set:{store.prepareAfterImport=$0})).toggleStyle(.switch).controlSize(.small)
+                    Toggle(L("自动下载缺失的封面"),isOn:Binding(get:{store.downloadCovers},set:{store.downloadCovers=$0}))
+                        .toggleStyle(.switch).controlSize(.small)
+                        .help(L("从公开标题索引和 Nintendo CDN 获取缺失的封面。"))
                     Toggle(L("重新准备成功后删除旧构建"),
                            isOn:Binding(get:{store.removeOldBuildsAfterRebuild},set:{store.removeOldBuildsAfterRebuild=$0}))
                         .toggleStyle(.switch).controlSize(.small)
