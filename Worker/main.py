@@ -4,7 +4,7 @@ from pathlib import Path
 # The launcher starts Python in isolated mode; only this trusted Worker folder is added.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core import Context, Failure, Cancelled
-import asset_storage, nas_play, performance, compact_cache
+import asset_storage, nas_play, performance, compact_cache, cover_art
 import library, build, input_config, toolchain, engine, ipa, diagnostics, conversion, recovery, runtime_archive
 
 def main():
@@ -39,6 +39,7 @@ def main():
         ops['exportIPA'] = ipa.export
         ops['benchmarkMarker'] = performance.marker
         ops['compactCache'] = compact_cache.compact
+        ops['fetchCovers'] = cover_art.fetch
         ops.update(compressAssets=asset_storage.compress,uncompressAssets=asset_storage.uncompress)
         ops.update(archiveGame=runtime_archive.archive,restoreGame=runtime_archive.restore,publishNAS=nas_play.publish,restoreNAS=nas_play.restore_local,publishNASSources=nas_play.publish_sources)
         ops.update(backupSave=recovery.backup,restoreSave=recovery.restore,listRecovery=recovery.list_recovery,activateRelease=recovery.activate)
