@@ -50,8 +50,21 @@ def inspect(c,path,key=None,icon=None):
     try: return json.loads(next(l for l in reversed(lines) if l.startswith('{')))
     except (StopIteration,ValueError): raise Failure('无法识别游戏元数据，请检查密钥、文件完整性和文件类型。')
 
+def preparation_strategy(game, profile, dynamic):
+    from derived import plan
+    if not game.get('independentSource'):
+        return plan(game,profile,dynamic)
+    selected = max((p['version'] for p in game['packages'] if p['type'] in ('base','update')),default=0)
+    version = f'v{selected}'
+    return dict(mode='derived',version=version,versions=[version])
+
+
 def requirements(g,p,derived_profiles=False):
     if not p: return ['此游戏尚无原生适配配置']
+    if g.get('independentSource'):
+        if not any(x['type'] in ('base','update') for x in g['packages']):
+            return ['请重新导入此独立安装的 NUP 源文件。']
+        return [] if derived_profiles else ['独立安装需要支持生成版本配置的引擎。']
     if g.get('sourceKind') in ('dump','nup'): derived_profiles=False
     if derived_profiles and any(x['type']=='base' and x['version']==0 for x in g['packages']): return []
     packages=g['packages']; need=([] if g.get('sourceKind')=='nup' else ['v0'])+list(dict.fromkeys([p['package']]+p.get('shader_versions',p['package']).split()))
@@ -89,6 +102,7 @@ def scan_import(c):
     import dump, nup
     files, dumps = scan_sources(c)
     entries = []
+    existing_ids = {g['id'] for g in c.catalog()['games'] if not g.get('hidden')}
     for path in [*files, *dumps]:
         c.check()
         folder = path in dumps
@@ -101,7 +115,11 @@ def scan_import(c):
                 entry['size'] = path.stat().st_size
             if fmt == 'NUP':
                 with nup.opened(c, path) as (parser, container):
-                    _, profile, packages = nup.metadata(c, parser, container)
+                    title_id, profile, packages = nup.metadata(c, parser, container)
+                    if title_id in existing_ids:
+                        entry['allowsIndependentInstall'] = True
+                        save = c.library/'saves'/title_id
+                        entry['canCopySave'] = save.is_dir() and not save.is_symlink()
                     entry['allowsPackageSelection'] = not container.siblings and len(packages) > 1
                     if entry['allowsPackageSelection']:
                         from nup_subset import size_groups, subset_size
@@ -148,6 +166,11 @@ def import_games(c):
     import conversion, dump, nup
     files,dumps=scan_sources(c)
     nups=[p for p in files if p.suffix.lower()=='.nup']
+    independent=c.r.get('independentNups',{})
+    if (not isinstance(independent,dict) or
+            not independent.keys() <= {str(p) for p in nups} or
+            any(type(copy_save) is not bool for copy_save in independent.values())):
+        raise Failure('无效的独立安装选择。')
     files=[p for p in files if p.suffix.lower()!='.nup']
     if files:
         if not c.keys.exists(): raise Failure('请先导入玩家自己的 prod.keys。')
@@ -292,14 +315,17 @@ def catalog(c):
     c.begin('读取游戏库',1,1); cat=c.catalog(); ps=profiles(c.engine) if selected_engine else {}
     from incremental import pipeline_version
     pipeline=pipeline_version()
+    from derived import supported as supports_derived
+    independent_supported = bool(selected_engine and any(g.get('independentSource') for g in cat['games'])
+                                 and supports_derived(c.engine))
     for g in cat['games']:
         __import__('storage').package_contents(c,g)
         g['storage']=__import__('storage').describe(c,g)
-        g['buildMissing']=requirements(g,ps.get(g['id']),bool(selected_engine and selected_engine.get('derivedProfiles')))
-        g['missing']=list(g['buildMissing']); g['compatibility']=ps.get(g['id'],{}).get('compatibility','unsupported')
-        p=ps.get(g['id'])
-        from derived import plan
-        strategy=plan(g,p,bool(selected_engine and selected_engine.get('derivedProfiles'))) if p else {}
+        p=ps.get(g.get('titleId',g['id']))
+        g['buildMissing']=requirements(g,p,independent_supported if g.get('independentSource') else
+                                       bool(selected_engine and selected_engine.get('derivedProfiles')))
+        g['missing']=list(g['buildMissing']); g['compatibility']=(p or {}).get('compatibility','unsupported')
+        strategy=preparation_strategy(g,p,bool(selected_engine and selected_engine.get('derivedProfiles'))) if p else {}
         g['preparationMode']=strategy.get('mode','registered')
         g['preparationVersion']=strategy.get('version','')
         selected=next((x for x in g['packages'] if p and f"v{x['version']}"==strategy.get('version',p.get('package')) and x['type'] in ('base','update')),None)
