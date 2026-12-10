@@ -55,6 +55,7 @@
 #   · Frostbite (EA SPORTS FC 27): the CompiledBytecode resources of the bundles its superbundle tables (.toc) list, in its cas files (Oodle Leviathan, decoded by the game's own decoder in the
 #       Mac host), each a VNVN record with one code area and control section (frostbite.py), see frostbite_jobs and frostbite_shaders
 #   · IDCL v12 (id Tech 6, Wolfenstein II): GLSLC outputs in indexed renderProgResource members, Oodle Kraken decoded by the game's own decoder in the Mac host; see idcl_jobs
+#   · RES v5 (id Tech 6, DOOM): GLSLC in Deflate-compressed .sb members, with the current .pindex pointing into the numbered .patch files; see idtech_res_jobs
 #   · PDAT (the engine with the namespace phx, Kirby Air Riders): flatbuffer records tagged PMAP, zstd frames in the .dat archives, each holding a program's control sections and code areas, see pdat_jobs and pdat_shaders
 #   · Liquid Engine (Frostpunk): single NVN stages in indexed .dat archives, see liquid_shaders
 #   · Unreal Engine 3 (Batman: Arkham Knight): shader records in its global shader cache (BMSG) and in the packages (the combined shader cache), whose compressed chunks are Oodle blocks decoded by the game's own decoder in the Mac host, see ue3_body and ue3_shaders
@@ -342,9 +343,26 @@ def bahs_shaders(d, label):
         bahs_variations(d, label, offsets, records, end)
     return [s for a, s in candidates if a in offsets]
 
+def sead_prim_nvn1(d, label):
+    """NVN1 primitive drawer and font programs share the four-offset header. Both controls precede the code areas."""
+    if d[:4] != b'\x10\0\0\0' or d[0x10:0x14] != CTL_MAGIC or nvn2_ctl(d[0x10:0x58]): return []
+    vc, pc, vk, pk = struct.unpack_from('<4I', d)
+    if not (vc < pc < vk < pk < len(d)): return []
+    out = []
+    for stage, c, cend, k, kend in (('vs', vc, pc, vk, pk), ('ps', pc, vk, pk, len(d))):
+        if cend - c < 0x760 or d[c:c + 4] != CTL_MAGIC or nvn2_ctl(d[c:c + 0x48]): return []
+        nc = struct.unpack_from('<I', d, c + 0x20)[0]
+        nk = struct.unpack_from('<I', d, c + 0x704)[0]
+        if not (0x760 <= nc <= cend - c and 0x80 <= nk <= kend - k): return []
+        ctl, code = d[c:c + nc], d[k:k + nk]
+        if sph_stage(code) != stage or check(label, stage, ctl, code): return []
+        out.append((f'{label}#SEADPRIM#var0', stage, ctl, code))
+    return out
+
 def sead_prim_shaders(d, label):
-    """sead's primitive drawer for NVN2 (Lib/sead/primitive_renderer/primitive_drawer_nvn2_shader.bin, Donkey Kong Bananza): four u32 offsets (vertex control section,
-    pixel control section, vertex code area, pixel code area); each control section names its own length (+0x30) and its code area's (+0x44)"""
+    """sead's primitive drawer (Ring Fit Adventure, Donkey Kong Bananza): four u32 offsets for vertex control, pixel control, vertex code and pixel code.
+    NVN2 controls name their own length at +0x30 and the code length at +0x44."""
+    if shaders := sead_prim_nvn1(d, label): return shaders
     if len(d) < 0x10: return []
     offs = struct.unpack_from('<4I', d)
     out = []
@@ -4044,6 +4062,66 @@ def idcl_shaders(path, rel, entries):
     return found
 
 
+def idtech_res_jobs(files, heads):
+    import idtech_res
+
+    labels = dict(files)
+    indexes, archives = {}, {}
+    taken = set()
+    for path, _ in files:
+        if heads[path][:4] != idtech_res.MAGIC:
+            continue
+        stem, ext = os.path.splitext(path)
+        if ext == '.index' and stem + '.resources' in labels:
+            indexes.setdefault(stem, {})[0] = path
+            archives.setdefault(stem, {})[0] = stem + '.resources'
+        elif ext in ('.pindex', '.patch'):
+            numbered = re.fullmatch(r'(.*)_([0-9]{3})', stem)
+            base, number = (numbered[1], int(numbered[2])) if numbered else (stem, 1)
+            if not number:
+                continue
+            table = indexes if ext == '.pindex' else archives
+            table.setdefault(base, {})[number] = path
+
+    jobs = []
+    for stem, versions in sorted(indexes.items()):
+        if 0 not in versions:
+            continue
+        paths = archives[stem]
+        taken.update(versions.values())
+        taken.update(paths.values())
+        index = versions[max(versions)]
+        entries = collections.defaultdict(list)
+        try:
+            for patch, *entry in idtech_res.shader_entries(index):
+                if patch not in paths or heads[paths[patch]][:4] != idtech_res.MAGIC:
+                    raise ValueError(f'RES shader references missing or invalid archive {patch}')
+                entries[patch].append(entry)
+        except (OSError, ValueError, struct.error) as error:
+            jobs.append((index, labels[index], (idtech_res.MAGIC, None, str(error))))
+            continue
+        for patch, members in sorted(entries.items()):
+            path = paths[patch]
+            members.sort(key=lambda entry: entry[1])  # read each patch in file order
+            jobs.append((path, labels[path], (idtech_res.MAGIC, members)))
+    return jobs, taken
+
+
+def idtech_res_shaders(path, rel, entries):
+    from idtech_res import read_shader
+
+    found = []
+    with open(path, 'rb') as archive:
+        for name, offset, stored, size in entries:
+            label = f'/{rel}#{name}@{offset:#x}'
+            try:
+                data = read_shader(archive, offset, stored, size)
+            except (ValueError, zlib.error) as error:
+                red(f'{label}: {error}')
+            found.extend(glslc_shaders(data, label))
+    return found
+
+
 FORGE, FORGE_DATA, ANVIL_CODE = b'scimitar\0', bytes.fromhex('33aafb5799fa0410'), b'GPUCODEONLY\0'
 ANVIL_FORGE = 'Anvil forge'
 
@@ -4622,19 +4700,42 @@ def ue_inline_shaders(d, label, out):
     if d.startswith(GLSLC_MAGIC) and glslc_layout(d, 0)[0] == len(d):
         out.extend(glslc_shaders(d, label, need=False, offsets=(0,)))
     def take(s, at, *, probe=False):
+        if s.startswith(b'LSLG') and s[4:6] in UE_RT_TAG:
+            modules = uepak.lslg_rt_records(s)
+            if modules is None:
+                if probe: return False
+                red(f'{label}: the shader record at {at:#x} has invalid LSLG ray module ranges')
+            items = []
+            for j, (ctl, code) in enumerate(modules):
+                where = f'{label}#UE{at:x}#RT{j}'
+                why = check(where, 'rt', ctl, code) if code else 'empty code area'
+                if why:
+                    if probe: return False
+                    red(f'{where}: {why}')
+                items.append((where, 'rt', bytes(ctl), bytes(code)))
+            out.extend(items)
+            return True
         rec = uepak.lslg(s)
-        if not rec:
-            if probe: return False
-            red(f'{label}: the shader record at {at:#x} is not an LSLG record of the known layout')
-        tag, ctl, code = rec; st = UE_TAG.get(tag)
-        if not st:
-            if probe: return False
-            red(f'{label}: the shader record at {at:#x} has stage tag {tag}')
+        if rec:
+            tag, ctl, code = rec; st = UE_TAG.get(tag)
+            if not st:
+                if probe: return False
+                red(f'{label}: the shader record at {at:#x} has stage tag {tag}')
+        else:
+            sage = uepak.sage_record(s) if s.startswith(b'LSLG') else None
+            if not sage:
+                if probe: return False
+                red(f'{label}: the shader record at {at:#x} is not an LSLG record of the known layout')
+            _, ctl, code = sage; st = nvn2_stage(ctl, code)
+            tag = s[4:6].decode('latin1')
+            if not st or UE_TAG.get(tag) != st:
+                if probe: return False
+                red(f'{label}: the shader record at {at:#x} has stage tag {tag} (control says {st})')
         why = check(label, st, ctl, code) if code else 'empty code area'
         if why:
             if probe: return False
             red(f'{label}: shader at {at:#x} ({st}): {why}')
-        out.append((f'{label}#UE{at:x}', st, ctl, code))
+        out.append((f'{label}#UE{at:x}', st, bytes(ctl), bytes(code)))
         return True
     view = memoryview(d)
     for m in ZLIB_HEAD.finditer(d):
@@ -6411,7 +6512,7 @@ def ktgl_databin_shaders(path, label):
 
 
 def scan_file_in(args):
-    import idcl, iga, kpka
+    import idcl, idtech_res, iga, kpka
     path, rel = args[:2]
     stem, ext = os.path.splitext(path)
     if ext.lower() == '.drp':
@@ -6589,6 +6690,11 @@ def scan_file_in(args):
         if args[2][1] is None:
             red(args[2][2])
         found = idcl_shaders(path, rel, args[2][1])
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == idtech_res.MAGIC:
+        if args[2][1] is None:
+            red(args[2][2])
+        found = idtech_res_shaders(path, rel, args[2][1])
         return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and args[2][0] == ANVIL_FORGE:   # files of a Ubisoft Anvil / Scimitar forge (forge_jobs)
         if args[2][1] is None: red(args[2][2])
@@ -6786,6 +6892,8 @@ def scan_file_in(args):
             d = head_d if len(head_d) >= struct.unpack_from('<I', d, 10)[0] else xnb_decompress(d)
         else:
             d = xnb_decompress(d)
+    if shaders := sead_prim_nvn1(d, '/' + rel):
+        return rel, uniq_keys(shaders), var_pairs(shaders), trees
     if (asset := unity_asset(d)) is not None:
         import unityfs
         try: pairs = unity_shaders(asset, '/' + rel, found, trees if not TREES else dict(TREES))
@@ -6956,10 +7064,11 @@ def plan_jobs(files, heads, romfs_v, main_v):
     liquid_files = {p[:-4] + ext for p, _, _ in liquid for ext in ('.idx', '.str', '.dat')}
     vc_work, vc_stores = vc_jobs(files, heads)
     idcl_files = [(p, r) for p, r in files if heads[p] == idcl.MAGIC]
-    files = [(p, r) for p, r in files if p not in vc_stores and p not in liquid_files and heads[p] != idcl.MAGIC]
+    res_jobs, res_archives = idtech_res_jobs(files, heads)
+    files = [(p, r) for p, r in files if p not in vc_stores and p not in liquid_files and p not in res_archives and heads[p] != idcl.MAGIC]
     def starting(*magics): return [(p, r) for p, r in files if heads[p][:4] in magics]
 
-    big = liquid + [j for p, r in files for j in (linkdata_jobs(p, r) or [])]   # Three Houses' 6.9 GB DATA1.bin: one job per range of entries, not one read of the whole file
+    big = liquid + res_jobs + [j for p, r in files for j in (linkdata_jobs(p, r) or [])]   # Three Houses' 6.9 GB DATA1.bin: one job per range of entries, not one read of the whole file
     halley, halley_paths = version_archive_jobs(((p, r) for p, r in files if heads[p] == HALLEY_PACK), romfs_v, main_v, HALLEY_PACK)
     big += halley
     if halley_paths:
