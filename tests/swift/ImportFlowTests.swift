@@ -327,10 +327,10 @@ print(json.dumps({'schema':1,'taskId':r['taskId'],'type':'result','state':'compl
         store.launch(g)
         try await waitUntil {store.processes.isEmpty}
         store.setGameLanguage(nil,for:g.id)
-        store.defaultGameLanguage = .japanese
+        store.defaultGameLanguageOverride = .japanese
         store.launch(g)
         try await waitUntil {store.processes.isEmpty}
-        XCTAssertEqual(operations(root).filter{$0["operation"] as? String == "launch"}.compactMap{$0["gameLanguage"] as? String},["zh-Hans","en-GB","ja"])
+        XCTAssertEqual(operations(root).filter{$0["operation"] as? String == "launch"}.compactMap{$0["gameLanguage"] as? String},[GameLanguage.systemDefault().rawValue,"en-GB","ja"])
         XCTAssertFalse(operations(root).contains{$0["operation"] as? String == "build"})
         XCTAssertEqual(store.language,.english)
         XCTAssertTrue(store.queue.isEmpty)
