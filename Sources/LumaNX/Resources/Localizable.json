@@ -4138,5 +4138,21 @@
   {
     "source": "传输",
     "en": "Transfer"
+  },
+  {
+    "source": "源文件",
+    "en": "Source files"
+  },
+  {
+    "source": "引擎",
+    "en": "Engine"
+  },
+  {
+    "source": "%d 个源文件",
+    "en": "%d source files"
+  },
+  {
+    "source": "跟随系统（{0}）",
+    "en": "Follow system ({0})"
   }
 ]

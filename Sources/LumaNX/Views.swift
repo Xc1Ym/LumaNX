@@ -208,23 +208,24 @@ struct GameDetail: View {
             }
             DisclosureGroup(isExpanded:$detailsExpanded) {
                 VStack(alignment:.leading,spacing:10) {
-                    HStack(alignment:.top,spacing:16) {
-                        GameDetailField(title:"Title ID",value:game.id,monospaced:true)
-                        if game.ready==true {GameDetailField(title:"当前运行版本",value:displayedVersion)}
+                    Grid(alignment:.leadingFirstTextBaseline,horizontalSpacing:12,verticalSpacing:8) {
+                        detailsRow("Title ID",game.id,monospaced:true)
+                        detailsRow("源文件",sourceSummary,help:sourceNames.joined(separator:"\n"))
+                        let engine = game.offlineEngineStatus
+                        let revisions = [engine?.builtRevision,engine?.updateRevision].compactMap { $0 }
+                        detailsRow("引擎",engine.map { "nxnative " + $0.revisionSummary } ?? "—",
+                                   help:revisions.joined(separator:" → "))
+                        if game.ready == true {
+                            detailsRow("当前运行版本",displayedVersion)
+                        }
                     }
                     if let engine = game.offlineEngineStatus {
-                        let fullRevisions = [engine.builtRevision,engine.updateRevision].compactMap { $0 }
-                        GameDetailField(title:"nxnative",value:engine.revisionSummary,monospaced:engine.builtRevision != nil)
-                            .help(fullRevisions.joined(separator:" → "))
                         if engine.change == .update, let highlight = engine.highlight {
                             Text(highlight).font(.caption).foregroundStyle(.secondary)
                         }
                         if let comparison = engine.comparisonURL {
                             Link(L("比较 nxnative 修订版本"), destination:comparison).font(.caption)
                         }
-                    }
-                    if game.sourcesOnNAS == true {
-                        Label(L("源文件位于 NAS"),systemImage:"externaldrive").font(.caption).foregroundStyle(.secondary)
                     }
                     if !(game.missing ?? []).isEmpty {
                         Label(L("准备条件未满足"),systemImage:"exclamationmark.triangle").font(.subheadline).foregroundStyle(.orange)
@@ -298,6 +299,28 @@ struct GameDetail: View {
             Button(L("确认清理"),role:.destructive){store.clean(game,kind:cleanKind)}
         } message:{Text(L("仅处理托管副本；原始文件、存档和上次成功的运行版本保留。其他游戏仍在引用的共享文件会保留。"))}
     }
+    private var sourceNames: [String] {
+        var seen = Set<String>()
+        return game.packages.compactMap { package in
+            let name = package.sourceFilename ?? URL(fileURLWithPath:package.path).lastPathComponent
+            return seen.insert(name).inserted && !name.isEmpty ? name : nil
+        }
+    }
+
+    private var sourceSummary: String {
+        if game.sourcesOnNAS == true { return L("源文件位于 NAS") }
+        guard let first = sourceNames.first else { return "—" }
+        return sourceNames.count == 1 ? first : String(format:L("%d 个源文件"),sourceNames.count)
+    }
+
+    private func detailsRow(_ title: String, _ value: String, monospaced: Bool = false, help: String = "") -> some View {
+        GridRow {
+            Text(L(title)).foregroundStyle(.secondary)
+            Text(value).font(monospaced ? .callout.monospaced() : .callout)
+                .textSelection(.enabled).help(help)
+        }.font(.callout)
+    }
+
     private var displayedVersion:String {
         if (game.ready==true || game.archived==true),let version=game.runtimeVersionLabel {return version}
         return game.display.isEmpty ? L("版本待识别") : game.display
@@ -415,17 +438,6 @@ struct GameDetail: View {
         .modifier(GameToolCardStyle())
     }
     private var toolDivider:some View {Divider().padding(.leading,44)}
-}
-private struct GameDetailField:View {
-    let title:String
-    let value:String
-    var monospaced=false
-    var body:some View {
-        VStack(alignment:.leading,spacing:4) {
-            Text(L(title)).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-            Text(value).font(monospaced ? .callout.monospaced().weight(.medium) : .callout.weight(.medium)).textSelection(.enabled)
-        }.frame(maxWidth:.infinity,alignment:.leading)
-    }
 }
 private struct GameToolCardStyle:ViewModifier {
     func body(content:Content)->some View {
@@ -966,15 +978,16 @@ struct GameLanguagePicker: View {
     private var selection: Binding<String> {
         Binding(get:{
             if let gameId { return store.gameLanguageOverride(for:gameId)?.rawValue ?? "" }
-            return store.defaultGameLanguage.rawValue
+            return store.defaultGameLanguageOverride?.rawValue ?? ""
         },set:{ value in
             if let gameId { store.setGameLanguage(GameLanguage(rawValue:value),for:gameId) }
-            else if let language=GameLanguage(rawValue:value) { store.defaultGameLanguage=language }
+            else { store.defaultGameLanguageOverride = GameLanguage(rawValue:value) }
         })
     }
     private var picker: some View {
         Picker(L(gameId == nil ? "默认游戏语言" : "启动语言"),selection:selection) {
             if gameId != nil { Text(L("跟随默认（\(store.defaultGameLanguage.name)）")).tag("") }
+            else { Text(L("跟随系统（\(GameLanguage.systemDefault().name)）")).tag("") }
             ForEach(GameLanguage.allCases) { language in Text(language.name).tag(language.rawValue) }
         }.pickerStyle(.menu).id("game-language-"+(gameId ?? "default")+"-"+Localization.language)
     }

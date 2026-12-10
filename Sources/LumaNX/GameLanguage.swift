@@ -9,6 +9,34 @@ enum GameLanguage: String, CaseIterable, Identifiable {
     case spanish = "es", spanishLatinAmerica = "es-419", dutch = "nl"
     case portuguese = "pt", portugueseBrazilian = "pt-BR", russian = "ru"
     case chineseChina = "zh-CN", chineseTaiwan = "zh-TW"
+    static func systemDefault(preferredLanguages: [String] = Locale.preferredLanguages) -> Self {
+        for identifier in preferredLanguages {
+            let locale = Locale.Language.Components(identifier:identifier)
+            let region = locale.region?.identifier
+            switch locale.languageCode?.identifier {
+            case "en":
+                return region == "GB" ? .englishUK : .englishUS
+            case "zh":
+                switch locale.script?.identifier {
+                case "Hans": return .simplifiedChinese
+                case "Hant": return .traditionalChinese
+                default: return ["HK", "MO", "TW"].contains(region ?? "") ? .traditionalChinese : .simplifiedChinese
+                }
+            case "fr" where region == "CA":
+                return .frenchCanadian
+            case "pt" where region == "BR":
+                return .portugueseBrazilian
+            case "es" where region == "419" || locale.region?.continent?.identifier == "019":
+                return .spanishLatinAmerica
+            case let code?:
+                if let language = Self(rawValue:code) { return language }
+            case nil:
+                break
+            }
+        }
+        return .englishUS
+    }
+
     var id: String { rawValue }
     var name: String {
         switch self {
