@@ -135,7 +135,7 @@ def scan_import(c):
             else:
                 packages = container_packages(inspect(c, path))
             entry['packages'] = [
-                {key: package.get(key) for key in ('type', 'version', 'display', 'titleId', 'name', 'standaloneBytes')}
+                {key: package.get(key) for key in ('baseId', 'type', 'version', 'display', 'titleId', 'name', 'standaloneBytes')}
                 for package in packages
             ]
         except (Failure, OSError) as error:

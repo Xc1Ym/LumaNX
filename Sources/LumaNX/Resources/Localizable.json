@@ -4138,5 +4138,13 @@
   {
     "source": "传输",
     "en": "Transfer"
+  },
+  {
+    "source": "版本 %@ 已在游戏库中。",
+    "en": "Version %@ is already in the library."
+  },
+  {
+    "source": "所选版本 %@ 早于已有版本 %@。",
+    "en": "Selected version %@ is older than existing version %@."
   }
 ]
