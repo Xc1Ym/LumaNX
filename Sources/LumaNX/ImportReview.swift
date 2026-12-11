@@ -39,6 +39,8 @@ struct ImportPreviewEntry: Decodable, Identifiable {
     let packages: [Package]
     let requirements: [String]?
     let allowsPackageSelection: Bool?
+    let allowsIndependentInstall: Bool?
+    let canCopySave: Bool?
     let metadataDeferred: Bool?
     let error: String?
 }
@@ -48,6 +50,7 @@ struct ImportReview: Identifiable {
     let libraryId: String
     let entries: [ImportPreviewEntry]
     var previousSelections: [String:[String]] = [:]
+    var previousIndependentNups: [String:Bool] = [:]
 }
 
 struct ImportReviewView: View {
@@ -55,12 +58,17 @@ struct ImportReviewView: View {
     let review: ImportReview
     @State private var selected: Set<String>
     @State private var prepare: Bool
+    @State private var independentByPath: [String:Bool]
     @State private var packagesByPath: [String:Set<String>]
 
     init(review: ImportReview, prepare: Bool) {
         self.review = review
         _selected = State(initialValue:Set(review.entries.filter { $0.error == nil }.map(\.path)))
         _prepare = State(initialValue:prepare)
+        _independentByPath = State(initialValue:Dictionary(uniqueKeysWithValues:review.entries.compactMap { entry in
+            guard entry.allowsIndependentInstall == true, let copy = review.previousIndependentNups[entry.path] else { return nil }
+            return (entry.path, copy && entry.canCopySave == true)
+        }))
         _packagesByPath = State(initialValue:Dictionary(uniqueKeysWithValues:review.entries
             .filter { $0.allowsPackageSelection == true }
             .map { entry in
@@ -134,6 +142,20 @@ struct ImportReviewView: View {
                     if let bytes = selectedSize(for:entry), entry.allowsPackageSelection == true {
                         Text(String(format:L("所选导入内容：%@"),sizeLabel(bytes))).fontWeight(.medium)
                     }
+                    if entry.allowsIndependentInstall == true {
+                        VStack(alignment:.leading,spacing:5) {
+                            Toggle(L("独立安装"),isOn:Binding(
+                                get:{ independentByPath[entry.path] != nil },
+                                set:{ independentByPath[entry.path] = $0 ? false : nil }
+                            ))
+                            if independentByPath[entry.path] != nil && entry.canCopySave == true {
+                                Toggle(L("从现有安装复制一次存档"),isOn:Binding(
+                                    get:{ independentByPath[entry.path] == true },
+                                    set:{ independentByPath[entry.path] = $0 }
+                                )).padding(.leading,20)
+                            }
+                        }.disabled(!selected.contains(entry.path) || entry.error != nil)
+                    }
                     if entry.metadataDeferred == true {
                         Text(L("此文件的详细内容将在导入时读取。"))
                     }
@@ -148,7 +170,8 @@ struct ImportReviewView: View {
                 Spacer()
                 Button(L("取消")) { store.importReview = nil }.keyboardShortcut(.cancelAction)
                 Button(L("导入所选内容")) {
-                    store.confirmImport(review,paths:selected,prepare:prepare,nupSelections:partialSelections)
+                    store.confirmImport(review,paths:selected,prepare:prepare,nupSelections:partialSelections,
+                                        independentNups:independentByPath.filter { selected.contains($0.key) })
                 }
                     .keyboardShortcut(.defaultAction)
                     .disabled(selected.isEmpty || invalidPackageSelection)

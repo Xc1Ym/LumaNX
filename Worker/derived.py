@@ -204,6 +204,6 @@ def validate_tables(cache,gp,chain):
         lib=library_view(cache,chain)
         stamp=dict(line.split('\t',1) for line in (lib/'inputs.tsv').read_text().splitlines() if '\t' in line and not line.startswith('#'))
         if stamp.get('game')!=gp.id or not stamp.get('inputs') or stamp['inputs']=='none': raise ValueError('inputs')
-        head=f"# chain b-{chain} inputs {stamp['inputs']} "
-        if not all(gp.table(t).read_text().startswith(head) for t in ('c1_full.tsv','cb_extent.tsv')): raise ValueError('tables')
+        head=f"# chain b-{chain} inputs {stamp['inputs']}"
+        if not all(gp.table(t).read_text().splitlines()[0].rstrip().startswith(head) for t in ('c1_full.tsv','cb_extent.tsv')): raise ValueError('tables')
     except (OSError,ValueError): raise Failure('版本配置与着色器产物不一致，请重新准备游戏。')

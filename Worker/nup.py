@@ -1,5 +1,5 @@
 """Keyless NUP imports using the bundled nxnative parser and image packer."""
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 import hashlib
 import os
@@ -204,12 +204,18 @@ def select_packages(c, parser, container, selection):
     return chosen
 
 
+def independent_id(title, sha):
+    # Keep a filesystem-safe library ID distinct from Nintendo's title ID.
+    return 'FF' + hashlib.sha256(f'{title}:{sha}'.encode('ascii')).hexdigest()[:14].upper()
+
+
 def import_game(c,path):
     c.begin('校验 NUP 游戏容器')
     sources=contained(c.library,c.library/'sources')
     selections = c.r.get('nupSelections', {})
     if not isinstance(selections, dict): raise Failure('无效的 NUP 内容选择。')
     selection = selections.get(str(path))
+    independent = c.r.get('independentNups', {}).get(str(path))
     with tempfile.TemporaryDirectory(prefix='.nup-',dir=sources) as directory:
         stage=Path(directory)/'source.nup'
         if selection is None:
@@ -227,10 +233,10 @@ def import_game(c,path):
                 raise Failure('复制期间源文件发生变化，请重新扫描。')
             size = stage.stat().st_size
             sha = digest(stage, c.progress)
-        return register(c,path,stage,sha,size)
+        return register(c,path,stage,sha,size,independent=independent)
 
 
-def register(c,path,stage,sha,size):
+def register(c,path,stage,sha,size,*,independent=None):
     from library import requirements
     import managed_sources
     c.begin('校验 NUP 游戏容器')
@@ -250,12 +256,34 @@ def register(c,path,stage,sha,size):
                 if re.fullmatch(r'[vV]?\d+\.\d+(?:\.\d+){0,2}', candidate.strip()):
                     display = candidate.strip()
         name=name or profile['name']
-    with c.lock():
-        cat=c.catalog();game=next((g for g in cat['games'] if g['id']==tid),None)
+    game_id = tid if independent is None else independent_id(tid,sha)
+    with ExitStack() as locks:
+        if independent is True: locks.enter_context(c.lock('execution'))
+        locks.enter_context(c.lock())
+        cat=c.catalog()
+        game=next((g for g in cat['games'] if g['id']==game_id),None)
+        save_stage = save_target = None
+        if independent is not None:
+            original = next((g for g in cat['games'] if g['id']==tid and not g.get('hidden')),None)
+            if not original or (game and (game.get('titleId') != tid or game.get('independentSource') != sha)):
+                raise Failure('无法为此 NUP 创建独立安装。请重新扫描。')
+            if independent and not game:
+                from recovery import copy_verified, game_root, inventory, space
+                source_save = game_root(c,'saves',tid)
+                save_target = game_root(c,'saves',game_id)
+                if save_target.exists():
+                    raise Failure('独立安装已有存档。')
+                expected = inventory(c,source_save)
+                space(c,save_target.parent,expected)
+                directory = locks.enter_context(tempfile.TemporaryDirectory(prefix='.copy-save-',dir=save_target.parent))
+                save_stage = Path(directory)/'save'
+                copy_verified(c,source_save,save_stage,expected)
+                if inventory(c,source_save)!=expected:
+                    raise Failure('备份期间存档发生变化，请退出游戏后重试。')
         if game and game['packages'] and game.get('sourceKind')!='nup':
             raise Failure('同一游戏不能混用 NUP 与其他来源，请先清理托管源文件。')
-        parent=contained(c.library,c.library/'sources'/tid);parent.mkdir(parents=True,exist_ok=True)
-        dest=contained(parent,parent/f'{tid}_{sha}.nup')
+        parent=contained(c.library,c.library/'sources'/game_id);parent.mkdir(parents=True,exist_ok=True)
+        dest=contained(parent,parent/f'{game_id}_{sha}.nup')
         nas_source=None
         for old in (game or {}).get('packages',[]):
             if old['sha256'] != sha or not old.get('nasSource'): continue
@@ -279,25 +307,32 @@ def register(c,path,stage,sha,size):
                         if package_key(package) not in replaced and (package.get('nasSource') or managed_sources.local_path(c,package).is_file())]
             packages = sorted(retained + packages, key=lambda p: (p['type'] == 'dlc', p['version'], p['titleId']))
             if not icon and retained:
-                cover_path = c.library / 'games' / tid / 'cover.jpg'
+                cover_path = c.library / 'games' / game_id / 'cover.jpg'
                 if cover_path.is_file(): icon = cover_path.read_bytes()
         newest = max((p for p in packages if p['type'] != 'dlc'), key=lambda p: p['version'])
         expanded = sum({p['path']: p.get('sourceExpandedSize', p['size']) for p in packages}.values())
         duplicate=bool(game and game['packages']==packages)
         if game is None:
-            game=dict(id=tid,packages=[]);cat['games'].append(game)
-        cover=c.library/'games'/tid/'cover.jpg'
+            game=dict(id=game_id,packages=[]);cat['games'].append(game)
+        cover=c.library/'games'/game_id/'cover.jpg'
         game.update(sourceKind='nup',name=name,packages=packages,hidden=False,display=newest['display'],
             compatibility=profile['compatibility'],cover=str(cover.relative_to(c.library)) if icon else '',sourceExpandedSize=expanded)
-        game['missing']=requirements(game,profile)
-        c.check();created=False
+        if independent is not None:
+            game.update(titleId=tid,independentSource=sha)
+        from derived import supported
+        game['missing']=requirements(game,profile,independent is not None and supported(c.engine))
+        c.check();created=False;save_created=False
         try:
             if not nas_source and not dest.exists(): stage.rename(dest);created=True
+            if save_stage is not None:
+                save_stage.rename(save_target)
+                save_created=True
             save_with_cover(c,cat,cover,icon)
         except BaseException:
             if created: dest.unlink(missing_ok=True)
+            if save_created: shutil.rmtree(save_target)
             raise
-    return dict(name=Path(path).name,duplicate=duplicate,id=tid)
+    return dict(name=Path(path).name,duplicate=duplicate,id=game_id)
 
 
 def extract(c,source,version,destination):

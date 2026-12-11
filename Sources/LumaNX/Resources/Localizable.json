@@ -4138,5 +4138,33 @@
   {
     "source": "传输",
     "en": "Transfer"
+  },
+  {
+    "source": "从现有安装复制一次存档",
+    "en": "Copy saves from the existing installation once"
+  },
+  {
+    "source": "独立安装",
+    "en": "Separate installation"
+  },
+  {
+    "source": "无效的独立安装选择。",
+    "en": "Invalid separate installation selection."
+  },
+  {
+    "source": "无法为此 NUP 创建独立安装。请重新扫描。",
+    "en": "Could not create a separate installation for this NUP. Scan it again."
+  },
+  {
+    "source": "独立安装已有存档。",
+    "en": "The separate installation already has saves."
+  },
+  {
+    "source": "请重新导入此独立安装的 NUP 源文件。",
+    "en": "Reimport the NUP source for this separate installation."
+  },
+  {
+    "source": "独立安装需要支持生成版本配置的引擎。",
+    "en": "Separate installations require an engine that can derive a game profile."
   }
 ]
