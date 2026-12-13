@@ -397,6 +397,31 @@ final class WorkerOutput: @unchecked Sendable {
             }
         }
     }
+    private var attemptedCovers: [String:Set<String>] = [:]
+
+    var downloadCovers: Bool {
+        get { preferences.downloadCovers == true }
+        set {
+            preferences.downloadCovers = newValue
+            savePreferences()
+            if newValue { attemptedCovers.removeAll(); fetchMissingCovers() }
+        }
+    }
+
+    private func fetchMissingCovers() {
+        guard downloadCovers, !preferences.library.isEmpty else { return }
+        let library = preferences.library
+        let ids = Set(games.filter { ($0.cover ?? "").isEmpty }.map(\.id))
+            .subtracting(attemptedCovers[library,default:[]])
+        guard !ids.isEmpty else { return }
+        attemptedCovers[library,default:[]].formUnion(ids)
+        worker("fetchCovers",extra:["ids":ids.sorted(),"enabled":true],visible:false) { result in
+            if self.preferences.library == library, let found = result["fetched"] as? [String], !found.isEmpty {
+                self.refresh()
+            }
+        }
+    }
+
     func refresh(completion: (() -> Void)? = nil) {
         guard !preferences.library.isEmpty else { return }
         let libraryId = preferences.libraryId
@@ -414,6 +439,7 @@ final class WorkerOutput: @unchecked Sendable {
                 self.tasks.sort { ($0.started ?? 0) > ($1.started ?? 0) }
             }
             if self.selectedGame == nil { self.selectedGame = self.games.first?.id }
+            self.fetchMissingCovers()
             completion?()
         }
     }

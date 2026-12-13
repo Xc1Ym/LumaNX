@@ -4222,5 +4222,13 @@
   {
     "source": "清理预览 · 未找到可释放空间",
     "en": "Cleanup preview · No reclaimable space found"
+  },
+  {
+    "source": "自动下载缺失的封面",
+    "en": "Automatically download missing covers"
+  },
+  {
+    "source": "从公开标题索引和 Nintendo CDN 获取缺失的封面。",
+    "en": "Fetch missing art from a public title index and Nintendo’s CDN."
   }
 ]
