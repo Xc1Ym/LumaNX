@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import CryptoKit
 import Darwin
 import Foundation
@@ -221,6 +222,13 @@ enum AppUpdateInstaller {
     private static let startupArgument = "--lumanx-update-startup"
     private static let startupReceipt = "startup-ready"
 
+    private static let logger = Logger(subsystem:"org.nsmac.launcher",category:"AppUpdateInstaller")
+
+    private static func rejected(_ check: String) -> AppUpdateError {
+        logger.error("Update verification failed: \(check, privacy: .public)")
+        return .invalidApp
+    }
+
     private static func run(_ tool: String, _ arguments: [String]) throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath:tool)
@@ -229,7 +237,11 @@ enum AppUpdateInstaller {
         process.standardError = FileHandle.nullDevice
         try process.run()
         process.waitUntilExit()
-        guard process.terminationStatus == 0 else { throw AppUpdateError.invalidApp }
+        guard process.terminationStatus == 0 else {
+            let name = URL(fileURLWithPath:tool).lastPathComponent
+            let operation = arguments.first.flatMap { $0.hasPrefix("-") ? " " + $0 : nil } ?? ""
+            throw rejected("\(name)\(operation) exited with status \(process.terminationStatus)")
+        }
     }
 
     static func stage(image: URL, release: AppUpdateRelease, destination: URL) throws -> URL {
@@ -254,15 +266,26 @@ enum AppUpdateInstaller {
         attached = true
         let mounted = mount.appendingPathComponent("LumaNX.app",isDirectory:true)
         let staged = work.appendingPathComponent("Previous.app",isDirectory:true)
-        guard mounted.path == mounted.resolvingSymlinksInPath().path else { throw AppUpdateError.invalidApp }
+        guard mounted.path == mounted.resolvingSymlinksInPath().path else { throw rejected("mounted application is a symbolic link") }
         try run("/usr/bin/ditto",[mounted.path,staged.path])
         let plistURL = staged.appendingPathComponent("Contents/Info.plist")
-        guard let info = try PropertyListSerialization.propertyList(from:Data(contentsOf:plistURL),format:nil) as? [String:Any],
-              info["CFBundleIdentifier"] as? String == "org.nsmac.launcher",
-              info["CFBundleShortVersionString"] as? String == release.version,
-              info["CFBundleExecutable"] as? String == "LumaNX" else { throw AppUpdateError.invalidApp }
+        let info: [String:Any]
+        do {
+            guard let dictionary = try PropertyListSerialization.propertyList(from:Data(contentsOf:plistURL),format:nil) as? [String:Any] else {
+                throw AppUpdateError.invalidApp
+            }
+            info = dictionary
+        } catch {
+            throw rejected("application Info.plist is missing or invalid")
+        }
+        let identity = [("CFBundleIdentifier", "org.nsmac.launcher"),
+                        ("CFBundleShortVersionString", release.version),
+                        ("CFBundleExecutable", "LumaNX")]
+        for (key, expected) in identity where info[key] as? String != expected {
+            throw rejected("unexpected \(key)")
+        }
         guard Bundle(url:staged)?.executableArchitectures?.contains(where: { $0.int32Value == CPU_TYPE_ARM64 }) == true else {
-            throw AppUpdateError.invalidApp
+            throw rejected("application executable does not support arm64")
         }
         try run("/usr/bin/codesign",["--verify","--deep","--strict",staged.path])
         try run("/usr/bin/hdiutil",["detach",mount.path])
