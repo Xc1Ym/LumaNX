@@ -208,7 +208,7 @@ class EngineSyncTests(unittest.TestCase):
                     input=source,text=True,capture_output=True)
                 self.assertEqual(result.returncode,0,result.stderr)
 
-    def metalfx_source(self, deferred=False, reactive=False, staged=False):
+    def metalfx_source(self, deferred=False, reactive=False, staged=False, suboutput=False):
         base='a.base' if deferred else 'c->base'
         indent='        ' if deferred else '    '
         assignments='\n'.join(f'{indent}    sc.{name} = (NSUInteger){base}[{kind}][{axis}];'
@@ -216,7 +216,8 @@ class EngineSyncTests(unittest.TestCase):
             for axis,name in enumerate([prefix+'X',prefix+'Y']))
         if reactive:
             assignments+=f'\n{indent}    if (bias) {{ sc.reactiveMaskContentOffsetX = (NSUInteger){base}[DLSS_BIAS][0]; sc.reactiveMaskContentOffsetY = (NSUInteger){base}[DLSS_BIAS][1]; }}'
-        assignments+='\n'+'\n'.join(f'{indent}    sc.{name} = (NSUInteger){base}[DLSS_OUTPUT][{axis}];'
+        output='stage_out ? 0 : ' if suboutput else ''
+        assignments+='\n'+'\n'.join(f'{indent}    sc.{name} = {output}(NSUInteger){base}[DLSS_OUTPUT][{axis}];'
             for axis,name in enumerate(['outputOffsetX','outputOffsetY']))
         path=self.source/'dm/gfx/nvn/nvn_mtl.m';path.parent.mkdir(parents=True,exist_ok=True)
         available='if (@available(macOS 27.0, iOS 27.0, *)) {'
@@ -229,6 +230,10 @@ class EngineSyncTests(unittest.TestCase):
                '        else u = sc.reactiveTextureUsage;\n#pragma clang diagnostic pop\n    }\n') if reactive else ''
         if staged:
             usage += usage.replace('MTLTextureUsage u;', 'MTLTextureUsage mask_usage = 0;').replace(' u =', ' mask_usage =')
+        if suboutput:
+            native = ('{\n    int native_subout = 0;\n    if (!g_dlss_no_native_subout) {\n'
+                      f'        {availability} native_subout = 1;\n    }}\n}}\n')
+            usage += '    int g_dlss_no_native_subout = 0, stage_out = 0;\n'+native*2
         if deferred:
             capture='    const struct C a = *c;\n'
             probe='    '+available+'} else '+warning
@@ -244,9 +249,10 @@ class EngineSyncTests(unittest.TestCase):
         self.check_metalfx_compilation(deferred=True,reactive=False)
         self.check_metalfx_compilation(deferred=True,reactive=True)
         self.check_metalfx_compilation(deferred=True,reactive=True,staged=True)
+        self.check_metalfx_compilation(deferred=True,reactive=True,staged=True,suboutput=True)
 
-    def check_metalfx_compilation(self, deferred, reactive, staged=False):
-        path=self.metalfx_source(deferred,reactive,staged);original=path.read_text();patch_sdk_compatibility(self.source)
+    def check_metalfx_compilation(self, deferred, reactive, staged=False, suboutput=False):
+        path=self.metalfx_source(deferred,reactive,staged,suboutput);original=path.read_text();patch_sdk_compatibility(self.source)
         guarded=path.read_text();patch_sdk_compatibility(self.source)
         self.assertEqual(path.read_text(),guarded)
         warning_base='a.base' if staged else 'c->base'
@@ -266,6 +272,10 @@ class EngineSyncTests(unittest.TestCase):
                     command=['xcrun','clang','-target',target,'-x','objective-c','-fblocks','-fsyntax-only','-']
                     result=subprocess.run(command,input=prefix+guarded+'}\n',text=True,capture_output=True)
                     self.assertEqual(result.returncode,0,result.stderr)
+                    if suboutput:
+                        preprocessed = subprocess.run(command[:-2]+['-E', '-P', '-'],
+                                                      input=prefix+guarded+'}\n', text=True, capture_output=True, check=True)
+                        self.assertEqual(preprocessed.stdout.count('native_subout = 1;'), 2 if sdk >= 270000 else 0)
                     if sdk<270000:
                         broken=subprocess.run(command,input=prefix+original+'}\n',text=True,capture_output=True)
                         self.assertNotEqual(broken.returncode,0)
