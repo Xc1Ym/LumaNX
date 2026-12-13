@@ -18,3 +18,8 @@ class CoverArtTests(unittest.TestCase):
         self.assertTrue(cover_art.allowed('https://img-eshop.cdn.nintendo.net/image.png'))
         self.assertFalse(cover_art.allowed('https://img-eshop.cdn.nintendo.net.example.net/image.png'))
         self.assertIsNone(cover_art.NoRedirect().redirect_request())
+
+    def test_independent_install_uses_the_original_title_for_cover_lookup(self):
+        game = {'id': 'FF0123456789ABCD', 'titleId': '010015100B514000'}
+        index = {'ids': {'010015100B514000': 'cover.png'}}
+        self.assertEqual(cover_art.find(index, game), 'cover.png')

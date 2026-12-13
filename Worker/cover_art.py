@@ -62,7 +62,7 @@ def allowed(url):
 
 
 def find(idx, game):
-    return idx.get('ids', {}).get(game['id'].upper())
+    return idx.get('ids', {}).get((game.get('titleId') or game['id']).upper())
 
 
 def sips(*args):

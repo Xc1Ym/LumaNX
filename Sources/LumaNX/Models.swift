@@ -83,6 +83,7 @@ struct Game: Codable, Identifiable {
     var archiveSize: Int64?
     var restoreSize: Int64?
     var sourceKind: String?
+    var titleId: String?
     var importedRetailVersion: (value: String, internalVersion: String, fromFilename: Bool, isUpdate: Bool)? {
         let candidates = packages.filter { $0.type == "update" || $0.type == "base" }
             .sorted { $0.version > $1.version }
@@ -121,6 +122,7 @@ struct TaskRecord: Codable, Identifiable {
     var conversion: ConversionJob?
     var importPaths: [String]?
     var nupSelections: [String:[String]]?
+    var independentNups: [String:Bool]?
     var archiveRoot: String?
     var includeManagedSources: Bool?
     var backupId: String?

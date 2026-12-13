@@ -188,11 +188,11 @@ def container_runner(c, g):
                     args[4]=Path(args[4]).with_suffix('')
             if str(args[2]) == '--aoc':
                 index=int(Path(args[4]).name)
-                title=int(g['id'],16)+0x1000+index
+                title=int(g.get('titleId',g['id']),16)+0x1000+index
                 package=max((p for p in g['packages'] if p['type']=='dlc' and int(p['titleId'],16)==title),key=lambda p:p['version'])
                 version=package['version']
             else:
-                title=int(g['id'],16)
+                title=int(g.get('titleId',g['id']),16)
                 match=re.fullmatch(r'v([0-9]+)(?:\.partial)?',Path(args[4]).name)
                 if not match: raise Failure('无法识别游戏元数据，请检查密钥、文件完整性和文件类型。')
                 version=int(match[1])
@@ -207,10 +207,14 @@ def prepare(c,g,target='macos'):
     from engine import inspect_source
     info=inspect_source(c)
     dynamic=info.get('derivedProfiles',False) and getattr(c,'r',{}).get('operation')!='migrate'
-    ps=profiles(c.engine); profile=ps.get(g['id']); missing=requirements(g,profile,dynamic)
+    title_id=g.get('titleId',g['id'])
+    from derived import supported
+    from library import preparation_strategy
+    if g.get('independentSource'):
+        dynamic = supported(c.engine)
+    ps=profiles(c.engine); profile=ps.get(title_id); missing=requirements(g,profile,dynamic)
     if missing: raise Failure('；'.join(missing))
-    from derived import plan
-    strategy=plan(g,profile,dynamic)
+    strategy=preparation_strategy(g,profile,dynamic)
     from incremental import Graph, engine_matches, legacy_keys, pipeline_version, workspace
     tc=tools(c,target); identity={'tools':tc,'sources':sorted(x['sha256'] for x in g['packages']),'game':g['id'],'target':target,'schema':3,'preparation':strategy,'pipeline':pipeline_version(target)}
     key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()[:24]
@@ -220,7 +224,7 @@ def prepare(c,g,target='macos'):
     from engine import prepared_tools
     source=prepared_tools(c)/'source'
     if not (repo/'.source-ready').is_file() or (repo/'.source-ready').read_text()!=tc['engineSource'] or not engine_matches(c,repo,source): refresh_engine(c,root,tc)
-    env=c.env(g['id'],root); env['MACOSX_DEPLOYMENT_TARGET']='26.0'; env['J']=str(min(os.cpu_count() or 4,8))
+    env=c.env(title_id,root); env['MACOSX_DEPLOYMENT_TARGET']='26.0'; env['J']=str(min(os.cpu_count() or 4,8))
     if target == 'ios':
         from ipa import environment
         env=environment(c,env)[0]
@@ -233,7 +237,7 @@ def prepare(c,g,target='macos'):
     atomic(root/'identity.json',identity)
     spec=importlib.util.spec_from_file_location('lumanx_upstream',repo/'scripts/build_ipa_from_nsp.py'); up=importlib.util.module_from_spec(spec); spec.loader.exec_module(up)
     sys.path.insert(0,str(repo/'dm/games')); import game
-    game.HERE=repo/'dm/games'; gp=game.load(g['id'])
+    game.HERE=repo/'dm/games'; gp=game.load(title_id)
     if dynamic and strategy['mode']=='registered' and strategy['version']!=gp.get('package'):
         from derived import select_registered
         gp=select_registered(gp,strategy['version'])
@@ -319,7 +323,8 @@ def release_version_fields(packages, internal_version, profile_display):
 
 
 def install(c,root,repo,gp,key,host,romfs,modules,shader,aoc=None,font=None):
-    dst=c.library/'games'/gp.id; releases=dst/'releases'; releases.mkdir(parents=True,exist_ok=True)
+    game_id=c.game()['id']
+    dst=c.library/'games'/game_id; releases=dst/'releases'; releases.mkdir(parents=True,exist_ok=True)
     stage=dst/'install.partial'; shutil.rmtree(stage,ignore_errors=True); stage.mkdir()
     def cp(src,name):
         if src and Path(src).exists(): clone_tree(src,stage/name,c.progress)
@@ -352,7 +357,8 @@ def install(c,root,repo,gp,key,host,romfs,modules,shader,aoc=None,font=None):
         if not fontpath: raise Failure('找不到本机系统字体。')
         clone(fontpath,stage/'font/standard.ttf')
         c.run([sys.executable,repo/'dm/tools/make_ext_font.py',stage/'font/nintendo_ext.ttf'],root/'logs/font.log',c.env(gp.id,root))
-    manifest={'schema':1,'gameId':gp.id,'engine':read(root/'identity.json',{}).get('tools',{}).get('engine','external'),'cacheKey':key,'sourceHashes':read(root/'identity.json',{}).get('sources',[]),'chain':chain,'graphics':gp.get('graphics','nvn'),'version':gp.builds()[gp.get('package')]['display'],'inputConfig':read(root/'identity.json',{}).get('tools',{}).get('inputConfig',False),'created':time.time(),'preparationMode':'derived' if own else 'registered','pipeline':read(root/'identity.json',{}).get('pipeline')}
+    manifest={'schema':1,'gameId':game_id,'engine':read(root/'identity.json',{}).get('tools',{}).get('engine','external'),'cacheKey':key,'sourceHashes':read(root/'identity.json',{}).get('sources',[]),'chain':chain,'graphics':gp.get('graphics','nvn'),'version':gp.builds()[gp.get('package')]['display'],'inputConfig':read(root/'identity.json',{}).get('tools',{}).get('inputConfig',False),'created':time.time(),'preparationMode':'derived' if own else 'registered','pipeline':read(root/'identity.json',{}).get('pipeline')}
+    if game_id != gp.id: manifest['titleId'] = gp.id
     manifest.update(release_version_fields(c.game()['packages'], gp.get('package'), manifest['version']))
     if revision := read(root/'identity.json',{}).get('offlineEngine'):
         manifest['offlineEngine'] = revision
@@ -371,7 +377,7 @@ def install(c,root,repo,gp,key,host,romfs,modules,shader,aoc=None,font=None):
     validate_runtime(stage,gp)
     if (dst/'current').exists():
         from recovery import snapshot
-        snapshot(c,gp.id,'beforeVersionChange',optional=True)
+        snapshot(c,game_id,'beforeVersionChange',optional=True)
     c.check()
     # A symlink switch is atomic; the old successful release remains intact on every failure.
     target=releases/(key+'-'+str(time.time_ns())); stage.rename(target)
@@ -410,7 +416,7 @@ def validate_runtime(path,gp=None):
         if m.get('preparationMode')=='derived':
             from types import SimpleNamespace
             from derived import validate_tables
-            validate_tables(path/'shaders',SimpleNamespace(id=m['gameId'],table=lambda name:path/'profile'/name),m['chain'])
+            validate_tables(path/'shaders',SimpleNamespace(id=m.get('titleId',m['gameId']),table=lambda name:path/'profile'/name),m['chain'])
         validate_library(path/'shaders',m['chain'])
 
 def build(c,target='macos'):
@@ -451,8 +457,9 @@ def build(c,target='macos'):
         # Tell them apart by parameter name and build the tail once.
         fields=list(signature(up.extract).parameters)
         modern=len(fields)>6 and fields[6]=='logs' and 'repo' in fields
-        extraction={} if modern else ({'app':int(g['id'],16)} if 'app' in fields else {})
-        tail=[logs,int(g['id'],16),repo] if modern else [None,logs,gp]
+        title=int(g.get('titleId',g['id']),16)
+        extraction={} if modern else ({'app':title} if 'app' in fields else {})
+        tail=[logs,title,repo] if modern else [None,logs,gp]
         for index,ver in enumerate(versions):
             update=next((x for x in g['packages'] if x['type']=='update' and f"v{x['version']}"==ver),None)
             upd=source_paths[update['path']] if update else None
@@ -668,7 +675,7 @@ def launch(c):
             from input_config import validate
             validate(config); cfg=c.private/'runtime-input'/f'{g["id"]}.json'; atomic(cfg,config)
         else: cfg=None
-        env=c.env(g['id'],temp); env.update(DM_WINDOW='1',DM_AUDIO='1',DM_LANG=language,DM_ROMFS=str(runtime/'romfs'),DM_SAVE=str(save),DM_TEMP=str(temp),DM_AOC_DIR=str(runtime/'aoc'),DM_FONT_DIR=str(runtime/'font'),DM_MSL_DIR=str(runtime/'shaders'),DM_NVN_SHMAP=str(runtime/'profile/shader_map.tsv'),DM_PSO_USER=str(pso))
+        env=c.env(g.get('titleId',g['id']),temp); env.update(DM_WINDOW='1',DM_AUDIO='1',DM_LANG=language,DM_ROMFS=str(runtime/'romfs'),DM_SAVE=str(save),DM_TEMP=str(temp),DM_AOC_DIR=str(runtime/'aoc'),DM_FONT_DIR=str(runtime/'font'),DM_MSL_DIR=str(runtime/'shaders'),DM_NVN_SHMAP=str(runtime/'profile/shader_map.tsv'),DM_PSO_USER=str(pso))
         if (runtime/'romfs.img').is_file(): env['DM_ROMFS']=str(runtime/'romfs.img')
         env['DM_ASSET_ZSTD_LIBRARY']=str(c.runtime/'lib/libzstd.1.dylib')
         if cfg: env['DM_INPUT_CONFIG']=str(cfg)

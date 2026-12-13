@@ -106,6 +106,7 @@ class Context:
         if request['operation'] == 'import':
             self.job['importPaths'] = request.get('paths')
             self.job['nupSelections'] = request.get('nupSelections')
+            self.job['independentNups'] = request.get('independentNups')
         for field in ('ended','message','done','total','elapsed','diagnostics'): self.job.pop(field,None)
         atomic(self.jobpath, self.job)
         self.resource = Path(request.get('resources', Path(__file__).resolve().parents[1])).resolve()
