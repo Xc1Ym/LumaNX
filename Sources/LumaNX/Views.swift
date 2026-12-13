@@ -302,8 +302,9 @@ struct GameDetail: View {
     private var sourceNames: [String] {
         var seen = Set<String>()
         return game.packages.compactMap { package in
-            let name = package.sourceFilename ?? URL(fileURLWithPath:package.path).lastPathComponent
-            return seen.insert(name).inserted && !name.isEmpty ? name : nil
+            guard !package.path.isEmpty, seen.insert(package.path).inserted else { return nil }
+            if let name = package.sourceFilename, !name.isEmpty { return name }
+            return URL(fileURLWithPath:package.path).lastPathComponent
         }
     }
 
