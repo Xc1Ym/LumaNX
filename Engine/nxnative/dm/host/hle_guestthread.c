@@ -10,15 +10,32 @@ typedef int (*create_fn)(void *tt, void (*fn)(void *), void *arg, void *stack, s
 typedef void (*tt_fn)(void *tt);
 static void *need(const char *n) { void *p = guest_sym(n); if (!p) die("host guest thread: missing symbol %s", n); return p; }
 // an entry shim: first register the thread as host-created (hle_thread.c dm_yield_to_core_peers does not wait for them), then run fn
-typedef struct { void (*fn)(void *); void *arg; } spawn_arg;
-typedef struct { _Alignas(16) uint8_t tt[0x200]; void *stack_alloc; } host_thread;
+typedef struct { void (*fn)(void *); void *arg; int prio; } spawn_arg;
+typedef struct { _Alignas(16) uint8_t tt[0x200]; void *stack_alloc; pthread_t host_pt; int is_host_pt; } host_thread;
 void dm_thread_mark_host(void);
+void dm_thread_register_host(int prio);
 static void spawn_tramp(void *p) { spawn_arg a = *(spawn_arg *)p; free(p); dm_thread_mark_host(); a.fn(a.arg); }
+static void *host_pt_tramp(void *p) {
+    spawn_arg a = *(spawn_arg *)p; free(p);
+    if (g_is_arm32) {
+        dm_thread_register_host(a.prio);
+        uint32_t stk = arm32_alloc_aux(64 << 10, 16);
+        arm32_thread_init(stk + (64 << 10));
+    }
+    a.fn(a.arg);
+    return NULL;
+}
 void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stack_size) {
-    spawn_arg *sa = malloc(sizeof *sa); if (!sa) die("host guest thread: allocation failed"); sa->fn = fn; sa->arg = arg; fn = spawn_tramp; arg = sa;
-    stack_size = (stack_size + 0xfff) & ~(size_t)0xfff;
+    spawn_arg *sa = malloc(sizeof *sa); if (!sa) die("host guest thread: allocation failed"); sa->fn = fn; sa->arg = arg; sa->prio = prio;
     host_thread *t = calloc(1, sizeof *t);                       // ThreadType is first, 0x1c0 bytes with headroom
     if (!t) die("host guest thread: allocation failed");
+    if (g_is_arm32) {
+        t->is_host_pt = 1;
+        if (pthread_create(&t->host_pt, NULL, host_pt_tramp, sa) != 0) die("host guest thread: pthread_create failed");
+        return t;
+    }
+    fn = spawn_tramp; arg = sa;
+    stack_size = (stack_size + 0xfff) & ~(size_t)0xfff;
     // CreateThread borrows this range through MapMemory. Host malloc has no
     // guest backing/state (the audio worker failed here in Tears of the Kingdom).
     // Use SDK malloc, retaining the raw pointer until DestroyThread copies back.
@@ -31,9 +48,10 @@ void *dm_guest_thread_spawn(void (*fn)(void *), void *arg, int prio, size_t stac
     return t;
 }
 void dm_guest_thread_join(void *tt) {
+    host_thread *t = tt;
+    if (t->is_host_pt) { pthread_join(t->host_pt, NULL); free(t); return; }
     ((tt_fn)need("_ZN2nn2os10WaitThreadEPNS0_10ThreadTypeE"))(tt);
     ((tt_fn)need("_ZN2nn2os13DestroyThreadEPNS0_10ThreadTypeE"))(tt);
-    host_thread *t = tt;
     ((void (*)(void *))need("free"))(t->stack_alloc);
     free(t);
 }

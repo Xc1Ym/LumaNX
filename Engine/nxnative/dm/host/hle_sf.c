@@ -35,7 +35,7 @@ static const struct { const char *name; sf_answer answer; } sf_served[] = {
     // (0xe15, main+0x37080). Offline stand-in: acknowledge and discard events; no queue is retained for Nintendo's later upload (services.md, "Mission events through mnpp:app")
     {"mnpp:app", NULL},
 };
-// The services other files serve (SF_SERVICE, hle.h): audren:u (hle_audren_sv.c), irs (hle_irs.c), hid (hle_hid_sv.c)
+// The services other files serve (SF_SERVICE, hle.h): audren:u (hle_audren_sv.c), irs (hle_irs.c), hid (hle_hid_sv.c), bt and btm:u (hle_bt_sv.c)
 static const sf_service_ent *sf_registered(unsigned long *n) {
     unsigned long sz = 0; const sf_service_ent *e = (const sf_service_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swsf", &sz);
     *n = e ? sz / sizeof *e : 0; return e;
@@ -164,9 +164,16 @@ HLE_FORCE("_ZN2nn2sf4hipc6client18DuplicateSessionExEPNS_3svc6HandleES4_j", "con
 // A request on a host session. The message (Atmosphère / libnx): HIPC header {u16 type, X / A / B / W descriptor counts; data word count, special header flag}, the special header (process ID,
 // copied and moved handles) and the descriptors, then the data words, whose CMIF part starts 16-byte aligned to the buffer. X descriptors are 2 words {index:6, address 36..41:6, address
 // 32..35:4, size:16; address low}, A / B / W 3 words {size low; address low; mode:2, address 36..57:22, size 32..35:4, address 32..35:4}
-static uint64_t sf_desc_addr(uint32_t lo, uint32_t mid4, uint32_t hi) { return lo | (uint64_t)mid4 << 32 | (uint64_t)hi << 36; }
+static uint64_t sf_desc_addr(uint32_t lo, uint32_t mid4, uint32_t hi) {
+    uint64_t a = lo | (uint64_t)mid4 << 32 | (uint64_t)hi << 36;
+    return (g_is_arm32 && a) ? (uint64_t)(uintptr_t)arm32_ptr((uint32_t)a) : a;
+}
+Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size);
 HLE_FORCE("_ZN2nn2sf4hipc15SendSyncRequestENS_3svc6HandleEPvm", "send a request on a session (svcSendSyncRequest) → answered by the host for its sessions", Result, h_sf_Send,
           uint32_t h, uint32_t *m, uint64_t size) {
+    return sf_send_sync_request(h, m, size);
+}
+Result sf_send_sync_request(uint32_t h, uint32_t *m, uint64_t size) {
     pthread_mutex_lock(&g_sf_mu);
     int i = sf_slot_locked(h);
     if (i < 0 || size < 0x40) {

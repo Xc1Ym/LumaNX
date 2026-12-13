@@ -43,7 +43,7 @@
 #        uepak.py job <RomFS> <main NSO> <work dir> [<Mac host> <rewritten modules>]   the shader code archives of every pak, and an Oodle job of their Oodle-compressed shaders (LZ4 ones
 #                                                                       decoded at once); IoStore shader libraries (UE 5.6) decoded at once through the game's Oodle in the host (OodleHost)
 #        uepak.py finish <work dir> <out dir>                           after the host has run the job: the archives with every shader decoded
-import json, os, re, struct, sys
+import json, os, posixpath, re, struct, sys
 from typing import cast
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
@@ -123,7 +123,7 @@ class OodleHost:
         try:
             self.p.stdin.write(struct.pack('<QQ', len(comp), n)); self.p.stdin.write(comp); self.p.stdin.flush()
             got = struct.unpack('<Q', self.p.stdout.read(8))[0]
-        except (BrokenPipeError, struct.error): got = None
+        except (OSError, struct.error): got = None   # a host that has exited: BrokenPipeError on macOS, OSError EINVAL on Windows
         if got != n:
             self.err.seek(0)
             raise ValueError(f'the game\'s Oodle in the Mac host failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + self.err.read().decode(errors='replace')[-3000:])
@@ -131,7 +131,8 @@ class OodleHost:
         return self.p.stdout.read(n)
     def close(self):
         if self.p.poll() is None:
-            self.p.stdin.close()
+            try: self.p.stdin.close()
+            except OSError: pass
             try: self.p.wait(10)
             except Exception: self.p.kill()
 
@@ -623,7 +624,7 @@ class Toc:
             if sib != none: todo.append((sib, at))
             if child != none: todo.append((child, here))
             while f != none: nm, f, chunk = files[f]; out[chunk] = here + strs[nm]
-        return {c: re.sub(r'^(\.\./)+', '', os.path.normpath(mount + v)) for c, v in out.items()}
+        return {c: re.sub(r'^(\.\./)+', '', posixpath.normpath(mount + v)) for c, v in out.items()}   # / on every host so ../ strips and labels match profile shader_groups
     def ucas(self, part):
         if part not in self.files: self.files[part] = open(self.path[:-5] + ('.ucas' if not part else f'_s{part}.ucas'), 'rb')
         return self.files[part]
@@ -934,15 +935,17 @@ def lslg_rt_records(s):
     return records
 
 def raw_record(s):
-    """A decoded Switch shader in the untagged layout (Godzilla's Unreal 4.27 IoStore libraries). Code and control use the same length fields as LSLG, with 0x880 control bytes before the tail.
-    The stage comes from the archive's frequency. → (control section, code area), or None without a unique valid layout."""
+    """A decoded Switch shader in the untagged layout (Godzilla's Unreal 4.27 and UE 5.5/5.6 IoStore libraries). Code and control use the same length fields as LSLG, with the control section's own +0x20 length
+    (0x880, or larger when NV assembly text follows +0x878) matching its record length before the tail. The stage comes from the archive's frequency. → (control section, code area), or None without a unique valid layout."""
     if s[:4] == b'LSLG': return None
     found = None
     for marker in re.finditer(CTL_MAGIC, s):
         k = marker.start()
         if s[k:k + 8] == CTL_NVN2: continue
-        sections = _maxwell_sections(s, k, control_size=0x880)
+        sections = _maxwell_sections(s, k)
         if sections is None: continue
+        ctl = sections[0]
+        if len(ctl) < 0x880 or struct.unpack_from('<I', ctl, 0x20)[0] != len(ctl): continue
         if found is not None: return None
         found = sections
     return found

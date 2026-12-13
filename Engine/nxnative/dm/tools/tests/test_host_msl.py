@@ -187,7 +187,7 @@ class HostMSL(unittest.TestCase):
                 builds.append(cmd)
                 built = self.root / f'dm/host/gen/{GAME}/dmhost'; built.parent.mkdir(parents=True, exist_ok=True); built.write_bytes(b'host executable')
             else:
-                self.assertIn('host_msl', cmd)
+                self.assertIn('host_headers', cmd)
                 p = real_run(['make', '-s', f'GAME={GAME}', 'host_msl'], cwd=cwd, env=env, capture_output=True, text=True)
                 self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
 

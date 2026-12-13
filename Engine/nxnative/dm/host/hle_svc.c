@@ -501,8 +501,47 @@ static uint8_t *reserve_guest_as(size_t stack_offset, size_t base_stack, size_t 
     return mmap(NULL, stack_offset + base_stack + base_alias + padding, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
 }
 
+#if !TARGET_OS_IPHONE
+// mem_39bit: a game that keeps tags at bit 39 and above of its pointers (CryEngine's lock-free lists in Crysis 1-3 Remastered keep `pointer & 0x7fffffffff`
+// beside a counter) cuts every address past 2^39. The console's 64 GB alias region cannot fit below 2^39 on macOS 27, so the block takes the largest alias
+// region of `want`, 32, 16, 8, 4, 2 GB and `floor` (bounded by [floor, want]) that fits below 2^39. XNU's non-fixed mmap with a 4 GB hint returns the lowest
+// free range at or above 4 GB, so one probe per candidate size suffices: if the lowest range ends past 2^39, no higher range can fit below it.
+// Returns MAP_FAILED when none fits: the caller then reserves as usual and logs a red line.
+static uint8_t *reserve_below_2_39(size_t front, size_t padding, size_t want, size_t floor, size_t *alias_out) {
+    const uint64_t top = UINT64_C(1) << 39, lo_hint = UINT64_C(4) << 30;
+    size_t sizes[] = {want, (size_t)32 << 30, (size_t)16 << 30, (size_t)8 << 30, (size_t)4 << 30, (size_t)2 << 30, floor};
+    size_t tried = 0;
+    for (size_t k = 0; k < sizeof sizes / sizeof *sizes; k++) {
+        size_t a = sizes[k];
+        if (a > want || a < floor || (tried && a >= tried)) continue;
+        tried = a;
+        if (front > SIZE_MAX - a || padding > SIZE_MAX - (front + a)) continue;
+        size_t total = front + a + padding;
+        if ((uint64_t)total > top - lo_hint) continue;
+        uint8_t *p = mmap((void *)(uintptr_t)lo_hint, total, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) continue;
+        if ((uint64_t)(uintptr_t)p <= top - (uint64_t)total) { *alias_out = a; return p; }
+        munmap(p, total);
+    }
+    return MAP_FAILED;
+}
+#endif
+
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
+    if (g_is_arm32) {
+        g_as = g_guest32_base;
+        g_reserve = 0x100000000ULL;
+        g_stack = g_as + ARM32_STACK_START; g_stack_cap = ARM32_STACK_SIZE;
+        g_alias = g_as + ARM32_ALIAS_START; g_alias_cap = ARM32_ALIAS_SIZE;
+        g_heap  = g_as + ARM32_HEAP_START;  g_heap_cap  = ARM32_HEAP_SIZE;
+        if (!(g_alias_bits = calloc((g_alias_cap >> 18) + 1, sizeof *g_alias_bits))) die("alias region page bitmap calloc");
+        if (!(g_alias_exposed = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_exposed))) die("alias exposure bitmap calloc");
+        if (!(g_alias_rel = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_rel)) || !(g_alias_aged = calloc(g_alias_cap / pg / 64 + 1, sizeof *g_alias_aged))) die("alias release bitmap calloc");
+        LOG("guest32 AS %p +4GiB  heap +%#x (+%#x) alias +%#x (+%#x) stack +%#x (+%#x)",
+            g_as, ARM32_HEAP_START, ARM32_HEAP_SIZE, ARM32_ALIAS_START, ARM32_ALIAS_SIZE, ARM32_STACK_START, ARM32_STACK_SIZE);
+        return;
+    }
     size_t alignment = DM_GAME_MEM_ALIAS_ALIGN;
     if (RESERVE < 0x10000000 || DM_GAME_MEM_ALIAS > RESERVE - 0x10000000 ||
         DM_GAME_MEM_STACK > RESERVE - 0x10000000 - DM_GAME_MEM_ALIAS ||
@@ -523,7 +562,18 @@ static void mem_init_once(void) {
 #else
     int expand_stack = 0, expand_alias = 0;
 #endif
-    g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
+    g_as = MAP_FAILED;
+    int below_39 = 0;
+#if !TARGET_OS_IPHONE
+    if (DM_GAME_MEM_39BIT) {
+        const char *as = getenv("DM_ALIAS_SIZE");
+        size_t floor = (as && *as) ? base_alias : (DM_GAME_MEM_ALIAS < base_alias ? DM_GAME_MEM_ALIAS : base_alias);
+        g_as = reserve_below_2_39(stack_offset + base_stack, padding, base_alias, floor, &alias);
+        if (g_as == MAP_FAILED) LOG("[RED] [mem] mem_39bit: no room below 2^39 for the heap, stacks and a %.2f GB alias region; the block may cross 2^39, where the game cuts its pointers", floor / 1073741824.0);
+        else below_39 = 1, LOG("[mem] mem_39bit: the heap, stacks and a %.2f GB alias region (of %.2f GB) stay below 2^39, which the game's pointers need", alias / 1073741824.0, base_alias / 1073741824.0);
+    }
+#endif
+    if (g_as == MAP_FAILED) g_as = reserve_guest_as(stack_offset, base_stack, base_alias, padding, expand_stack, expand_alias, &stack, &alias);
     size_t alias_offset = stack_offset + stack;
     g_reserve = alias_offset + alias;
     if (g_as == MAP_FAILED) {
@@ -568,7 +618,7 @@ static void mem_init_once(void) {
         g_as, (unsigned long long)g_reserve, g_heap, (unsigned long long)g_heap_cap,
         g_alias, (unsigned long long)g_alias_cap, g_alias_cap / 1073741824.0,
         g_stack, (unsigned long long)g_stack_cap, g_stack_cap / 1073741824.0);
-    if (alias != base_alias)
+    if (alias != base_alias && !below_39)
         LOG("[mem] iOS alias region expanded %.2f GB -> %.2f GB (block %.2f GB; DM_ALIAS_SIZE overrides)",
             base_alias / 1073741824.0, alias / 1073741824.0, g_reserve / 1073741824.0);
     if (stack != base_stack)
@@ -632,7 +682,6 @@ static uint8_t g_seen[256];
 #define MAX_MAP 4096
 static struct { uint64_t base, size, src; uint32_t state; } g_map[MAX_MAP];
 enum { SHARED_MEMORY_STATE = 6, PROCESS_MEMORY_STATE = 0xF };   // ProcessMemory: an exlaunch plugin's view of module code (MapProcessMemory, hle_exl.c), which does not lock its source
-static unsigned g_shared_maps;   // under g_map_lock
 static int g_nmap;
 static hle_transfer_mapping *g_transfer_mappings;   // in-place service mappings, under g_map_lock
 static pthread_mutex_t g_map_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1603,42 +1652,33 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         }
         regs[0] = 0; regs[1] = 0; return 0;
     }
-    case 0x13: case 0x14: {  // MapSharedMemory / UnmapSharedMemory: immutable service data, in free alias pages
+    case 0x13: case 0x14: {  // MapSharedMemory / UnmapSharedMemory: immutable service data in free ASLR pages
         const hle_readonly_shmem *memory = hle_get_readonly_shmem((uint32_t)regs[0]);
         uintptr_t addr = regs[1]; size_t size = regs[2], pg = (size_t)getpagesize();
+        if (g_flag.svc) LOG("%s handle %#x at %#lx +%#zx", num == 0x13 ? "MapSharedMemory" : "UnmapSharedMemory", (uint32_t)regs[0], (unsigned long)addr, size);
         if (!memory) { regs[0] = 0xe401u; return 0; }
         if (addr & (pg - 1)) { regs[0] = 0xcc01u; return 0; }
         if (size != memory->size || !size || (size & (pg - 1))) { regs[0] = 0xca01u; return 0; }
         if (num == 0x13 && regs[3] != 1) { regs[0] = 0xd801u; return 0; }
-        if (!memory_contains((uintptr_t)g_alias, g_alias_cap, addr, size)) { regs[0] = 0xdc01u; return 0; }
+        // Horizon's Shared state uses the ASLR region and excludes the heap and physical-memory alias regions.
+        // Free pages in the stack region are also eligible. Occupied stacks are already in g_map.
+        if (!memory_contains((uintptr_t)g_as, g_heap - g_as, addr, size) &&
+            !memory_contains((uintptr_t)g_stack, g_stack_cap, addr, size)) { regs[0] = 0xdc01u; return 0; }
         pthread_mutex_lock(&g_map_lock);
         int k = map_find(addr, size);
         uint32_t result = 0xd401u;
-        if (num == 0x13 && !k && g_nmap < MAX_MAP && alias_unmapped(addr - (uintptr_t)g_alias, size) == (int64_t)(size / 4096)) {
+        if (num == 0x13 && !k && g_nmap < MAX_MAP) {
             void *dst = (void *)addr;
             if (mprotect(dst, size, PROT_READ | PROT_WRITE)) die("MapSharedMemory writable mapping: errno=%d", errno);
             dm_guest_write_prepare(dst, size);
             memcpy(dst, memory->bytes, size);
             if (mprotect(dst, size, PROT_READ)) die("MapSharedMemory read-only protection: errno=%d", errno);
-            if (g_gf_n) {
-                size_t first = (addr - (uintptr_t)g_alias) / pg;
-                for (size_t i = first; i < first + size / pg; ++i) {
-                    uint64_t bit = UINT64_C(1) << (i & 63);
-                    g_alias_rel[i >> 6] &= ~bit;
-                    g_alias_aged[i >> 6] &= ~bit;
-                }
-            }
             map_add(addr, size, (uintptr_t)memory, SHARED_MEMORY_STATE);
-            ++g_shared_maps;
             result = 0;
         } else if (num == 0x14 && k && g_map[k-1].state == SHARED_MEMORY_STATE && g_map[k-1].base == addr &&
                    g_map[k-1].size == size && g_map[k-1].src == (uintptr_t)memory) {
-            if (!guest_release(addr, addr + size, 1)) {
-                size_t first = (addr - (uintptr_t)g_alias) / pg;
-                for (size_t i = first; i < first + size / pg; ++i) g_alias_exposed[i >> 6] |= UINT64_C(1) << (i & 63);
-            }
+            (void)guest_release(addr, addr + size, 0);
             map_del(k - 1);
-            --g_shared_maps;
             result = 0;
         }
         pthread_mutex_unlock(&g_map_lock);
@@ -1651,7 +1691,6 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
             LOG("SVC %#x outside the alias region %p+%#zx", num, (void *)a, size); regs[0] = 0xD401; return 0;
         }
         pthread_mutex_lock(&g_map_lock);
-        if (g_shared_maps && map_find(a, size)) { pthread_mutex_unlock(&g_map_lock); regs[0] = 0xd401u; return 0; }
         // The SDK extends committed windows across borrowed stack sources
         // (Raging Loop, StandardAllocator). Recommit preserves every live byte;
         // only decommit can invalidate backing required for eventual copyback.
@@ -1768,7 +1807,11 @@ uint64_t svc_dispatch(int num, uint64_t *regs, uint64_t orig_addr) {
         // 96 threads (pm_spec.cpp BaseApplicationThreads; a boost raises it to 256). Monster Train 2's Unity 2022.3 player creates a thread only when this is at least 1: the 0 it got here
         // left its main thread waiting at boot for a thread it never created (main+0x3e1ac4)
         case I_FreeThreadCount: { int thr_limit_used(void); int u = thr_limit_used(); v = u < 96 ? 96 - u : 0; break; }
-        case I_UserExcAddr: { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; break; }   // user exception context area: newer SDKs' SetDyingMessageRegion writes to +0x1c0 (0 would write through a null pointer)
+        case I_UserExcAddr: {
+            if (g_is_arm32) { static uint32_t exc32; if (!exc32) exc32 = arm32_alloc_aux(0x1000, 0x1000); v = (uint64_t)(uintptr_t)arm32_ptr(exc32); }
+            else { static _Alignas(0x1000) uint8_t ctx[0x1000]; v = (uint64_t)ctx; }
+            break;
+        }
         // The kernel's page size (Switch 2 SDKs): nn::ro::ProtectRelro takes it as the alignment of the RELRO bounds (value − 1 as a mask, 0 aborts), the VammManager maps that much up front.
         // Horizon's pages are 4 KB, the alignment of every module's segments (Donkey Kong Bananza)
         case I_PageSize: v = 0x1000; break;

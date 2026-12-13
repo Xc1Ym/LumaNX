@@ -96,6 +96,8 @@ DEFAULT_SOON = 'a default for every game after `regress.py check` on the games'
 SWITCH_BINDING = [
     ('mem_alias_align', '', {'what': "guest alias base alignment", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "the game's own allocator chooses windows by the base address's low bits; the host honors the profile's alignment without an offset patch"}),
+    ('mem_39bit', '', {'what': "guest block kept below 2^39 on Mac", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
+     'why': "the game tags pointer bits 39 and above (`pointer & 0x7fffffffff`); macOS 27's VM layout cannot fit a 64 GB alias region below 2^39, so affected profiles opt into the largest alias region that fits there"}),
     ('draw_barriers', '', {'what': 'draw passes ordered by the game\'s own barriers', 'now': 'game', 'goal': 'host', 'purpose': 'frame rate', 'why': f'what NVN specifies: {DEFAULT_SOON}'}),
     ('mem_map_limit', '', {'what': 'MapPhysicalMemory limited to the application pool', 'now': 'game', 'goal': 'host', 'purpose': 'memory',
      'why': "Horizon's limit; off by default because Ace Attorney Investigations Collection maps a little more than its profile's 1 GB pool, which is the thing to fix"}),
@@ -120,6 +122,8 @@ SWITCH_BINDING = [
      'why': 'the profile selects the swap interval and adaptive tick ceiling by engine console variable name across builds'}),
     ('game_args', '-SwitchVirtualAddressSpaceSize=', {'what': "Unreal's engine address space", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': 'the profile uses the Unreal startup option to leave room for later reservations measured for this game in the smaller alias layout'}),
+    ('game_args', '--nn_thread_pool_max_size=', {'what': "W4 Games' Godot thread-pool limit", 'now': 'game', 'goal': 'game', 'purpose': 'memory',
+     'why': 'the engine option limits the number of large worker stacks so the game has room in its allocator'}),
     ('stdalloc_cap', '', {'what': "StandardAllocator's address space", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "what the regions after it need, measured by the NSP script's region check, or 1 GB from its heap check; the host's cap is the default"}),
     ('shader_key_skip', '', {'what': 'control-section bytes left out of shader keys', 'now': 'game', 'goal': 'game', 'purpose': 'shaders',

@@ -268,16 +268,35 @@ int main(void) { @autoreleasepool {
             void *mb1 = NULL; uint64_t mo1 = 0, g1 = 0;
             CHECK("bounded len=1 stays on the cached chunk and does not promote",
                   mtl_gpu_addr(a_chk, 1, &mb1, &mo1, &g1) && (__bridge id<MTLBuffer>)mb1 == c1 && !g_big[big_of(at)].full);
-            // Empty size=0 UBO/SSBO bindings with a non-zero address inside the chunked pool must bind zero/dummy without promoting.
+            // Empty size=0 UBO bindings with a non-zero address inside the chunked pool must bind zero/dummy without promoting,
+            // while size=0 SSBO (NVN_RB_SBUFP) conflict probes must check the pool span without promoting.
             NvShader *sh_empty = [NvShader new];
-            sh_empty->rf.nb = 2;
+            sh_empty->stage = 5;
+            sh_empty->rf.nb = 3;
             sh_empty->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0, .fixw = 4};
-            sh_empty->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 1, .rw = 0};
+            sh_empty->rf.b[1] = (nvn_rbind){.kind = NVN_RB_UBOP, .reg = 1, .aid = 1};
+            sh_empty->rf.b[2] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 2, .rw = 0};
             S.ubo[5][0] = (p_bind_buf){.addr = ub + 300 * MB, .size = 0}; S.ubo_set[5] = 1;
+            S.ubo[5][1] = (p_bind_buf){.addr = ub + 310 * MB, .size = 0};
             S.ssbo[5][0] = (p_bind_buf){.addr = ub + 320 * MB, .size = 0};
             __unsafe_unretained id<MTLBuffer> ubuf = nil;
             uint64_t ug = cbuf_slot(sh_empty, 5, &sh_empty->rf.b[0], &ubuf);
             CHECK("size=0 UBO binds zero bank without promoting", ug == zero_bank_gpu() && !g_big[big_of(at)].full);
+            // Deferred update / rt_mirror writes past a size=0 SBUFP address within the chunked pool must report a conflict without promoting.
+            {
+                g_ubd[0] = (ubd_ent){.lo = ub + 400 * MB, .hi = ub + 400 * MB + 64}; g_nubd = 1;
+                ubd_pf_add(g_ubd[0].lo, g_ubd[0].hi); g_ubd_ver++;
+                CHECK("ubd_conflict_b detects write past size=0 SBUFP without promoting",
+                      ubd_conflict_b(sh_empty, 5, &sh_empty->rf.b[2]) && !g_big[big_of(at)].full);
+                CHECK("ubd_conflict_b ignores size=0 UBOP without promoting",
+                      !ubd_conflict_b(sh_empty, 5, &sh_empty->rf.b[1]) && !g_big[big_of(at)].full);
+                ubd_bm_clear(); g_nubd = 0; g_ubd_ver++; memset(g_ubd_pf, 0, sizeof g_ubd_pf); g_ubd_wide = 0; g_ubd_env_lo = UINT64_MAX; g_ubd_env_hi = 0;
+                g_rtmd[0] = (rtmd_ent){.lo = ub + 400 * MB, .hi = ub + 400 * MB + 64}; g_nrtmd = 1;
+                g_rtmd_env_lo = g_rtmd[0].lo; g_rtmd_env_hi = g_rtmd[0].hi;
+                CHECK("rtmd_conflict_sh detects write past size=0 SBUFP without promoting",
+                      rtmd_conflict_sh(sh_empty, 5) && !g_big[big_of(at)].full);
+                g_nrtmd = 0; g_rtmd_env_lo = UINT64_MAX; g_rtmd_env_hi = 0;
+            }
             state_reset();
             // Chunk lengthening retires the superseded shorter chunk once in-flight work finishes.
             __weak id<MTLBuffer> weak_short_len = nil;
@@ -361,6 +380,103 @@ int main(void) { @autoreleasepool {
         mtl_pool_del(um); mtl_drain();
         CHECK("its removal takes every entry", g_nbig == 0 && g_npool == base_pools);
         munmap(um, GB);
+    }
+    // NVN size=0 storage buffers (NVN_RB_SBUFP) bind as live unbounded storage buffers across both encode_args_slow and encode_args_full,
+    // while size=0 uniform buffers (NVN_RB_UBOP) bind dummy_buf() without promoting chunked pools (issue #4003).
+    {
+        NSError *err = nil;
+        id<MTLLibrary> slib = [g_dev newLibraryWithSource:
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct S0Args { device uint *out [[id(0)]]; constant uint *ubo [[id(1)]]; };\n"
+            "kernel void wr_s0(constant S0Args &a [[buffer(0)]]) { a.out[0] = 0x40030001u ^ a.ubo[0]; a.out[1024] = 0x40030002u; }\n"
+            "kernel void wr_far(constant S0Args &a [[buffer(0)]]) { a.out[0] = 0x40030003u ^ a.ubo[0]; a.out[(96u * 1024u * 1024u) / 4u] = 0x40030004u; }\n"
+            options:nil error:&err];
+        id<MTLFunction> fn_s0 = slib ? [slib newFunctionWithName:@"wr_s0"] : nil;
+        id<MTLFunction> fn_far = slib ? [slib newFunctionWithName:@"wr_far"] : nil;
+        CHECK("size=0 SBUFP test kernels compile", fn_s0 != nil && fn_far != nil);
+        if (fn_s0 && fn_far) {
+            size_t page = (size_t)getpagesize();
+            uint32_t *smem = NULL;
+            if (posix_memalign((void **)&smem, page, 64 * 1024)) abort();
+            memset(smem, 0, 64 * 1024);
+            smem[0] = 0xdeadbeefu;   // UBO address points here with size=0; shader must read 0 from dummy_buf
+            mtl_pool_add(smem, 64 * 1024);
+            uint64_t sb_addr = (uint64_t)(uintptr_t)(smem + 64);
+
+            NvShader *cs = [NvShader new];
+            snprintf(cs->key, sizeof cs->key, "4003000000000001");
+            cs->stage = 5; cs->fn = fn_s0; cs->ae = [fn_s0 newArgumentEncoderWithBufferIndex:0];
+            cs->rf.tg[0] = cs->rf.tg[1] = cs->rf.tg[2] = 1;
+            cs->rf.nb = 2;
+            cs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .rw = 1, .reg = 0, .aid = 0};
+            cs->rf.b[1] = (nvn_rbind){.kind = NVN_RB_UBOP, .reg = 1, .aid = 1};
+            NvProg *prog = [NvProg new]; prog->sh[5] = cs;
+            prog_t pg = {.serial = 99751}; serial_put(pg.serial, prog);
+            p_dispatch one = {.x = 1, .y = 1, .z = 1};
+
+            mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
+            S.cprog = &pg;
+            S.ssbo[5][0] = (p_bind_buf){.addr = sb_addr, .size = 0};
+            S.ubo[5][1] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)smem, .size = 0};
+            dispatch(&one);
+            CHECK("size=0 SBUFP write recorded in sbw", sbw_hits_exact(sb_addr, sb_addr + 4096));
+            uint64_t patch0 = g_stat_args_patch;
+            S.ssbo[5][0] = (p_bind_buf){.addr = sb_addr + 16, .size = 0};
+            g_args_gen[5]++; g_ssbo_sgen[5][0]++;
+            g_args_geo_only = 1;
+            dispatch(&one);
+            g_args_geo_only = 0;
+            CHECK("second size=0 SBUFP dispatch uses encode_args_full", g_stat_args_patch > patch0);
+            finish(); mtl_drain();
+            CHECK("encode_args_slow: size=0 SBUFP writes guest memory while size=0 UBOP reads zero",
+                  smem[64] == 0x40030001u && smem[64 + 1024] == 0x40030002u);
+            CHECK("encode_args_full: shifted size=0 SBUFP writes guest memory",
+                  smem[68] == 0x40030001u && smem[68 + 1024] == 0x40030002u);
+
+            // Chunked 1 GB pool: size=0 UBOP must not promote; size=0 SBUFP must pre-promote cleanly via big_prepare_shader and reach 96 MB past addr.
+            uint8_t *cm = mmap(NULL, GB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            if (cm == MAP_FAILED) abort();
+            uint64_t cb = (uint64_t)(uintptr_t)cm;
+            mtl_pool_add(cm, GB);
+            __weak id<MTLBuffer> weak_prev = nil;
+            @autoreleasepool {
+                id<MTLBuffer> prev = look(cb + 64 * MB, 64);
+                weak_prev = prev;
+                prev = nil;
+            }
+            mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
+            S.cprog = &pg;
+            S.ssbo[5][0] = (p_bind_buf){.addr = sb_addr, .size = 64};
+            S.ubo[5][1] = (p_bind_buf){.addr = cb + 300 * MB, .size = 0};
+            dispatch(&one);
+            finish(); mtl_drain();
+            CHECK("size=0 UBOP dispatch into chunked pool does not promote", !g_big[big_of(cb + 64 * MB)].full);
+
+            NvShader *cs_far = [NvShader new];
+            snprintf(cs_far->key, sizeof cs_far->key, "4003000000000002");
+            cs_far->stage = 5; cs_far->fn = fn_far; cs_far->ae = [fn_far newArgumentEncoderWithBufferIndex:0];
+            cs_far->rf.tg[0] = cs_far->rf.tg[1] = cs_far->rf.tg[2] = 1;
+            cs_far->rf.nb = 2;
+            cs_far->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .rw = 1, .reg = 0, .aid = 0};
+            cs_far->rf.b[1] = (nvn_rbind){.kind = NVN_RB_UBOP, .reg = 1, .aid = 1};
+            prog->sh[5] = cs_far;
+            mtl_sub_begin(); state_reset(); memset(&R, 0, sizeof R);
+            S.cprog = &pg;
+            S.ssbo[5][0] = (p_bind_buf){.addr = cb + 100 * MB, .size = 0};
+            S.ubo[5][1] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)smem, .size = 0};
+            dispatch(&one);
+            CHECK("size=0 SBUFP dispatch pre-promotes chunked pool and retires old chunk",
+                  g_big[big_of(cb + 100 * MB)].full > 0 && weak_prev == nil);
+            finish(); mtl_drain();
+            uint32_t w0 = 0, wfar = 0;
+            memcpy(&w0, cm + 100 * MB, 4);
+            memcpy(&wfar, cm + 196 * MB, 4);
+            CHECK("size=0 SBUFP dispatch writes 96 MB past addr on promoted pool",
+                  w0 == 0x40030003u && wfar == 0x40030004u);
+
+            mtl_pool_del(cm); mtl_pool_del(smem); mtl_drain();
+            munmap(cm, GB); free(smem);
+        }
     }
     // A buffer made while any of its pages is write-protected (nvn_dirty_protect: a packaged texture's upload, an index range) drops every GPU write through it, with no error, even to pages
     // never protected (issue #1591). Each kind of zero-copy buffer over pool memory, made over a protected page, must still take the GPU's writes

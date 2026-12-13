@@ -28,11 +28,13 @@ def shader_split_files(repo):
 
 
 REWRITE_OUTPUT_EXTS = ('patched.bin', 'fixups.tsv', 'gates.tsv')
+ARM32_OUTPUT_EXTS = ('bin', 'tr.bin', 'tr.idx', 'fixups.tsv')
 
 
-def missing_rewrite_outputs(dst, names, has_nro):
+def missing_rewrite_outputs(dst, names, has_nro, *, arm32=False):
     """Return expected rewrite output names missing (or unexpectedly present for nro.tsv) in dst."""
-    missing = [f'{m}.{ext}' for m in names for ext in REWRITE_OUTPUT_EXTS if not (dst / f'{m}.{ext}').is_file()]
+    exts = ARM32_OUTPUT_EXTS if arm32 else REWRITE_OUTPUT_EXTS
+    missing = [f'{m}.{ext}' for m in names for ext in exts if not (dst / f'{m}.{ext}').is_file()]
     nro_present = (dst / 'nro.tsv').is_file()
     if has_nro and not nro_present:
         missing.append('nro.tsv')
@@ -41,5 +43,5 @@ def missing_rewrite_outputs(dst, names, has_nro):
     return missing
 
 
-def rewrite_outputs_complete(dst, names, has_nro):
-    return not missing_rewrite_outputs(dst, names, has_nro)
+def rewrite_outputs_complete(dst, names, has_nro, *, arm32=False):
+    return not missing_rewrite_outputs(dst, names, has_nro, arm32=arm32)

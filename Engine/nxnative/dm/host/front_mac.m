@@ -147,11 +147,12 @@ int front_screen_settling(void) {
 // the frame interval jumping between them. In fullscreen, a screen whose rate is not a multiple of the game's switches to the mode of the same size with the highest rate that is (144 → 120 Hz
 // for 60 and 30 fps), for this app only: macOS switches it back when the host quits, crashes included, and leaving fullscreen or that screen switches it back at once. A window keeps the
 // screen's rate, because the switch changes the whole screen for every app and most external screens go black for a second or more. A screen with no such mode keeps the virtual ticks.
-// A variable-refresh screen (ProMotion) in fullscreen: the 60 Hz display link misses its targets there (every present a 120 Hz refresh late and every other tick skipped,
-// 40 fps on an M5 Pro at frame latency 2; 1 → 2 → 3 vsync steps at latency 1, issue #347). A screen the 120 Hz link paces automatically (nvn_mtl.m link_vrr_120) whose best
-// fixed-rate candidate is below 120 Hz (e.g. 120 Hz ProMotion → fixed 60 Hz) keeps its variable mode at 60 and 30 fps (front_mac_keep_vrr), avoiding both the fixed-60 Hz
-// link's extra refresh of latency and mid-gameplay mode switches; DM_SCREEN_MATCH=1 switches to fixed 60 Hz for comparison runs. A variable-refresh screen with a fixed-rate
-// mode at 120 Hz or higher (e.g. 240 → 120 Hz), one at another rate (e.g. 144 Hz), or one with DM_PRESENT_LINK=1 still switches to a fixed-rate mode (docs/reference/frame-rate.md)
+// A variable-refresh screen (ProMotion) in fullscreen: the 60 Hz display link misses its targets there (40 fps on an M5 Pro at frame latency 2; 1 → 2 → 3 vsync steps at latency 1,
+// issue #347), and the 120 Hz link shifts cadence after ~96-110 s on macOS 27.2.1 (issue #3816). A multiple-of-120 Hz VRR screen (nvn_mtl.m mtl_link_vrr_120_hz) whose best
+// fixed-rate candidate is below 120 Hz (e.g. 120 Hz ProMotion → fixed 60 Hz) keeps its variable mode at 60 and 30 fps (front_mac_keep_vrr) while the host paces presents without
+// CAMetalDisplayLink (mode 0, or the 120 Hz link for framegen/VRR), avoiding both the fixed-60 Hz link's extra refresh of latency and mid-gameplay mode switches; DM_SCREEN_MATCH=1
+// switches to fixed 60 Hz for comparison runs. A variable-refresh screen with a fixed-rate mode at 120 Hz or higher (e.g. 240 → 120 Hz), one at another rate (e.g. 144 Hz), or one
+// with DM_PRESENT_LINK=1 still switches to a fixed-rate mode (docs/reference/frame-rate.md)
 static NSWindow *g_win; static _Atomic int g_match_want;   // the game's window; the frame rate to match (0 = not known yet), written by the present thread only
 // A switch reconfigures every screen, and with several screens (a DisplayLink one among them) that moved the fullscreen window off the switched screen and back: each move
 // switched the screen back and then again, 18 times in a minute, until two of three screens lost their signal and the Dock and Finder stopped answering (LNPANDY/NX2Apple#1085).
@@ -201,10 +202,36 @@ int mtl_hdr_mode_shown(int requested, int game_native); int mtl_hdr_mode_allowed
 static NSString *const k_hdr_titles[3] = {@"Off", @"BT.2446", @"Game's HDR"};
 static NSMenu *g_hdr_menu;
 static int hdr_screen_edr(void) { NSScreen *s = g_win.screen; return s && s.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0; }   // main thread
-static int hdr_listed(const char *list) {   // DM_HDR in a space-separated list of names (the launcher's DM_ENV_FILE_KEYS, DM_ENV_LAUNCH_KEYS)
-    const char *k = "DM_HDR"; size_t n = strlen(k);
+static int env_key_listed(const char *list, const char *k) {   // k in a space-separated list of names (the launcher's DM_ENV_FILE_KEYS, DM_ENV_LAUNCH_KEYS)
+    size_t n = strlen(k);
     for (const char *p = list; p && (p = strstr(p, k)); p += n) if ((p == list || p[-1] == ' ') && (p[n] == ' ' || !p[n])) return 1;
     return 0;
+}
+static int hdr_listed(const char *list) { return env_key_listed(list, "DM_HDR"); }
+static int launcher_lists_env(const char *env) {
+    NSURL *url = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"dm/launcher.json"];
+    NSData *data = url ? [NSData dataWithContentsOfURL:url] : nil;
+    NSDictionary *root = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    NSArray *rows = [root isKindOfClass:NSDictionary.class] ? root[@"settings"] : nil;
+    if (![rows isKindOfClass:NSArray.class]) return 0;
+    NSString *want = @(env);
+    for (id row in rows) {
+        if ([row isKindOfClass:NSDictionary.class] && [row[@"env"] isKindOfClass:NSString.class] && [row[@"env"] isEqualToString:want]) return 1;
+    }
+    return 0;
+}
+// Persist the Window › Mute Sound toggle as launcher.DM_AUDIO_MUTE (docs/frontends.md, Saved choices; 0, the tested default, removes it).
+static void mute_save_choice(int muted) {
+    const char *state = muted ? "muted" : "unmuted";
+    const char *ignore = getenv("DM_SAVED_CHOICES");
+    if (ignore && !strcmp(ignore, "0")) { LOG("front end: sound %s for this run (DM_SAVED_CHOICES=0)", state); return; }
+    CFBundleRef b = CFBundleGetMainBundle(); CFStringRef dom = b ? CFBundleGetIdentifier(b) : NULL;
+    if (!dom || !launcher_lists_env("DM_AUDIO_MUTE")) { LOG("front end: sound %s for this run (the app's settings do not list it to keep)", state); return; }
+    CFPreferencesSetAppValue(CFSTR("launcher.DM_AUDIO_MUTE"), muted ? CFSTR("1") : NULL, dom);
+    CFPreferencesAppSynchronize(dom);
+    if (env_key_listed(getenv("DM_ENV_FILE_KEYS"), "DM_AUDIO_MUTE") || env_key_listed(getenv("DM_ENV_LAUNCH_KEYS"), "DM_AUDIO_MUTE"))
+        LOG("front end: sound %s kept as the saved choice; the next start still takes DM_AUDIO_MUTE from env.txt or its launch environment", state);
+    else LOG("front end: sound %s kept as the saved choice for the next start", state);
 }
 // the launcher's saved choice (dm/mac/launcher.c saved_choices), when the app's settings (Info.plist DMSettings) list this value of DM_HDR: the launcher ignores any other
 static void hdr_save_choice(int mode) {
@@ -341,7 +368,7 @@ static void screen_match_once(void) {   // screen_match_apply's work, never ente
     if (front_mac_keep_vrr(match, vrr, want, (int)round(pick_hz), mtl_link_vrr_120_hz(g_screen_fps))) {
         if (kept_id != id || kept_hz != g_screen_fps) {
             kept_id = id; kept_hz = g_screen_fps;
-            LOG("front end: variable-refresh screen at %d Hz keeps its mode in fullscreen: the 120 Hz display link paces it (DM_SCREEN_MATCH=1 switches it to a fixed-rate mode)", (int)g_screen_fps);
+            LOG("front end: variable-refresh screen at %d Hz keeps its mode in fullscreen (DM_SCREEN_MATCH=1 switches it to a fixed-rate mode)", (int)g_screen_fps);
         }
     } else if (!pick && vrr && (hz <= 0 || hz_multiple(hz, want))) LOG("front end: variable-refresh screen at %.0f Hz has no fixed-rate mode of this size at a multiple of %d Hz: it keeps its rate", hz, want);
     else if (!pick) LOG("front end: screen at %.0f Hz has no mode of this size at a multiple of %d Hz: frames are paced on the nearest refreshes", hz, want);
@@ -927,6 +954,7 @@ static void hq_fade(NSView *v, int in) {
 }
 static void hq_hide_hold(void) { [g_hq_timer invalidate]; g_hq_timer = nil; [g_hq_hold removeFromSuperview]; g_hq_hold = nil; g_hq_ring = nil; }
 static void hq_hide_prompt(void) { hq_fade(g_hq_prompt, 0); g_hq_prompt = nil; }
+static void request_app_terminate(void);
 static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
     if (was == HQ_HOLDING) hq_hide_hold();
     NSView *cv = g_win.contentView;
@@ -954,7 +982,7 @@ static void hq_changed(hq_phase was, hq_phase now, GCController *holder) {
         break;
     case HQ_QUIT:
         LOG("front end: quit from the Home button prompt");
-        [NSApp terminate:nil];   // as ⌘Q
+        request_app_terminate();   // as ⌘Q, outside any main-queue callback
         break;
     }
 }
@@ -1157,6 +1185,12 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     sender.state = self.pauseOnFocusLoss ? NSControlStateValueOn : NSControlStateValueOff;
     if (self.syncWindowHold) self.syncWindowHold(self.pauseOnFocusLoss, self.window.isKeyWindow, self.window.miniaturized);
 }
+- (void)toggleMuteSound:(NSMenuItem *)sender {
+    int muted = !dm_audio_muted();
+    dm_audio_mute_set(muted);
+    sender.state = muted ? NSControlStateValueOn : NSControlStateValueOff;
+    mute_save_choice(muted);
+}
 - (void)toggleStickMotion:(NSMenuItem *)sender {
     int enabled = !dm_stick_motion_enabled();
     dm_stick_motion_set(enabled);
@@ -1167,6 +1201,7 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     pads_reassign();
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(toggleMuteSound:)) item.state = dm_audio_muted() ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(toggleStickMotion:)) item.state = dm_stick_motion_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
     if (item.action == @selector(reassignPlayers:)) return !g_merge;
     return YES;
@@ -1196,11 +1231,50 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
 - (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; [self fitDrawable]; }
 @end
 
-// AppKit reports a refused fullscreen request only to the window delegate (there is no notification for it)
+// AppKit reports a refused fullscreen request only to the window delegate (there is no notification for it).
+// The close button quits through the same path as ⌘Q, so a game holding the exit lock gets message 4 first (DmAppDelegate).
 static void (^g_fs_failed)(void);
+static void request_app_terminate(void) {
+    CFRunLoopRef rl = CFRunLoopGetMain();
+    CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{ [NSApp terminate:nil]; });
+    CFRunLoopWakeUp(rl);
+}
 @interface DmWinDelegate : NSObject <NSWindowDelegate> @end
 @implementation DmWinDelegate
 - (void)windowDidFailToEnterFullScreen:(NSWindow *)w { (void)w; if (g_fs_failed) g_fs_failed(); }
+- (BOOL)windowShouldClose:(NSWindow *)w { (void)w; request_app_terminate(); return NO; }
+@end
+
+// Quitting (⌘Q, the Home button prompt, the window's close button, Dock Quit, logout/restart): a game inside the exit request
+// handling section (Horizon's LockExit) gets message 4 (Exit) and the quit waits for it to leave the section, at most 15 s as
+// Horizon waits before ending the process (hle_oe.c dm_oe_request_exit). A game outside it quits at once, as before.
+// Replies run via CFRunLoopPerformBlock on the main run loop (not dispatch_get_main_queue): -[NSApplication terminate:] runs a
+// nested run loop while waiting for replyToApplicationShouldTerminate:, which would deadlock the serial main dispatch queue if
+// terminate: were ever invoked from a main-queue block.
+static _Atomic int g_quit_waiting;   // 1 while NSTerminateLater is waiting for LeaveExitRequestHandlingSection
+static _Atomic int g_quit_replied;
+static void quit_reply(void) {
+    if (atomic_exchange(&g_quit_replied, 1)) return;
+    CFRunLoopRef rl = CFRunLoopGetMain();
+    CFRunLoopPerformBlock(rl, kCFRunLoopCommonModes, ^{ [NSApp replyToApplicationShouldTerminate:YES]; });
+    CFRunLoopWakeUp(rl);
+}
+@interface DmAppDelegate : NSObject <NSApplicationDelegate> @end
+@implementation DmAppDelegate
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)a {
+    (void)a;
+    if (atomic_load(&g_quit_replied) || !dm_oe_request_exit(quit_reply)) return NSTerminateNow;
+    if (!atomic_exchange(&g_quit_waiting, 1)) {
+        if (g_sync_hold) g_sync_hold();   // release focus-pause / minimize hold so the guest can handle message 4
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * (int64_t)NSEC_PER_SEC),
+                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            if (atomic_load(&g_quit_replied)) return;
+            LOG("[RED] oe: the game did not leave the exit request handling section within 15 s of message 4: quitting anyway, as Horizon ends it");
+            quit_reply();
+        });
+    }
+    return NSTerminateLater;
+}
 @end
 
 typedef struct { void (*fn)(void); } guest_arg;
@@ -1962,15 +2036,43 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
             }
         }
         NSString *path = [dir stringByAppendingPathComponent:dest];
-        if ([u.path.stringByStandardizingPath.lowercaseString isEqualToString:path.stringByStandardizingPath.lowercaseString]) continue;   // already the folder's own file
-        if ([fm fileExistsAtPath:path]) {
+        NSURL *destURL = [NSURL fileURLWithPath:path];
+        NSURL *resolvedSrc = u.URLByResolvingSymlinksInPath ?: u;
+        NSURL *resolvedDst = destURL.URLByResolvingSymlinksInPath ?: destURL;
+        BOOL destExists = [fm fileExistsAtPath:path];
+        if (destExists) {
+            id srcID = nil, dstID = nil;
+            [resolvedSrc getResourceValue:&srcID forKey:NSURLFileResourceIdentifierKey error:nil];
+            [resolvedDst getResourceValue:&dstID forKey:NSURLFileResourceIdentifierKey error:nil];
+            BOOL sameFile = (srcID && dstID)
+                ? [srcID isEqual:dstID]
+                : [resolvedSrc.URLByStandardizingPath isEqual:resolvedDst.URLByStandardizingPath];
+            if (sameFile) continue;   // already the folder's own file
             if (![self ask:[NSString stringWithFormat:@"Replace %@?", dest] info:[NSString stringWithFormat:@"The current one is kept as %@.bak (an older %@.bak is replaced).", dest, dest] yes:@"Replace"]) continue;
-            NSString *bak = [path stringByAppendingString:@".bak"];
-            [fm removeItemAtPath:bak error:nil];
-            [fm moveItemAtPath:path toPath:bak error:nil];
         }
         NSError *e = nil;
-        if ([fm copyItemAtURL:u toURL:[NSURL fileURLWithPath:path] error:&e]) any = YES;
+        NSURL *dirURL = [NSURL fileURLWithPath:dir isDirectory:YES];
+        NSURL *stagingDir = [fm URLForDirectory:NSItemReplacementDirectory inDomain:NSUserDomainMask appropriateForURL:dirURL create:YES error:&e];
+        if (!stagingDir) {
+            LOG("[RED] cheats: cannot create staging folder for %s: %s", u.path.UTF8String, e.localizedDescription.UTF8String);
+            continue;
+        }
+        NSURL *stagedURL = [stagingDir URLByAppendingPathComponent:dest];
+        if (!stagedURL) {
+            [fm removeItemAtURL:stagingDir error:nil];
+            LOG("[RED] cheats: cannot stage %s into the cheats folder", u.path.UTF8String);
+            continue;
+        }
+        BOOL ok = [fm copyItemAtURL:resolvedSrc toURL:stagedURL error:&e];
+        if (ok) {
+            if (destExists) {
+                ok = [fm replaceItemAtURL:destURL withItemAtURL:stagedURL backupItemName:[dest stringByAppendingString:@".bak"] options:NSFileManagerItemReplacementWithoutDeletingBackupItem resultingItemURL:nil error:&e];
+            } else {
+                ok = [fm moveItemAtURL:stagedURL toURL:destURL error:&e];
+            }
+        }
+        [fm removeItemAtURL:stagingDir error:nil];
+        if (ok) any = YES;
         else LOG("[RED] cheats: cannot copy %s into the cheats folder: %s", u.path.UTF8String, e.localizedDescription.UTF8String);
     }
     if (any) { dm_cheats_reload(); _detailsFor = -1; [self refresh]; [self fillDetails]; }
@@ -2255,10 +2357,12 @@ void front_run(void (*guest)(void)) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+        static DmAppDelegate *app_delegate; app_delegate = [DmAppDelegate new]; NSApp.delegate = app_delegate;   // quits ask a game holding the exit lock first
         NSRect r = NSMakeRect(0, 0, 1280, 720);
         NSWindow *win = [[NSWindow alloc] initWithContentRect:r
                                                     styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
                                                       backing:NSBackingStoreBuffered defer:NO];
+        static DmWinDelegate *wd; wd = [DmWinDelegate new]; win.delegate = wd;   // windowShouldClose: routes the close button through terminate:; fullscreen failures report here too
         win.title = @(DM_GAME_NAME);   // the game profile's name (game name label)
         win.backgroundColor = NSColor.blackColor;   // black backing behind the Metal layer (matches iOS; prevents window-background bleed when non-opaque)
         // DM_WINDOW_TOP=1 (scripts/regress.py): a host another process starts is not activated (its focus state stays 2), so its window opened behind other apps' windows where
@@ -2287,7 +2391,7 @@ void front_run(void (*guest)(void)) {
         v.pauseOnFocusLoss = front_mac_pause_on_focus_loss(getenv("DM_PAUSE_ON_FOCUS_LOSS"), g_focus_keep) != 0;
         __block int hold = FRONT_MAC_WINDOW_RUNNING;
         void (^sync_hold)(BOOL, BOOL, BOOL) = ^(BOOL pause_on_focus_loss, BOOL key, BOOL minimized) {
-            int next = front_mac_window_hold(pause_on_focus_loss, key, minimized, g_text_box);
+            int next = front_mac_window_hold(pause_on_focus_loss, key, minimized, g_text_box, atomic_load(&g_quit_waiting));
             if (next == hold) return;
             int old = hold;
             hold = next;
@@ -2403,6 +2507,10 @@ void front_run(void (*guest)(void)) {
                                                action:g_focus_keep ? nil : @selector(togglePauseOnFocusLoss:) keyEquivalent:@""];
         pause_item.target = v;
         pause_item.state = v.pauseOnFocusLoss ? NSControlStateValueOn : NSControlStateValueOff;
+        NSMenuItem *mute_item = [wm addItemWithTitle:@"Mute Sound" action:@selector(toggleMuteSound:) keyEquivalent:@"m"];
+        mute_item.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
+        mute_item.target = v;
+        mute_item.state = dm_audio_muted() ? NSControlStateValueOn : NSControlStateValueOff;
         {   // HDR (DmHdrMenu above): ⌃⌘H is free (⌘H hides the app, ⌥⌘H the others, ⌃⌘F is full screen)
             static DmHdrMenu *hdrm; hdrm = [DmHdrMenu new];
             NSMenu *hm = [[NSMenu alloc] initWithTitle:@"HDR"]; hm.delegate = hdrm;
@@ -2433,7 +2541,6 @@ void front_run(void (*guest)(void)) {
             g_fs_asked = CACurrentMediaTime(); g_fs_starting = 1;   // front_screen_settling: the display link waits for fullscreen
             // A game opened from a fullscreen app starts while macOS leaves that Space. Wait for activation and for the window to reach the active Space before asking for fullscreen
             // (whichever happens last), and repeat a refused startup request once. Only a request made here owns a retry; a later player request must never restart startup handling
-            static DmWinDelegate *wd; wd = [DmWinDelegate new]; win.delegate = wd;
             __block int want = 1, retried = 0, entering = 0;
             void (^enter)(void) = ^{
                 if (!want || (win.styleMask & NSWindowStyleMaskFullScreen) || !NSApp.isActive || !win.isOnActiveSpace) return;
@@ -2463,8 +2570,13 @@ void front_run(void (*guest)(void)) {
                 if (conn) hq_log_setting(); }];
         dm_haptics_apple_init();
         pads_start();
-        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp handler:^NSEvent *(NSEvent *e) {
+        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged handler:^NSEvent *(NSEvent *e) {
             if (e.window != win) return e;   // Only swallow keys for the game window; other windows such as the software keyboard input box receive typing as usual
+            if (e.type == NSEventTypeFlagsChanged) {   // Shift, Control and Option come only as flagsChanged: as keys of DM_KEYMAP (input_map.h), not pressed with ⌘ held (⌘⇧K)
+                int down = key_modifier_down(e.keyCode, e.modifierFlags);
+                if (key_code_modifier(e.keyCode) && key_code_bindable(e.keyCode) && !(down && (e.modifierFlags & NSEventModifierFlagCommand))) on_key(e, down);
+                return e;   // the window and the menus still see the modifiers
+            }
             if (e.type == NSEventTypeKeyDown && (e.modifierFlags & NSEventModifierFlagCommand)) return e;   // ⌘ shortcuts go to the menu; a key released while ⌘ is held still reaches the game, or it would stay pressed
             if (e.type == NSEventTypeKeyDown && fn_shortcut(e)) return e;   // fn (Globe) + a letter is the system's (fn+F full screen, GitHub issue #873), not the game's F
             if (!e.isARepeat) on_key(e, e.type == NSEventTypeKeyDown);
@@ -2610,14 +2722,14 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
 // Error applet dialog (front.h): the main thread shows the alert (err_dialog_mac.h) while input_modal_begin/end releases keyboard, mouse, touch, and controllers and suppresses focus churn.
 // Not shown in windowless mode (returns -1). Quit ends the game as ⌘Q does.
 int front_message(const char *title, const char *text) {
-    if (!g_layer) return -1;
+    if (!g_layer || atomic_load(&g_quit_waiting)) return -1;
     dispatch_sync(dispatch_get_main_queue(), ^{
         input_modal_begin();
         dm_touch_set(NULL, 0);
         NSAlert *a = err_dialog_alert(title, text, @(DM_GAME_NAME));
         NSModalResponse r = err_dialog_run(a, g_win);
         input_modal_end();
-        if (r == ERR_DIALOG_QUIT) { LOG("front end: quit from the error dialog"); [NSApp terminate:nil]; }
+        if (r == ERR_DIALOG_QUIT) { LOG("front end: quit from the error dialog"); request_app_terminate(); }
     });
     return 1;
 }

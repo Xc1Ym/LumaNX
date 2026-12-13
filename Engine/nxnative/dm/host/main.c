@@ -22,6 +22,34 @@ static void guest_main(void) {
     guest_gate_stack(0);   // the guest code runs on this thread's own stack: its SVCs get a stack of their own
     { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(0); }   // DM_OODLE_SERVE tool mode: the game's own Oodle decoder over stdin / stdout (hle_oodle.c, exits when the input ends)
     uint32_t hmain = svc_thread_main_init();   // Main thread handle: x0 of nnosInitialize (stored in an sdk global, used by ThreadManagerImplByHorizon); x1 = pointer to the argument area
+    if (g_is_arm32) {
+        // Allocate main thread's 32-bit guest stack (4 MiB at top of ARM32_STACK_START + 4 MiB) and 32-bit argv
+        uint32_t main_stk_top = ARM32_STACK_START + 0x00400000u;
+        arm32_thread_init(main_stk_top);
+        uint32_t argv32 = arm32_alloc_aux((size_t)(g_argc + 1) * 4, 16);
+        uint32_t *av = (uint32_t *)arm32_ptr(argv32);
+        for (int i = 0; i < g_argc; i++) {
+            size_t len = strlen(g_argv[i]) + 1;
+            uint32_t s32 = arm32_alloc_aux(len, 8);
+            memcpy(arm32_ptr(s32), g_argv[i], len);
+            av[i] = s32;
+        }
+        av[g_argc] = 0;
+        #define REQ32(nm) arm32_addr(req(nm))
+        arm32_call(REQ32("_init_libc0"), 0, 0, 0, 0);
+        LOG(">>> nnosInitialize (arm32)"); arm32_call(REQ32("nnosInitialize"), hmain, 0, 0, 0);
+        arm32_call(REQ32("_init_libc1"), 0, 0, 0, 0);
+        LOG(">>> nninitInitializeSdkModule (arm32)"); arm32_call(REQ32("nninitInitializeSdkModule"), 0, 0, 0, 0);
+        if (guest_sym("_ZN2nn2os11SetHostArgcEi")) arm32_call(REQ32("_ZN2nn2os11SetHostArgcEi"), (uint32_t)g_argc, 0, 0, 0);
+        if (guest_sym("_ZN2nn2os11SetHostArgvEPPc")) arm32_call(REQ32("_ZN2nn2os11SetHostArgvEPPc"), argv32, 0, 0, 0);
+        LOG(">>> nninitStartup (arm32)"); arm32_call(REQ32("nninitStartup"), 0, 0, 0, 0);
+        arm32_call(REQ32("_init_libc2"), 0, 0, 0, 0);
+        run_module_inits();
+        LOG(">>> nnMain (arm32)"); arm32_call(REQ32("nnMain"), 0, 0, 0, 0);
+        LOG("nnMain (arm32) returned");
+        #undef REQ32
+        return;
+    }
     // Copy Start step by step: _init_libc1 = __nnmusl_init_locks (initializes the stdio etc. locks as recursive locks; skipping it self-deadlocks on nested locking in putc) + __init_ssp.
     // The three callbacks passed in by rtld: A only sets an rtld flag (skipped), B = each module's DT_INIT (before nnMain), C = destructors (not done)
     ((fn0)req("_init_libc0"))();

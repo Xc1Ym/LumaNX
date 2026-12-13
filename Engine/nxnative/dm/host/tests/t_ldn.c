@@ -128,6 +128,7 @@ static void check_offline_hooks(void) {
         "_ZN2nn3ldn22SetStationAcceptPolicyENS0_12AcceptPolicyE",
         "_ZN2nn3ldn6RejectENS0_11Ipv4AddressE",
         "_ZN2nn3ldn16GetNetworkConfigEPNS0_13NetworkConfigE",
+        "_ZN2nn3ldn32SetWirelessControllerRestrictionENS0_29WirelessControllerRestrictionE",
     };
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) (void)hook(names[i]);
 
@@ -137,13 +138,19 @@ static void check_offline_hooks(void) {
         int count = 7;
         uint32_t ip = 1, mask = 2;
         ldn_netinfo ni;
+        ldn_netcfg cfg = {0};
+        ldn_seccfg sec = {0};
+        ldn_secprm sp = {0};
+        ldn_usercfg u = {0};
         CHECK(h_ldn_Init() == RES_FAIL, "Initialize fails outside DM_NETWORK=lan");
         CHECK(h_ldn_State() == 0, "GetState is 0 outside DM_NETWORK=lan");
         CHECK(h_ldn_OpenAp() == RES_FAIL && h_ldn_OpenSta() == RES_FAIL, "OpenAp/OpenSta fail outside DM_NETWORK=lan");
         CHECK(h_ldn_Scan(&ni, &count, 1, NULL, 0) == RES_FAIL && count == 0, "Scan fails and zeros count outside DM_NETWORK=lan");
+        CHECK(h_ldn_ConnectP(&cfg, &sec, &sp, &u, 1, 0) == RES_FAIL, "ConnectPrivate fails outside DM_NETWORK=lan");
         CHECK(h_ldn_Ip(&ip, &mask) == RES_FAIL && ip == 0 && mask == 0, "GetIpv4Address fails and zeros outputs outside DM_NETWORK=lan");
         CHECK(h_ldn_NetInfo(&ni) == RES_FAIL && h_ldn_NetInfoUpd(&ni, NULL, 0) == RES_FAIL, "GetNetworkInfo fails outside DM_NETWORK=lan");
         CHECK(h_ldn_DiscReason() == 0, "GetDisconnectReason is 0 outside DM_NETWORK=lan");
+        CHECK(h_ldn_WirelessControllerRestriction(0) == RES_FAIL, "SetWirelessControllerRestriction fails outside DM_NETWORK=lan");
         h_ldn_Fini();
     }
     CHECK(g_unexpected == 0, "offline LDN checks never touch ipconfig");
@@ -206,12 +213,22 @@ static void check_loopback_room(void) {
     init_loopback_ctx(&ap, 0, 0x7f000001u);
     ap.state_ev = g_ev_ap;
 
+    CHECK(ldn_set_wireless_controller_restriction(&ap, 0) == LDN_RES_INVALID_STATE, "SetWirelessControllerRestriction rejected in LDN_NONE");
     CHECK(ldn_init(&ap) == RES_OK && ldn_get_state(&ap) == LDN_INIT, "AP Initialize enters LDN_INIT");
     CHECK(ldn_init(&ap) == LDN_RES_INVALID_STATE, "duplicate Initialize rejected");
+    CHECK(ldn_set_wireless_controller_restriction(&ap, 1) == RES_OK && ap.controller_restriction == 1,
+          "SetWirelessControllerRestriction accepts 1 in LDN_INIT");
+    CHECK(ldn_set_wireless_controller_restriction(&ap, 0) == RES_OK && ap.controller_restriction == 0,
+          "SetWirelessControllerRestriction accepts 0 in LDN_INIT");
+    CHECK(ldn_set_wireless_controller_restriction(&ap, -1) == LDN_RES_INVALID_ARG &&
+          ldn_set_wireless_controller_restriction(&ap, 2) == LDN_RES_INVALID_ARG,
+          "SetWirelessControllerRestriction rejects invalid restriction values");
     CHECK(ldn_set_adv(&ap, "bad", 3) == LDN_RES_INVALID_STATE, "SetAdvertiseData rejected in LDN_INIT");
     int ap_sig_before = atomic_load(&g_ap_signals);
     CHECK(ldn_open_ap(&ap) == RES_OK && ldn_get_state(&ap) == LDN_AP && atomic_load(&g_ap_signals) > ap_sig_before,
           "OpenAccessPoint enters LDN_AP and signals state event");
+    CHECK(ldn_set_wireless_controller_restriction(&ap, 1) == LDN_RES_INVALID_STATE,
+          "SetWirelessControllerRestriction rejected in LDN_AP");
 
     // Horizon allows SetAdvertiseData and SetStationAcceptPolicy in LDN_AP and preserves them across CreateNetwork.
     const uint8_t adv1[] = {0xde, 0xad, 0xbe, 0xef, 0x42};
@@ -253,8 +270,19 @@ static void check_loopback_room(void) {
     sta1.test_default_lcid = ap.test_default_lcid;
     sta1.test_no_broadcast = 1;
     int sta1_sig_before = atomic_load(&g_sta1_signals);
-    CHECK(ldn_init(&sta1) == RES_OK && ldn_open_sta(&sta1) == RES_OK && atomic_load(&g_sta1_signals) > sta1_sig_before,
+    ldn_usercfg u1 = {.user_name = "Visitor1"};
+    CHECK(ldn_init(&sta1) == RES_OK, "Station 1 enters LDN_INIT");
+    CHECK(ldn_connect_private(&sta1, NULL, &sec, &sp, &u1, 3) == LDN_RES_INVALID_ARG &&
+          ldn_connect_private(&sta1, &cfg, NULL, &sp, &u1, 3) == LDN_RES_INVALID_ARG &&
+          ldn_connect_private(&sta1, &cfg, &sec, NULL, &u1, 3) == LDN_RES_INVALID_ARG &&
+          ldn_connect_private(&sta1, &cfg, &sec, &sp, NULL, 3) == LDN_RES_INVALID_ARG,
+          "ConnectPrivate rejects null arguments");
+    CHECK(ldn_connect_private(&sta1, &cfg, &sec, &sp, &u1, 3) == LDN_RES_INVALID_STATE,
+          "ConnectPrivate rejected before OpenStation");
+    CHECK(ldn_open_sta(&sta1) == RES_OK && atomic_load(&g_sta1_signals) > sta1_sig_before,
           "Station 1 enters LDN_STA and signals state event");
+    CHECK(ldn_set_wireless_controller_restriction(&sta1, 1) == LDN_RES_INVALID_STATE,
+          "SetWirelessControllerRestriction rejected in LDN_STA");
 
     ldn_filter miss = {0};
     miss.id.intent.lcid = 0xdeadbeefull;
@@ -282,12 +310,18 @@ static void check_loopback_room(void) {
     CHECK(ldn_scan(&sta1, scanned, &nscan, 4, &match, 1) == RES_OK && nscan == 1, "ScanPrivate matches AP BSSID");
 
     // Pre-create Deny policy blocks Station 1 until AP opens acceptance.
-    ldn_usercfg u1 = {.user_name = "Visitor1"};
     CHECK(ldn_connect(&sta1, &scanned[0], &u1, 3) == LDN_RES_CONNECT_FAILED && ldn_get_state(&sta1) == LDN_STA,
           "pre-create Deny policy rejects Station 1");
     CHECK(ldn_set_policy(&ap, LDN_POLICY_ACCEPT) == RES_OK, "AP switches policy to Accept");
-    CHECK(ldn_connect(&sta1, &scanned[0], &u1, 3) == RES_OK && ldn_get_state(&sta1) == LDN_STA_CONNECTED,
-          "Station 1 connects and receives SyncNetwork");
+    ldn_secprm wrong_sp = sp;
+    wrong_sp.session.low ^= 1ull;
+    CHECK(ldn_connect_private(&sta1, &cfg, &sec, &wrong_sp, &u1, 3) == LDN_RES_CONNECT_FAILED &&
+          ldn_get_state(&sta1) == LDN_STA,
+          "ConnectPrivate rejects mismatched SessionId even when one room matches lcid/scene");
+    CHECK(ldn_connect_private(&sta1, &cfg, &sec, &sp, &u1, 3) == RES_OK && ldn_get_state(&sta1) == LDN_STA_CONNECTED,
+          "Station 1 connects via ConnectPrivate (AutoLocalCommunicationId + SessionId) and receives SyncNetwork");
+    CHECK(ldn_connect_private(&sta1, &cfg, &sec, &sp, &u1, 3) == LDN_RES_INVALID_STATE,
+          "ConnectPrivate rejected while already connected");
     CHECK(wait_for_nodes(&ap, 2), "AP sees 2 connected nodes after Station 1 joins");
 
     ldn_node_update sta1_upd[8] = {0};
@@ -350,6 +384,25 @@ static void check_loopback_room(void) {
           "state change events fired for AP and both stations");
 
     CHECK(ldn_destroy_network(&ap) == RES_OK && ldn_get_state(&ap) == LDN_AP, "DestroyNetwork returns AP to LDN_AP");
+
+    // CreateNetworkPrivate with an explicit SecurityParameter joined via ConnectPrivate
+    ldn_secprm explicit_sp = {
+        .data = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+        .session = {0x1122334455667788ull, 0x99aabbccddeeff00ull},
+    };
+    CHECK(ldn_create_network(&ap, &cfg, &sec, &explicit_sp, &host_user) == RES_OK && ldn_get_state(&ap) == LDN_AP_CREATED &&
+          ap.bound_port != 0, "CreateNetworkPrivate binds loopback port with explicit SecurityParameter");
+    sta1.test_port = ap.bound_port;
+    CHECK(ldn_connect_private(&sta1, &cfg, &sec, &explicit_sp, &u1, 3) == RES_OK && ldn_get_state(&sta1) == LDN_STA_CONNECTED,
+          "Station 1 joins CreateNetworkPrivate room with matching explicit SecurityParameter");
+    ldn_secprm joined_sp = {0};
+    CHECK(ldn_get_secprm(&sta1, &joined_sp) == RES_OK &&
+          joined_sp.session.high == explicit_sp.session.high && joined_sp.session.low == explicit_sp.session.low &&
+          !memcmp(joined_sp.data, explicit_sp.data, sizeof explicit_sp.data),
+          "Station 1 receives explicit SecurityParameter from CreateNetworkPrivate room");
+    CHECK(ldn_disconnect(&sta1) == RES_OK && ldn_destroy_network(&ap) == RES_OK,
+          "teardown CreateNetworkPrivate room");
+
     CHECK(ldn_close_ap(&ap) == RES_OK && ldn_get_state(&ap) == LDN_INIT, "CloseAccessPoint returns AP to LDN_INIT");
     CHECK(ldn_close_sta(&sta1) == RES_OK && ldn_close_sta(&sta2) == RES_OK, "CloseStation returns stations to LDN_INIT");
     destroy_ctx(&sta2);
