@@ -24,6 +24,7 @@ struct ImportPreviewEntry: Decodable, Identifiable {
         let version: Int
         let display: String?
         let titleId: String
+        let baseId: String?
         let name: String?
         let standaloneBytes: Int64?
     }
@@ -48,6 +49,36 @@ struct ImportReview: Identifiable {
     let libraryId: String
     let entries: [ImportPreviewEntry]
     var previousSelections: [String:[String]] = [:]
+
+    func versionWarnings(for entry: ImportPreviewEntry, games: [Game], selectedKeys: Set<String>?) -> [String] {
+        guard entry.error == nil else { return [] }
+        let packages = entry.packages.filter { selectedKeys?.contains($0.key) ?? true }
+        var messages: [String] = []
+        for package in packages {
+            guard let game = games.first(where: { $0.id == package.baseId }) else { continue }
+            let version = "v\(package.version)"
+            if game.packages.contains(where: {
+                $0.titleId == package.titleId && $0.type == package.type && $0.version == package.version
+            }) {
+                messages.append(String(format:L("版本 %@ 已在游戏库中。"),version))
+            }
+            guard ["base","update"].contains(package.type),
+                  !packages.contains(where: {
+                      $0.baseId == package.baseId && ["base","update"].contains($0.type) && $0.version > package.version
+                  }) else { continue }
+            var knownVersions = game.packages.filter { ["base","update"].contains($0.type) }.map(\.version)
+            if game.ready == true, let label = game.runtimeInternalVersion ?? game.runtimeVersion,
+               label.hasPrefix("v"), let installed = Int(label.dropFirst()) {
+                knownVersions.append(installed)
+            }
+            if let latest = knownVersions.max(), latest > package.version {
+                messages.append(String(format:L("所选版本 %@ 早于已有版本 %@。"),version,"v\(latest)"))
+            }
+        }
+        var seen = Set<String>()
+        return messages.filter { seen.insert($0).inserted }
+    }
+
 }
 
 struct ImportReviewView: View {
@@ -139,6 +170,11 @@ struct ImportReviewView: View {
                     }
                     ForEach(Array((entry.requirements ?? []).enumerated()),id:\.offset) { _, warning in
                         Text(L(warning)).foregroundStyle(.orange)
+                    }
+                    if selected.contains(entry.path) {
+                        ForEach(review.versionWarnings(for:entry,games:store.games,selectedKeys:packagesByPath[entry.path]),id:\.self) { warning in
+                            Label(warning,systemImage:"exclamationmark.triangle").foregroundStyle(.orange)
+                        }
                     }
                     if let error = entry.error { Text(L(error)).foregroundStyle(.red) }
                 }.font(.callout).padding(.vertical,6)
