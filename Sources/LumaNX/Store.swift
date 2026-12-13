@@ -422,6 +422,10 @@ final class WorkerOutput: @unchecked Sendable {
         return try? JSONDecoder().decode(type,from:d)
     }
     @discardableResult func worker(_ operation: String, extra: [String:Any] = [:], visible: Bool = true, completion: (([String:Any])->Void)? = nil) -> String {
+        worker(operation, extra:extra, visible:visible, onFinish:nil, completion:completion)
+    }
+
+    @discardableResult func worker(_ operation: String, extra: [String:Any] = [:], visible: Bool = true, onFinish: (() -> Void)?, completion: (([String:Any])->Void)? = nil) -> String {
         let id = UUID().uuidString.lowercased()
         if operation=="catalog" {catalogWorkers+=1}
         var req: [String:Any] = ["schema":1,"taskId":id,"operation":operation,"privateRoot":privateRoot.path,"resources":resources.path,"engineDir":preferences.engineDir ?? "","library":preferences.library.isEmpty ? privateRoot.appendingPathComponent("unconfigured").path : preferences.library,"libraryId":preferences.libraryId,"developerDir":preferences.developerDir,"parentPid":ProcessInfo.processInfo.processIdentifier]
@@ -466,6 +470,7 @@ final class WorkerOutput: @unchecked Sendable {
                     if operation == "preflight" { self.failEnvironmentBootstrap(output.errorText.isEmpty ? "工作进程已退出。可重试并验证完成阶段。" : output.errorText) }
                 }
                 self.callbacks[id] = nil
+                onFinish?()
                 if self.executionTask == id {
                     self.executionTask = nil
                     if !["prepareEngine","installMetal","uninstallMetal"].contains(operation) { self.startNext() }
@@ -521,6 +526,7 @@ final class WorkerOutput: @unchecked Sendable {
             try? FileManager.default.removeItem(at:file)
             if operation == "preflight" { failEnvironmentBootstrap(error.localizedDescription) }
             DispatchQueue.main.async {
+                onFinish?()
                 if self.executionTask==id {self.executionTask=nil;self.startNext()}
                 if operation == "import" {self.startNext()}
             }

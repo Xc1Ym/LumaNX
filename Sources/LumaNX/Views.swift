@@ -658,6 +658,7 @@ struct SettingsView: View {
                         .help(L("仅删除被本次重新准备替换的运行版本。若要保留旧版本以便回退，请关闭此选项。"))
                 }
             }
+            StorageSettingsPanel().id([store.preferences.libraryId, store.preferences.library])
             GlassPanel {
                 HStack {
                     Label(L("运行与构建环境"),systemImage:"cpu").font(.headline)
