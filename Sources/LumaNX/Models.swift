@@ -83,6 +83,7 @@ struct Game: Codable, Identifiable {
     var archiveSize: Int64?
     var restoreSize: Int64?
     var sourceKind: String?
+    var titleId: String?
     var importedRetailVersion: (value: String, internalVersion: String, fromFilename: Bool, isUpdate: Bool)? {
         let candidates = packages.filter { $0.type == "update" || $0.type == "base" }
             .sorted { $0.version > $1.version }
@@ -121,6 +122,7 @@ struct TaskRecord: Codable, Identifiable {
     var conversion: ConversionJob?
     var importPaths: [String]?
     var nupSelections: [String:[String]]?
+    var independentNups: [String:Bool]?
     var archiveRoot: String?
     var includeManagedSources: Bool?
     var backupId: String?
@@ -200,7 +202,7 @@ struct InputConfig: Codable, Equatable {
         return out
     }
 }
-struct Preferences: Codable { var library: String = ""; var libraryId: String = ""; var developerDir = "/Applications/Xcode.app/Contents/Developer"; var onboardingComplete = false; var prepareAfterImport: Bool?; var removeOldBuildsAfterRebuild: Bool?; var language: String?; var appearance: String?; var engineDir: String?; var gameLanguage: String?; var gameLanguages: [String:String]?; var conversionOutput:String?; var archiveRoot:String?; var performanceHUD:Bool?; var recordPerformance:Bool?; var benchmarkLabel:String? }
+struct Preferences: Codable { var library: String = ""; var libraryId: String = ""; var developerDir = "/Applications/Xcode.app/Contents/Developer"; var onboardingComplete = false; var prepareAfterImport: Bool?; var removeOldBuildsAfterRebuild: Bool?; var language: String?; var appearance: String?; var engineDir: String?; var gameLanguage: String?; var gameLanguages: [String:String]?; var conversionOutput:String?; var archiveRoot:String?; var performanceHUD:Bool?; var recordPerformance:Bool?; var benchmarkLabel:String?; var downloadCovers:Bool? }
 
 func keyName(_ b: KeyBinding?) -> String {
     guard let b else { return L("未绑定") }
