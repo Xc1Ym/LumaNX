@@ -176,3 +176,20 @@ class CompactCacheTests(unittest.TestCase):
         cache.pack(self.c, self.root); cache.restore(self.c, self.root)
         self.assertEqual((self.root/'checkpoints.json').read_bytes(), checkpoint)
         self.assertEqual([path.stat().st_size, hashlib.sha256(path.read_bytes()).hexdigest()], record)
+
+    def test_collect_removes_only_unreferenced_raw_and_compressed_objects(self):
+        path = self.file(); payload = path.read_bytes()
+        self.runtime(payload)
+        with patch.object(cache, 'native_clone', side_effect=self.simulated_clone):
+            cache.pack(self.c, self.root)
+        store = cache.location(self.c, self.root)
+        retained = next(store.glob('*.raw'))
+        raw = store / ('a'*64 + '.raw'); raw.write_bytes(b'unused raw')
+        compressed = store / ('b'*64 + '.zst'); compressed.write_bytes(b'unused compressed')
+        unrelated = store / 'keep.raw'; unrelated.write_bytes(b'unknown file')
+        self.assertEqual(cache.collect(self.c, TITLE), len(b'unused rawunused compressed'))
+        self.assertTrue(retained.exists()); self.assertTrue(unrelated.exists())
+        self.assertFalse(raw.exists()); self.assertFalse(compressed.exists())
+        with patch.object(cache, 'native_clone', side_effect=self.simulated_clone):
+            cache.restore(self.c, self.root)
+        self.assertEqual(path.read_bytes(), payload)

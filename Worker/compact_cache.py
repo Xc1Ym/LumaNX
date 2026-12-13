@@ -292,7 +292,7 @@ def collect(c, game_id):
     removed = cleanup_temporary(c, store) + sum(cleanup_temporary(c, root) for root in roots)
     if store.exists():
         for path in store.iterdir():
-            if path.is_symlink() or not re.fullmatch('[a-f0-9]{64}\\.zst', path.name): continue
+            if path.is_symlink() or not re.fullmatch(r'[a-f0-9]{64}\.(?:zst|raw)', path.name): continue
             if (path.stem, path.suffix[1:]) not in keep:
                 c.check(); removed += path.stat().st_size; path.unlink()
     return removed
