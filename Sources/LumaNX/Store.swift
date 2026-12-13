@@ -108,9 +108,12 @@ final class WorkerOutput: @unchecked Sendable {
             savePreferences()
         }
     }
+    var defaultGameLanguageOverride: GameLanguage? {
+        get { preferences.gameLanguage.flatMap(GameLanguage.init(rawValue:)) }
+        set { preferences.gameLanguage = newValue?.rawValue; savePreferences() }
+    }
     var defaultGameLanguage: GameLanguage {
-        get { GameLanguage(rawValue:preferences.gameLanguage ?? "") ?? .simplifiedChinese }
-        set { preferences.gameLanguage = newValue.rawValue; savePreferences() }
+        defaultGameLanguageOverride ?? GameLanguage.systemDefault()
     }
     func gameLanguageOverride(for id:String) -> GameLanguage? {
         preferences.gameLanguages?[id].flatMap(GameLanguage.init(rawValue:))

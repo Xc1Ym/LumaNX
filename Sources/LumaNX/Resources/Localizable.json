@@ -4230,5 +4230,17 @@
   {
     "source": "从公开标题索引和 Nintendo CDN 获取缺失的封面。",
     "en": "Fetch missing art from a public title index and Nintendo’s CDN."
+  },
+  {
+    "source": "引擎",
+    "en": "Engine"
+  },
+  {
+    "source": "%d 个源文件",
+    "en": "%d source files"
+  },
+  {
+    "source": "跟随系统（{0}）",
+    "en": "Follow system ({0})"
   }
 ]
