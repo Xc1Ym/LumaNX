@@ -158,7 +158,7 @@ def patch_metalfx_compatibility(root):
         raise RuntimeError('Upstream MetalFX offset interface changed: '+str(path))
     block = blocks[0]
     assignments = ''.join(block['body'].split())
-    def expected_assignments(base):
+    def expected_assignments(base, staged_output=False):
         result = ''.join(f'sc.{prop}=(NSUInteger){base}[{kind}][{axis}];'
                          for (kind, prefix) in (('DLSS_COLOR', 'colorContentOffset'), ('DLSS_DEPTH', 'depthContentOffset'),
                                                 ('DLSS_MOTION', 'motionContentOffset'))
@@ -166,9 +166,20 @@ def patch_metalfx_compatibility(root):
         if reactive_counts == [1, 1]:
             result += ('if(bias){sc.reactiveMaskContentOffsetX=(NSUInteger)'+base+'[DLSS_BIAS][0];'
                        'sc.reactiveMaskContentOffsetY=(NSUInteger)'+base+'[DLSS_BIAS][1];}')
-        return result + ''.join(f'sc.{prop}=(NSUInteger){base}[DLSS_OUTPUT][{axis}];'
+        output = 'stage_out?0:' if staged_output else ''
+        return result + ''.join(f'sc.{prop}={output}(NSUInteger){base}[DLSS_OUTPUT][{axis}];'
                                 for axis, prop in enumerate(('outputOffsetX', 'outputOffsetY')))
     expected = [expected_assignments(base) for base in ('c->base', 'a.base')]
+    if 'stage_out' in assignments:
+        expected = [expected_assignments('a.base', staged_output=True)]
+        # A build without the offset properties must take the same staged
+        # output path as an older OS, even when it runs on macOS/iOS 27.
+        native_subout = ('    if (!g_dlss_no_native_subout) {\n'
+                         f'        {availability} native_subout = 1;\n'
+                         '    }')
+        guarded_subout = f'{guard}\n{native_subout}\n#endif'
+        if text.count(native_subout) != 2 or text.count(guarded_subout) not in (0, 2):
+            raise RuntimeError('Upstream MetalFX staged output interface changed: '+str(path))
     tail = text[block.end():]
     legacy = tail.startswith(' else '+warning)
     deferred_warnings = [
@@ -191,6 +202,8 @@ def patch_metalfx_compatibility(root):
             # An SDK 26 build cannot set offsets even on OS 27, so keep warning there.
             text = text.replace(deferred[0], guard+'\n    '+available+'} else\n#endif\n    '+
                                 deferred[0].split(' else ', 1)[1])
+    if 'stage_out' in assignments and guarded_subout not in text:
+        text = text.replace(native_subout, guarded_subout)
 
     # The reactive-mask usage spelling is also new in SDK 27. Preserve the
     # deprecated SDK 26 spelling as the compile-time fallback at each call site.
