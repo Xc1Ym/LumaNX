@@ -54,11 +54,11 @@ def clone_info(path):
     return (private, family) if length == len(buffer) else None
 
 
-def files(c, paths):
+def files(c, paths, *, check_library=True):
     """Read file metadata without following aliases in managed subtrees."""
     pending = list(paths)
     while pending:
-        c.check()
+        c.check(check_library=check_library)
         path = pending.pop()
         try:
             info = path.lstat()
@@ -105,6 +105,14 @@ def metadata(path):
     return {}
 
 
+def library_online(c):
+    try:
+        c.check()
+    except Failure:
+        return False
+    return c.library.is_dir()
+
+
 def usage(c):
     library, private = c.library, c.private
     groups = {
@@ -118,7 +126,7 @@ def usage(c):
                   private/'nas-code', private/'app-updates'],
     }
     inodes, shared, values = set(), {}, {}
-    library_available = library.is_dir()
+    library_available = library_online(c)
     for kind, paths in groups.items():
         if not library_available and any(path.parent == library for path in paths):
             values[kind] = None
@@ -128,7 +136,7 @@ def usage(c):
         families = {}
         total = 0
         try:
-            for path, info in files(c, paths):
+            for path, info in files(c, paths, check_library=library_available):
                 inode = (info.st_dev, info.st_ino)
                 if inode in inodes or inode in seen:
                     continue
@@ -152,23 +160,23 @@ def usage(c):
         shared.update(families)
     values['total'] = None if any(size is None for size in values.values()) else sum(values.values())
     try:
-        values['free'] = shutil.disk_usage(library).free
+        values['free'] = shutil.disk_usage(library).free if library_available else None
     except OSError:
         values['free'] = None
     return values
 
 
-def history_candidates(c, now):
+def history_candidates(c, now, *, check_library=True):
     logs = c.private/'logs'
     for path in records(logs, '*'):
-        c.check()
+        c.check(check_library=check_library)
         if regular(path) and now - path.stat().st_mtime > LOG_DAYS * DAY:
             # Active game logs are append-only. Only offer their old rotated copy.
             if not (path.name.startswith('game-') and path.suffix == '.log'):
                 yield 'logs', path
     finished = {'quiet': [], 'other': []}
     for path in records(c.private/'jobs', '*.json'):
-        c.check()
+        c.check(check_library=check_library)
         if path.name.startswith('queued-') or path == c.jobpath:
             continue
         job = metadata(path)
@@ -271,16 +279,19 @@ def compact_candidates(c, now):
 def preview(c):
     now = time.time()
     totals = defaultdict(int)
-    incomplete = not c.library.is_dir()
-    for candidates in (history_candidates(c, now), backup_candidates(c, now),
-                       engine_candidates(c), compact_candidates(c, now)):
+    library_available = library_online(c)
+    incomplete = not library_available
+    groups = [history_candidates(c, now, check_library=library_available)]
+    if library_available:
+        groups.extend((backup_candidates(c, now), engine_candidates(c), compact_candidates(c, now)))
+    for candidates in groups:
         try:
             for kind, candidate in candidates:
                 if candidate is None:
                     incomplete = True
                     continue
                 try:
-                    for path, info in files(c, [candidate]):
+                    for path, info in files(c, [candidate], check_library=library_available):
                         if info.st_nlink > 1:
                             continue
                         clone = clone_info(path)

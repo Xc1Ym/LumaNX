@@ -49,12 +49,24 @@ class StorageReportTests(unittest.TestCase):
         self.assertEqual(report['total'], report['runtimes'] + report['logs'])
 
     def test_offline_library_is_unknown_while_app_usage_is_still_available(self):
+        self.c.r['libraryId'] = 'configured-library'
         self.library.rmdir()
+        self.write(self.private, 'logs/old.log', age=31)
         report = storage.report(self.c)
         self.assertIsNone(report['usage']['runtimes'])
         self.assertIsNone(report['usage']['total'])
         self.assertIsNone(report['usage']['free'])
         self.assertGreater(report['usage']['logs'], 0)
+        self.assertTrue(report['cleanup']['incomplete'])
+        self.assertGreater(report['cleanup']['totals']['logs'], 0)
+
+    def test_replacement_disk_is_not_counted_as_the_configured_library(self):
+        self.c.r['libraryId'] = 'configured-library'
+        self.write(self.library, '.nsmac-library.json', {'id': 'different-library'})
+        self.write(self.library, 'games/unrelated')
+        report = storage.report(self.c)
+        self.assertIsNone(report['usage']['runtimes'])
+        self.assertIsNone(report['usage']['free'])
         self.assertTrue(report['cleanup']['incomplete'])
 
     def test_apfs_clone_shared_blocks_count_once(self):

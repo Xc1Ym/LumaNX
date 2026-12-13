@@ -59,6 +59,11 @@ struct StorageSettingsPanel: View {
             }
         }
         .onAppear(perform:load)
+        .onChange(of:store.preferences.libraryId) {
+            report = nil
+            pending = nil
+            load()
+        }
     }
 
     private func usageTable(_ usage: StorageUsage) -> some View {
@@ -108,10 +113,11 @@ struct StorageSettingsPanel: View {
     private func load() {
         guard !store.preferences.library.isEmpty, pending == nil else { return }
         let request = UUID()
+        let libraryID = store.preferences.libraryId
         pending = request
         var measured: StorageReport?
         store.worker("storageReport",visible:false,onFinish:{
-            guard pending == request else { return }
+            guard pending == request, store.preferences.libraryId == libraryID else { return }
             report = measured
             pending = nil
         }) { result in
