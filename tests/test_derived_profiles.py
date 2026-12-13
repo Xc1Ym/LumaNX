@@ -33,6 +33,25 @@ class Profile:
 
 
 class DerivedPlanTests(unittest.TestCase):
+    def test_shader_table_headers_accept_both_formats_and_require_the_exact_stamp(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            profile = Profile(root/TITLE)
+            profile.dir.mkdir()
+            cache = root/'cache'
+            library = cache/'b-test'
+            library.mkdir(parents=True)
+            (library/'inputs.tsv').write_text(f'game\t{TITLE}\ninputs\t{STAMP}\n')
+            head = f'# chain b-test inputs {STAMP}'
+            profile.table('c1_full.tsv').write_text(head + '\n')
+            for suffix in ('\n', ' generated\n'):
+                profile.table('cb_extent.tsv').write_text(head + suffix)
+                derived.validate_tables(cache, profile, 'test')
+            for invalid in ('', head + '0\n'):
+                profile.table('cb_extent.tsv').write_text(invalid)
+                with self.assertRaises(Failure):
+                    derived.validate_tables(cache, profile, 'test')
+
     def profile(self):
         return {'package':'v327680','shader_versions':'v0 v327680','builds':{
             'v0':{'main':'base','display':'1.0.0'},'v327680':{'main':'update','display':'1.2.1'}}}
