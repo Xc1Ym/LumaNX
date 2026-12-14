@@ -4,6 +4,20 @@ The NSO rewriter (`dm/tools/patch_nso.py`) and its per-build tables (`dm/tools/s
 
 ## ARM32 translation
 
+### ARM and Thumb interworking
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction 0xfada7df9` (BLX immediate) after starting a new game.
+- **Cause:** The rewriter decoded every word as ARM, and the host rejected odd branch targets. A module can contain both ARM and Thumb functions, with bit zero selecting Thumb on indirect calls and returns.
+- **Fix:** `arm32_thumb.py` uses Capstone to follow BLX calls into Thumb functions that save LR, then follows branches and bounded table jumps. Clang assembles equivalent ARM operations for the existing AArch64 emitter. Branches retain their original PCs. A sorted list of Thumb targets follows the dense ARM table in `.tr.idx`. The host looks up odd targets there. This covers the observed compiler patterns, not arbitrary Thumb entry points or jump tables.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
+### ARM32 vector bit tests
+
+- **Symptom:** `arm32: unimplemented ARM32 instruction 0xf26228b6` at startup or `0xf3602fa1` after the opening movie.
+- **Cause:** The NEON comparison decoder handled VCEQ but missed VTST in the same opcode group. The floating-point min/max decoder lacked the pairwise forms.
+- **Fix:** Map VTST to AArch64 CMTST for 8-, 16- and 32-bit lanes. Each lane tests whether the operands share any set bit. Map VPMIN/VPMAX.F32 to FMINP/FMAXP on two-lane vectors. Use INS for byte and halfword writes, FRINT for vector rounding and FMINNM/FMAXNM for numeric min/max.
+- **Found on:** [Ni no Kuni Wrath of the White Witch](../../dm/games/0100E5600D446000/README.md#found-on-this-game).
+
 ### Vector audio operations
 
 - **Symptom:** `arm32: unimplemented ARM32 instruction` at a vector multiply-add, a fixed-point conversion or a NEON lane load.
@@ -125,6 +139,13 @@ To enroll a cut for any game's own module:
 - **Found on:** every form below. It replaced their recognizers and helpers (`jump_offsets`, `jump_adr_offsets`, `jump_masked_pred`, `guarded_run`, `jump_guarded_tail`, `jump_guarded_cfg`, `copied_base`, `table_base`, `forward_table_base`, `check_before_copy`, `guarded_count`, `null_base`, `half_count`) when Manual Samuel needed another form ([#2562](https://github.com/seedds/nxnative/issues/2562), [PR #2695](https://github.com/seedds/nxnative/pull/2695)).
 - **Check:** `dm/tools/tests/test_jump_solver.py`: each form with its game's instructions, the refusals, and the driver on synthetic modules. On the newest build of every supported game (457 modules of 150 games, rewritten by the old recognizers and by the solver), 453 rewrite byte-identically and four differ only where the solver proves a halfword table the recognizers left at 65,536 pads: Animal Crossing: New Horizons 3.0.3 `main` (six tables, now 608–929 pads), Pikmin 4 1.1.1 `main` (two, 451 and 562), Tears of the Kingdom 1.4.3 `main+0x680528` (667) and PRAGMATA `main` (three, 417–2,504). Manual Samuel `main` matches the rewrite of PR #2695's own patch. Rewrite time over the corpus: 12,430 s of CPU before, 10,591 s after.
 - **Limits:** a `br` it cannot read (an indirect tail call) is taken to leave the function, and code no path, table or landing pad reaches is dead to it, as both are to the rewriter's own sites. A 32-bit compare bounds a 64-bit index only where the upper half is known to be zero.
+
+### A conditional compare guarding a jump table
+
+- **Symptom:** `jump table 46077c: the index reaches 0xffffffff` stops the rewrite.
+- **Cause:** the solver discarded the flags from `ccmp w13,#13,#2,ne`. If the comparison is skipped, the literal flags set C and clear Z, so `b.hi` always skips the table. Only a comparison with an unsigned result at or below 13 can reach the load.
+- **Fix:** track both the immediate comparison and the fallback flags. For `b.hi` and `b.ls`, refine the index only on the edge the fallback cannot take. The other edge keeps the full incoming range.
+- **Found on:** [WORLD OF FINAL FANTASY MAXIMA](../../dm/games/010072000BD32000/README.md) 1.0.1.
 
 ### A guard on a wrapping 32-bit jump-table index
 

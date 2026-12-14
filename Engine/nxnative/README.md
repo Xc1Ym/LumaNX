@@ -23,6 +23,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [eFootball Kick-Off!](dm/games/0400984020BE8000/README.md) — opening and training pitch tested with the Mac development build
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
 - [Fast Fusion](dm/games/040041E0212AE000/README.md)
+- [FINAL FANTASY VII REMAKE INTERGRADE](dm/games/040093D0233B0000/README.md) — opening and Mako Reactor 1 tested with the Mac development build
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
 - [Hogwarts Legacy](dm/games/04009570209F8000/README.md) — opening tested
 - [Hollow Knight: Silksong – Nintendo Switch 2 Edition](dm/games/040013C00E930000/README.md) — opening tested
@@ -33,10 +34,12 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Mario Kart 8 Deluxe](dm/games/0400152000022000/README.md) — menus and Mario Kart Stadium tested with the Mac development build
 - [Mario Kart World](dm/games/0400C3F00006E000/README.md)
 - [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md)
+- [Metroid Prime 4: Beyond – Nintendo Switch 2 Edition](dm/games/040019A01E2F2001/README.md) — opening and Tanamaar tested with the Mac development build
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md) — Area A tested; exhibits need further testing
 - [Nintendo Switch Sports Resort](dm/games/04008E001F098000/README.md)
 - [Orbitals](dm/games/040032B023CA4000/README.md) — two players: a controller for player 2
 - [Persona 3 Reload](dm/games/040091C0232EE000/README.md) — opening and Iwatodai Station tested with the Mac development build
+- [Pikmin 4 – Nintendo Switch 2 Edition](dm/games/0400B7C00933A000/README.md) — opening tested with the Mac development build
 - [Pokémon Legends: Z-A – Nintendo Switch 2 Edition](dm/games/0400F43008C44001/README.md) — opening and Lumiose Station tested
 - [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md)
 - [Pokémon Scarlet – Nintendo Switch 2 Edition](dm/games/0400A3D008C5C000/README.md) — opening and bedroom tested with the Mac development build
