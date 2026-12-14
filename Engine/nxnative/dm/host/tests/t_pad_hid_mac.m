@@ -13,6 +13,7 @@
 #include <string.h>
 #include <unistd.h>
 #include "../dm_input.h"
+#include "../pad_steam.h"
 
 @interface TestDev : NSObject
 @property int vid, pid; @property long loc; @property uint64_t entry; @property NSString *transport;
@@ -79,10 +80,16 @@ static io_service_t test_service(IOHIDDeviceRef device) { return (io_service_t)(
 static kern_return_t test_entry_id(io_registry_entry_t e, uint64_t *id) { *id = e; return KERN_SUCCESS; }
 static uint8_t outs[64][3]; static int nouts;   // each output report: its id, subcommand and first argument byte
 static int set_report_delay_us;
+static uint8_t feats[64][PAD_STEAM_LEN]; static int nfeats;   // each feature report (a Steam Controller's commands)
 static IOReturn test_set_report(IOHIDDeviceRef device, IOHIDReportType t, CFIndex rid, const uint8_t *r, CFIndex n) {
     TestDev *d = (__bridge TestDev *)device;
     if (set_report_delay_us) usleep((useconds_t)set_report_delay_us);
     assert(d.opened == 1);   // must never race with IOHIDDeviceClose
+    if (t == kIOHIDReportTypeFeature && rid == PAD_STEAM_BLE_REPORT) {   // over Bluetooth: a command in one segment (all of ours fit), kept as its bytes
+        assert(n == PAD_STEAM_BLE_LEN && r[0] == PAD_STEAM_BLE_REPORT && r[1] == (PAD_STEAM_BLE_DATA | PAD_STEAM_BLE_LAST) && nfeats < 64);
+        memset(feats[nfeats], 0, PAD_STEAM_LEN); memcpy(feats[nfeats++], r + 2, PAD_STEAM_BLE_SEG); return kIOReturnSuccess;
+    }
+    if (t == kIOHIDReportTypeFeature) { assert(rid == 0 && n == PAD_STEAM_LEN && nfeats < 64); memcpy(feats[nfeats++], r, PAD_STEAM_LEN); return kIOReturnSuccess; }
     assert(t == kIOHIDReportTypeOutput && rid == r[0] && n >= 12 && nouts < 64);
     outs[nouts][0] = r[0]; outs[nouts][1] = r[10]; outs[nouts][2] = r[11]; nouts++; return kIOReturnSuccess;
 }
@@ -164,16 +171,25 @@ static void advance_timers(uint64_t ns) {
 #define dispatch_after test_dispatch_after
 #define HIDPAD_NIN_STEP_NS 2000000ull
 #define HIDPAD_NIN_WAIT_NS 200000000ull
+static int steam_running;   // Steam holds every Steam Controller (pad_hid_mac.h hidpad_steam_held, from the I/O Registry)
+static int test_steam_held(IOHIDDeviceRef d) { (void)d; return steam_running; }
+#define HIDPAD_STEAM_HELD test_steam_held
 #include "../pad_hid_mac.h"
 #undef dispatch_time
 #undef dispatch_after
 
-static int attached, changes;
+static int attached, changes, can_compare = 1;
+static int hidpad_can_compare(TestGC *c) { return c && can_compare; }
 static void hidpad_attach(hid_pad *d) { (void)d; attached++; }
-static void hidpad_detach(hid_pad *d) { (void)d; attached--; }
+static void hidpad_detach(hid_pad *d) { assert(!hidpad_read_by(d->hid)); attached--; }
 static int reads;
 static uint64_t buttons;
-static void hidpad_read(hid_pad *d) { reads++; buttons = pad_hid_buttons(&d->st); }
+static int32_t sticks[4];
+static void hidpad_read(hid_pad *d) {
+    reads++;
+    if (!d->steam) { buttons = pad_hid_buttons(&d->st); return; }
+    buttons = d->pro_m; memcpy(sticks, d->pro_s, sizeof sticks);   // hidpad_full: from its reports
+}
 static int motion_samples;
 static float motion_acc[3], motion_rot[3];
 static uint64_t motion_ns;
@@ -250,27 +266,131 @@ static void gc_fallback(void) {
     for (TestDev *d in physical) { assert(!d.valueCallback); hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d)); assert(!d.opened && !d.scheduled); }
     assert(attached == 0 && !g_hidpads && !g_hidpads_gc);
 
-    // An already usable controller and one published during the wait stay with GameController. An unusable matching controller or an unrelated usable one cannot vouch.
+    // An already usable controller and one published during the wait stay with GameController (observing until GC delivers an event). An unusable matching controller or an unrelated usable one cannot vouch.
     TestDev *listed = virtual_pad(@"Listed pad", 0x045e, 109), *before = virtual_pad(@"Before timeout", 0x045e, 110);
     TestDev *unusable = virtual_pad(@"Unusable pad", 0x045e, 111), *after = virtual_pad(@"After timeout", 0x045e, 112);
-    controller(@"Listed pad", 1); TestGC *no_profile = controller(@"Unusable pad", 0);
-    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(listed)); assert(find(listed) && !g_hidpads_waiting);
+    TestGC *listed_gc = controller(@"Listed pad", 1); TestGC *no_profile = controller(@"Unusable pad", 0);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(listed)); assert(find(listed) && find(listed)->observing && !g_hidpads_waiting);
     hidpad_found(NULL, kIOReturnSuccess, NULL, ref(before));
     hidpad_found(NULL, kIOReturnSuccess, NULL, ref(unusable)); hidpad_found(NULL, kIOReturnSuccess, NULL, ref(after));
     TestGC *early = controller(@"Before timeout", 1); hidpad_gc_connected(early);
     wait_ms(2200);
-    assert(attached == 2 && !g_hidpads_waiting && !listed.valueCallback && !before.valueCallback);
+    assert(attached == 2 && !g_hidpads_waiting && find(listed)->observing && find(before)->observing && !hidpad_read_by(ref(listed)) && !hidpad_read_by(ref(before)));
+    // Once a working GameController delivers an event, HID observation stops and closes the device.
+    hidpad_gc_event(listed_gc); assert(!find(listed)->observing && !listed.valueCallback && !listed.opened && !listed.scheduled);
+    hidpad_gc_event(early); assert(!find(before)->observing && !before.valueCallback && !before.opened && !before.scheduled);
     button(unusable, 1); button(after, 1);
     // A late notification without the profile front_mac.m reads must not remove the working HID reader.
-    hidpad_gc_connected(no_profile); assert(attached == 2 && unusable.valueCallback); button(unusable, 0);
+    hidpad_gc_connected(no_profile); assert(attached == 2 && unusable.valueCallback && !find(unusable)->observing); button(unusable, 0);
     no_profile.extendedGamepad = @1; hidpad_gc_connected(no_profile);
-    assert(attached == 1 && !unusable.valueCallback && find(unusable));
+    assert(attached == 1 && !hidpad_read_by(ref(unusable)) && find(unusable) && find(unusable)->observing);
     TestGC *late = controller(@"After timeout", 1); hidpad_gc_connected(late);
-    assert(attached == 0 && !after.valueCallback && find(after));
-    for (TestDev *d in @[listed, before, unusable, after]) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+    assert(attached == 0 && !hidpad_read_by(ref(after)) && find(after) && find(after)->observing);
+    for (TestDev *d in @[listed, before, unusable, after]) { hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d)); assert(!d.opened && !d.scheduled); }
+    for (TestGC *c in @[listed_gc, early, no_profile, late]) hidpad_gc_disconnected(c);
     [g_gc removeAllObjects];
-    assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting);
+    assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting && !g_hidpads_steam_idle);
     puts("t_pad_hid_mac: virtual fallback and GameController handoff passed");
+}
+
+static TestDev *virtual_xbox(void) {
+    TestDev *d = virtual_pad(@"Remote controller", 0x045e, 171);
+    NSMutableArray *elements = [d.elements mutableCopy];
+    for (int axis = 0x30; axis <= 0x35; axis++) [elements addObject:elem(0, 1, 1, axis)];
+    d.elements = elements;
+    return d;
+}
+static void observe_button(TestDev *d, int down) {
+    TestValue *v = [TestValue new]; v.element = d.elements[0]; v.value = down;
+    int before = reads;
+    d.valueCallback(d.valueContext, kIOReturnSuccess, ref(d), (__bridge IOHIDValueRef)v);
+    assert(reads == before);   // no HID input published while GC owns the device
+}
+static void virtual_auto_fallback(void) {
+    enum { Silent, SilentQuickTap, GCFirst, GCInFlight, LostFocus, Unplugged, Ambiguous };
+    for (int scenario = Silent; scenario <= Ambiguous; scenario++) {
+        TestDev *d = virtual_xbox();
+        TestGC *c = controller(d.name, 1);
+        if (scenario == GCFirst) hidpad_gc_event(c);   // a working profile can predate HID discovery
+        if (scenario == Ambiguous) controller(d.name, 1);
+        hidpad_found(NULL, kIOReturnSuccess, NULL, ref(d));
+        if (scenario == GCFirst) {
+            assert(!d.opened && !d.valueCallback && !find(d)->observing && !attached);
+        } else {
+            assert(d.opened == 1 && d.valueCallback && find(d)->observing && !attached);
+            observe_button(d, 0); wait_ms(250); assert(!attached);
+            observe_button(d, 1);
+            if (scenario == SilentQuickTap) observe_button(d, 0);   // released before the 200 ms comparison completes
+            if (scenario == GCInFlight) {
+                hidpad_gc_event(c);
+                assert(!find(d)->observing && !d.valueCallback && !d.opened && !d.scheduled);
+            }
+            if (scenario == LostFocus) can_compare = 0;
+            if (scenario == Unplugged) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+            wait_ms(250);
+        }
+        int want_hid = scenario == Silent || scenario == SilentQuickTap;
+        assert(attached == want_hid && hidpad_gc_unread(c) == want_hid);
+        if (want_hid) {
+            assert(find(d)->virtual_hid && !find(d)->observing);
+            assert(pad_hid_buttons(&find(d)->st) == (scenario == Silent ? DM_BTN_B : 0));
+            if (scenario == Silent) button(d, 0);   // the release goes to the new reader
+            else { button(d, 1); button(d, 0); }    // subsequent input works after a quick-tap handoff
+            TestGC *other = controller(d.name, 1);
+            hidpad_gc_connected(other);
+            assert(hidpad_gc_unread(c) && !hidpad_gc_unread(other) && attached == 1);
+            hidpad_gc_disconnected(c); [g_gc removeObject:c];
+            hidpad_gc_connected(other);   // a replacement profile gets a chance to deliver input
+            assert(!hidpad_gc_unread(other) && !attached && find(d)->observing);
+        }
+        if (scenario != Unplugged) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+        assert(!attached && !d.valueCallback && !d.opened && !d.scheduled);
+        for (TestGC *gc in [g_gc copy]) hidpad_gc_disconnected(gc);
+        [g_gc removeAllObjects]; can_compare = 1;
+    }
+
+    // Any non-composite virtual HID gamepad (not only Xbox 360) gets automatic silent-profile fallback, and a twin-able
+    // virtual pad keeps its report listener intact when a live GCController stops value observation.
+    TestDev *other_virt = virtual_pad(@"Virtual Generic Pad", 0x1234, 172);
+    TestGC *other_gc = controller(other_virt.name, 1);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(other_virt));
+    assert(find(other_virt)->observing && other_virt.valueCallback && other_virt.callback && other_virt.opened == 1);
+    observe_button(other_virt, 1); wait_ms(250);
+    assert(attached == 1 && find(other_virt)->virtual_hid && hidpad_gc_unread(other_gc));
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(other_virt));
+    hidpad_gc_disconnected(other_gc); [g_gc removeAllObjects];
+
+    TestDev *live_twin_virt = virtual_pad(@"Virtual Twin Pad", 0x1234, 173);
+    TestGC *live_twin_gc = controller(live_twin_virt.name, 1);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(live_twin_virt));
+    assert(find(live_twin_virt)->observing && live_twin_virt.valueCallback && live_twin_virt.callback && live_twin_virt.opened == 1);
+    hidpad_gc_event(live_twin_gc);
+    assert(!find(live_twin_virt)->observing && !live_twin_virt.valueCallback && live_twin_virt.callback && live_twin_virt.opened == 1);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(live_twin_virt));
+    assert(!live_twin_virt.opened && !live_twin_virt.scheduled);
+    hidpad_gc_disconnected(live_twin_gc); [g_gc removeAllObjects];
+
+    // A composite virtual device that also declares a mouse/keyboard collection is not opened for observation while GC owns it,
+    // avoiding Input Monitoring prompts, and a physical device with a virtual-looking name/transport is not observed either.
+    TestDev *comp_virt = virtual_xbox(); comp_virt.entry = 174;
+    TestElem *col_mouse = elem(0, 0, kHIDPage_GenericDesktop, kHIDUsage_GD_Mouse);
+    TestElem *mbtn = elem(0, 2, kHIDPage_Button, 1); mbtn.parent = col_mouse;
+    comp_virt.elements = [comp_virt.elements arrayByAddingObject:mbtn];
+    TestGC *comp_gc = controller(comp_virt.name, 1);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(comp_virt));
+    assert(find(comp_virt) && !find(comp_virt)->observing && !comp_virt.opened && !comp_virt.valueCallback && !attached);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(comp_virt));
+    hidpad_gc_disconnected(comp_gc); [g_gc removeAllObjects];
+
+    TestDev *phys = virtual_xbox(); phys.entry = 175; phys.name = @"GamePad-1"; phys.transport = @"Virtual"; phys.virtualDevice = @NO;
+    TestGC *phys_gc = controller(phys.name, 1);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(phys));
+    assert(find(phys) && !find(phys)->observing && !phys.opened && !phys.valueCallback && !attached);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(phys));
+    hidpad_gc_disconnected(phys_gc); [g_gc removeAllObjects];
+
+    assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting && !g_hidpads_steam_idle && !attached);
+    puts("t_pad_hid_mac: silent virtual GameController fallback passed");
 }
 
 static void hid_layouts(void) {
@@ -459,17 +579,103 @@ static void refused_open(void) {
     set_report_delay_us = 0;
     g_hidpad_out = NULL;
 
-    assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting);
+    assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting && !g_hidpads_steam_idle);
     g_supports = supports; g_test_access = kIOHIDAccessTypeDenied;
     puts("t_pad_hid_mac: per-device open isolation and async close drain passed");
+}
+
+// Valve's first Steam Controller (pad_steam.h): read from its reports in gamepad mode unless Steam holds it or started the game with Steam Input; a receiver's controller
+// from its connect event to its disconnect event; one over Bluetooth LE; lizard mode given back at exit, once
+static TestDev *steam_dev(int pid, uint64_t entry) { TestDev *d = [TestDev new]; d.vid = PAD_STEAM_VID; d.pid = pid; d.name = @"Wired Controller"; d.entry = entry; return d; }
+static void steam_report(TestDev *d, const uint8_t *r) { push_report(d, r, PAD_STEAM_LEN); }
+static void steam_controller(void) {
+    uint8_t st[PAD_STEAM_LEN] = {1, 0, PAD_STEAM_MSG_STATE, 0x3c};
+    int f0 = nfeats, a0 = attached;
+    assert(!g_steam_exit_registered);
+    assert(hidpad_steam_gone(kIOReturnNotAttached) && hidpad_steam_gone(kIOReturnNoDevice) && hidpad_steam_gone(MACH_SEND_INVALID_DEST) && !hidpad_steam_gone(kIOReturnError));
+    TestDev *wired = steam_dev(PAD_STEAM_PID_WIRED, 200);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(wired)); hid_pad *d = find(wired);
+    assert(d && d->steam && d->sc_live && d->sc_owned && g_steam_exit_registered && !strcmp(d->name, "Steam Controller") && attached == a0 + 1 && wired.callback && !wired.valueCallback && wired.opened == 1 && wired.scheduled == 1);
+    assert(nfeats == f0 + 2 && feats[f0][0] == PAD_STEAM_CMD_CLEAR_MAPPINGS && feats[f0 + 1][0] == PAD_STEAM_CMD_SETTINGS && feats[f0 + 1][1] == 12);
+    st[8] = (uint8_t)PAD_STEAM_B; steam_report(wired, st); assert(buttons == DM_BTN_A);
+    st[8] = 0; st[10] = PAD_STEAM_RPAD_TOUCH >> 16; st[20] = 0xff; st[21] = 0x7f;
+    steam_report(wired, st); assert(buttons == 0 && sticks[2] == DM_STICK_MAX && sticks[3] == 0);
+    int r0 = reads; uint8_t battery[PAD_STEAM_LEN] = {1, 0, PAD_STEAM_MSG_STATUS, 0x0b}; steam_report(wired, battery); assert(reads == r0);
+    assert(!hidpad_twin_able(d) && !hidpad_gc_unread(nil));
+    // at exit: lizard mode back (the default mappings, the default settings, the right pad as the mouse), once
+    f0 = nfeats; hidpad_steam_exit();
+    assert(nfeats == f0 + 3 && feats[f0][0] == PAD_STEAM_CMD_DEFAULT_MAPPINGS && feats[f0 + 1][0] == PAD_STEAM_CMD_DEFAULT_SETTINGS);
+    assert(feats[f0 + 2][0] == PAD_STEAM_CMD_SETTINGS && feats[f0 + 2][1] == 3 && feats[f0 + 2][2] == PAD_STEAM_SET_RPAD_MODE && !d->sc_owned);
+    f0 = nfeats; hidpad_steam_exit(); assert(nfeats == f0);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(wired)); assert(!find(wired) && attached == a0 && !wired.opened && !wired.scheduled);
+
+    // Steam holds it: left alone, nothing sent, not even opened; a game Steam started with Steam Input reads Steam's virtual pad instead
+    steam_running = 1; f0 = nfeats; int o0 = opens;
+    TestDev *held = steam_dev(PAD_STEAM_PID_WIRED, 201);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(held)); assert(!find(held) && !held.callback && nfeats == f0 && attached == a0);
+    steam_running = 0;
+    setenv("SDL_GAMECONTROLLER_IGNORE_DEVICES", "0x045e/0x028e,0x28de/0x1102", 1);
+    TestDev *listed = steam_dev(PAD_STEAM_PID_WIRED, 202);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(listed)); assert(!find(listed) && !listed.callback && nfeats == f0 && attached == a0);
+    unsetenv("SDL_GAMECONTROLLER_IGNORE_DEVICES");
+    g_steam_pad = 0;   // DM_STEAM_PAD=0
+    TestDev *off = steam_dev(PAD_STEAM_PID_WIRED, 203);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(off)); assert(!find(off) && nfeats == f0);
+    g_steam_pad = 1;
+    assert(opens == o0);
+
+    // a receiver's interface: asked whether a controller is connected; idle off g_hidpads until its connect event, back off g_hidpads on disconnect; unplugging while idle does not detach
+    TestDev *rx_idle = steam_dev(PAD_STEAM_PID_RECEIVER, 207);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(rx_idle));
+    assert(!find(rx_idle) && g_hidpads_steam_idle && g_hidpads_steam_idle->hid == ref(rx_idle) && attached == a0 && nfeats == f0 + 1 && feats[f0][0] == PAD_STEAM_CMD_WIRELESS_STATE);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(rx_idle));
+    assert(!find(rx_idle) && !g_hidpads_steam_idle && attached == a0 && !rx_idle.opened && !rx_idle.scheduled);
+
+    f0 = nfeats;
+    TestDev *rx = steam_dev(PAD_STEAM_PID_RECEIVER, 204);
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(rx)); d = g_hidpads_steam_idle;
+    assert(!find(rx) && d && d->hid == ref(rx) && !d->sc_live && !d->sc_owned && attached == a0 && nfeats == f0 + 1 && feats[f0][0] == PAD_STEAM_CMD_WIRELESS_STATE);
+    uint8_t ev[PAD_STEAM_LEN] = {1, 0, PAD_STEAM_MSG_WIRELESS, 1, 2};
+    steam_report(rx, ev); assert(find(rx) == d && !g_hidpads_steam_idle && d->sc_live && d->sc_owned && attached == a0 + 1 && nfeats == f0 + 3);
+    steam_report(rx, ev); assert(attached == a0 + 1 && nfeats == f0 + 3);   // once
+    memset(st + 8, 0, 16); st[8] = (uint8_t)PAD_STEAM_A; steam_report(rx, st); assert(buttons == DM_BTN_B);
+    ev[4] = 1; steam_report(rx, ev); assert(!find(rx) && g_hidpads_steam_idle == d && !d->sc_live && !d->sc_owned && attached == a0 && buttons == 0);   // released, off g_hidpads before detach
+    f0 = nfeats; hidpad_steam_exit(); assert(nfeats == f0);   // gone: nothing to give back
+    steam_report(rx, st); assert(find(rx) == d && !g_hidpads_steam_idle && d->sc_live && d->sc_owned && attached == a0 + 1 && buttons == DM_BTN_B && nfeats == f0 + 2);   // sends before its event: connected all the same
+    ev[4] = 1; steam_report(rx, ev); assert(!find(rx) && g_hidpads_steam_idle == d && !d->sc_live && attached == a0);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(rx)); assert(!find(rx) && !g_hidpads_steam_idle && attached == a0 && !rx.opened);
+
+    // over Bluetooth LE: a controller at once, its commands in segments of feature report 3, its state from segments; its mouse reports and its status read nothing
+    TestDev *bt = steam_dev(PAD_STEAM_PID_BLE, 205); f0 = nfeats;
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(bt)); d = find(bt);
+    assert(d && d->steam && d->sc_live && d->sc_owned && attached == a0 + 1 && nfeats == f0 + 2 && bt.opened == 1);
+    assert(feats[f0][0] == PAD_STEAM_CMD_CLEAR_MAPPINGS && feats[f0 + 1][0] == PAD_STEAM_CMD_SETTINGS && feats[f0 + 1][1] == 12);
+    uint8_t seg[PAD_STEAM_BLE_LEN] = {PAD_STEAM_BLE_REPORT, PAD_STEAM_BLE_DATA | PAD_STEAM_BLE_LAST, PAD_STEAM_BLE_STATE | PAD_STEAM_BLE_BUTTONS, 0, (uint8_t)PAD_STEAM_X};
+    push_report(bt, seg, sizeof seg); assert(buttons == DM_BTN_Y);
+    r0 = reads;
+    uint8_t mouse[5] = {1, 1, 10, 0, 0}; push_report(bt, mouse, sizeof mouse);
+    uint8_t status[PAD_STEAM_BLE_LEN] = {PAD_STEAM_BLE_REPORT, PAD_STEAM_BLE_DATA | PAD_STEAM_BLE_LAST, PAD_STEAM_BLE_STATUS, 0x55, 0x02};
+    push_report(bt, status, sizeof status); assert(reads == r0 && buttons == DM_BTN_Y);
+    seg[4] = 0; push_report(bt, seg, sizeof seg); assert(buttons == 0);
+    f0 = nfeats; hidpad_steam_exit();
+    assert(nfeats == f0 + 3 && feats[f0][0] == PAD_STEAM_CMD_DEFAULT_MAPPINGS && feats[f0 + 1][0] == PAD_STEAM_CMD_DEFAULT_SETTINGS && feats[f0 + 2][2] == PAD_STEAM_SET_RPAD_MODE);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(bt)); assert(!find(bt) && attached == a0 && !bt.opened);
+    // over Bluetooth in an app without Input Monitoring: its open refused, so it is not read and nothing is sent
+    TestDev *denied = steam_dev(PAD_STEAM_PID_BLE, 206); denied.refuse = kIOReturnNotPermitted; f0 = nfeats; o0 = opens;
+    hidpad_found(NULL, kIOReturnSuccess, NULL, ref(denied)); assert(!find(denied) && !denied.callback && nfeats == f0 && attached == a0 && opens == o0 + 1);
+    hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(denied)); assert(!denied.opened);
+    assert(!g_hidpads && !g_hidpads_gc && !g_hidpads_waiting && !g_hidpads_steam_idle);
+    puts("t_pad_hid_mac: Steam Controller passed");
 }
 
 int main(void) { @autoreleasepool {
     g_gc = [NSMutableArray new];
     gc_fallback();
+    virtual_auto_fallback();
     hid_layouts();
     hid_composite_and_wrapped();
     refused_open();
+    steam_controller();
     TestGC *gc = [TestGC new]; gc.productCategory = @"Switch Pro Controller"; gc.vendorName = @"Pro Controller"; gc.extendedGamepad = @1;
     // issue #2237: one Pro Controller over Bluetooth, which GameController lists, and a second entry of its model at location 0 that sends nothing
     [g_gc addObject:gc];

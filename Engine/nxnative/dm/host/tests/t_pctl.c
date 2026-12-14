@@ -8,10 +8,15 @@ void dm_applet_leave(void) {}
 #include <sys/stat.h>
 #include <unistd.h>
 
-static int unexpected, checks, fails;
+static int unexpected, checks, fails, g_net_on;
+int dm_net_enabled(void) { return g_net_on; }
 void *guest_sym(const char *name) { (void)name; unexpected++; return NULL; }
 module_t *module_of(const void *p) { (void)p; unexpected++; return NULL; }
-void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; unexpected++; }
+static void *expect_ev, *bound_ev; static int bound_ac = -1, bound_n;
+void hle_bind_system_event(void *g, int autoclear) {
+    if (expect_ev && g == expect_ev) { bound_ev = g; bound_ac = autoclear; bound_n++; return; }
+    (void)g; (void)autoclear; unexpected++;
+}
 // hle_codec_video.c: GameChat's camera images, recorded
 static int blanks_live, blank_w, blank_h; static uint32_t blank_next = 0x80000000u;
 uint32_t dm_native_image_blank(uint32_t w, uint32_t h) { blanks_live++; blank_w = (int)w; blank_h = (int)h; return ++blank_next; }
@@ -96,15 +101,27 @@ int main(void) {
     const uint64_t agc_uid[2] = {1, 2};
     CHECK(agc(agc_uid) == 0, "a user under the minimum age: not permitted, as the free communication queries answer");
     const unsigned args[] = {0, 1, 0x100, 0x101, ~0u};
-    if (available) CHECK(available() == 0, "communication unavailable before any permission query");
+    g_net_on = 0;
+    if (available) CHECK(available() == 0, "communication unavailable offline before any permission query");
     for (size_t i = 0; i < sizeof args / sizeof *args; i++) {
-        if (check) CHECK(check(args[i]) == 0, "permission query denies communication, with or without UI");
-        if (begin) CHECK(begin(args[i]) == 0, "begin agrees with the permission query");
+        if (check) CHECK(check(args[i]) == 0, "permission query denies communication offline, with or without UI");
+        if (begin) CHECK(begin(args[i]) == 0, "begin agrees with the permission query offline");
         if (stereo) CHECK(stereo(args[i]) == 0, "stereoscopic 3D not permitted: no VR display, as pl::BeginVrMode answers");
         if (end) end();
-        if (check) CHECK(check(args[i]) == 0, "ending communication does not grant permission");
-        if (available) CHECK(available() == 0, "permission queries do not make communication available");
+        if (check) CHECK(check(args[i]) == 0, "ending communication does not grant permission offline");
+        if (available) CHECK(available() == 0, "permission queries do not make communication available offline");
     }
+    // With opt-in networking enabled (DM_NETWORK=lan / online), free communication is permitted without parental controls, while VR and AGC stay denied.
+    g_net_on = 1;
+    if (available) CHECK(available() == 1, "communication available when DM_NETWORK is enabled");
+    for (size_t i = 0; i < sizeof args / sizeof *args; i++) {
+        if (check) CHECK(check(args[i]) == 1, "permission query allows communication in network mode");
+        if (begin) CHECK(begin(args[i]) == 1, "begin allows communication in network mode");
+        if (stereo) CHECK(stereo(args[i]) == 0, "stereoscopic 3D stays denied in network mode");
+        if (end) end();
+    }
+    CHECK(agc(agc_uid) == 0, "under-minimum-age AGC stays denied in network mode");
+    g_net_on = 0;
     // GameChat's camera video storage with no camera: blank images of the size, their handles in the 0xe0-byte storage type, released at Finalize; the game's buffer needs a page
     size_t (*lsize)(int, int, int) = hook("_ZN2nn4chat35CalculateLocalCameraVideoBufferSizeEiii");
     void (*linit)(void *, int, int, int, void *, size_t) = hook("_ZN2nn4chat33InitializeLocalCameraVideoStorageEPNS0_20LocalCameraVideoTypeEiiiPvm");
@@ -135,6 +152,50 @@ int main(void) {
     if (vwin) { uint64_t nw = vwin(NULL); CHECK(nw && dm_native_window_offscreen((const void *)(uintptr_t)nw), "the virtual camera's native window is the off-screen one"); }
     int other = 0;
     CHECK(!dm_native_window_offscreen(NULL) && !dm_native_window_offscreen(&other), "display or null native windows are not off-screen");
+    // GameChat's local camera mode event and mode query (CameraImageProcessingMode is 1 byte, uint8_t)
+    Result (*cam_mode_ev)(void *) = hook("_ZN2nn4chat50AttachToLocalCameraImageProcessingModeChangedEventEPNS_2os11SystemEventE");
+    Result (*cam_mode_get)(uint8_t *) = hook("_ZN2nn4chat33GetLocalCameraImageProcessingModeEPNS0_25CameraImageProcessingModeE");
+    if (cam_mode_ev) {
+        uint8_t ev_storage[0x40] = {0};
+        expect_ev = ev_storage; bound_ev = NULL; bound_ac = -1; bound_n = 0;
+        CHECK(cam_mode_ev(ev_storage) == RES_OK && bound_n == 1 && bound_ev == ev_storage && bound_ac == 0,
+              "local camera mode event binds manual-clear and succeeds");
+        expect_ev = NULL;
+    }
+    if (cam_mode_get) {
+        uint8_t mode_buf[4] = {0xaa, 0xbb, 0xcc, 0xdd};
+        CHECK(cam_mode_get(mode_buf) == RES_OK && mode_buf[0] == 0 && mode_buf[1] == 0xbb && mode_buf[2] == 0xcc && mode_buf[3] == 0xdd,
+              "local camera mode writes 1-byte default without clobbering adjacent bytes");
+        CHECK(cam_mode_get(NULL) == RES_OK, "local camera mode tolerates null out pointer");
+    }
+    // GameChat's local camera zoom, the camera play support applet and the members' audio streams, with no camera and no chat
+    Result (*zoom_ev)(void *) = hook("_ZN2nn4chat48AttachToLocalCameraZoomMagnificationChangedEventEPNS_2os11SystemEventE");
+    float (*zoom_get)(void) = hook("_ZN2nn4chat31GetLocalCameraZoomMagnificationEv");
+    Result (*zoom_set)(float) = hook("_ZN2nn4chat31SetLocalCameraZoomMagnificationEf");
+    Result (*play_support)(int, unsigned) = hook("_ZN2nn4chat21ShowCameraPlaySupportENS0_25CameraImageProcessingModeEb");
+    Result (*read_audio)(size_t *, void *, size_t, const void *) = hook("_ZN2nn4chat15ReadAudioStreamEPmPvmRKNS_7account23NetworkServiceAccountIdE");
+    void (*stop_audio)(const void *) = hook("_ZN2nn4chat24StopAudioStreamRecordingERKNS_7account23NetworkServiceAccountIdE");
+    void (*audio_buf_end)(void) = hook("_ZN2nn4chat28DestroyAudioStreamWorkBufferEv");
+    if (zoom_ev) {
+        uint8_t ev_storage[0x40] = {0};
+        expect_ev = ev_storage; bound_ev = NULL; bound_ac = -1; bound_n = 0;
+        CHECK(zoom_ev(ev_storage) == RES_OK && bound_n == 1 && bound_ev == ev_storage && bound_ac == 0, "local camera zoom event binds manual-clear and succeeds");
+        expect_ev = NULL;
+    }
+    if (zoom_get && zoom_set) {
+        CHECK(zoom_get() == 1.0f, "local camera zoom starts at 1.0");
+        CHECK(zoom_set(2.5f) == RES_OK && zoom_get() == 2.5f, "local camera zoom returns what the game set");
+        CHECK(zoom_set(1.0f) == RES_OK && zoom_get() == 1.0f, "local camera zoom set back");
+    }
+    if (play_support) CHECK(play_support(0, 1) == RES_OK, "camera play support applet: not shown, success");
+    uint64_t member[2] = {1, 2}; uint8_t audio[64]; size_t got = 99;
+    if (read_audio) {
+        memset(audio, 0x5a, sizeof audio);
+        CHECK(read_audio(&got, audio, sizeof audio, member) == RES_OK && got == 0 && audio[0] == 0x5a && audio[63] == 0x5a, "member audio stream: nothing read, buffer untouched");
+        CHECK(read_audio(NULL, audio, sizeof audio, member) == RES_OK, "member audio stream tolerates a null size");
+    }
+    if (stop_audio) stop_audio(member);
+    if (audio_buf_end) audio_buf_end();
     aoc_checks();
     CHECK(unexpected == 0, "no guest symbol lookup or event binding");
     printf("pctl: %d checks, %d failed\n", checks, fails);

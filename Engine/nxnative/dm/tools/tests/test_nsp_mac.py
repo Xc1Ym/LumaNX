@@ -6,6 +6,7 @@ import contextlib
 import importlib.util
 import io
 from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
@@ -25,7 +26,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
         self.sh, self.logs, self.ran = self.tmp / 'shader', self.tmp / 'logs', []
-        self.lib_bytes, self.omit_targets, self.omit_tables, self.fail_partial = b'lib', set(), set(), False
+        self.lib_bytes, self.omit_targets, self.omit_tables, self.fail_partial, self.layer_failed = b'lib', set(), set(), False, 0
         self.cas_used = [LIVE]   # the cache entries a full dmsh_build.py run lists as used
         self.logs.mkdir()
         for cm in (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say', lambda m: None), mock.patch.object(nsp, 'run', self.fake_run)):
@@ -42,7 +43,8 @@ class Base(unittest.TestCase):
                 if target in self.omit_targets: continue
                 (o / api).mkdir(parents=True, exist_ok=True); (o / api / f'{api}_shaders.metallib').write_bytes(self.lib_bytes)
                 if target not in self.omit_tables: (o / api / f'{api}_shaders.tsv').write_text('# table\n')
-            log.write_text('macosx: 3 shaders\n' + ('iphoneos: 3 shaders\n' if '--ios' in a else ''))
+            suffix = f'; {self.layer_failed} failed' if self.layer_failed else ''
+            log.write_text(f'macosx: 3 shaders{suffix}\n' + (f'iphoneos: 3 shaders{suffix}\n' if '--ios' in a else ''))
             if self.fail_partial: raise nsp.BuildError('simulated translator failure after partial write')
         elif tool == 'own_compilers.py':   # a full dmsh_build.py run: the libraries, their stamp, and the profile's tables naming it
             outs = [self.sh / 'cache'] + ([Path(env['IOSOUT'])] if 'IOSOUT' in env else [])
@@ -146,6 +148,17 @@ class Layer(Base):
         self.run_layer('vk', 'Vulkan', True, 'K2'); self.assertEqual(len(self.ran), 1)
         self.assertTrue((self.sh / 'ios/vk/vk_shaders.metallib').is_file())   # the iPhone library stays, under its own (older) key
         self.assertEqual(nsp.reused(self.sh / 'ios/vk.key', 'K'), '3 shaders for the Mac and iOS')
+
+    def test_failed_shaders_reported_in_summary(self):
+        self.layer_failed = 5
+        try:
+            self.run_layer('gl', 'GL', False, 'K')
+        finally:
+            self.layer_failed = 0
+        expected_log = self.logs / 'gl_shaders.log'
+        self.assertEqual(nsp.PROG.end.call_args.args[0], f'3 shaders for the Mac and iOS; 5 failed, reasons in {expected_log}')
+        self.assertEqual(nsp.reused(self.sh / 'gl.key', 'K'), f'3 shaders for the Mac; 5 failed, reasons in {expected_log}')
+        self.assertEqual(nsp.reused(self.sh / 'ios/gl.key', 'K'), f'3 shaders for the Mac and iOS; 5 failed, reasons in {expected_log}')
 
     def test_missing_table_triggers_rebuild_and_keeps_targets_independent(self):
         for api, name in self.APIS:
@@ -337,6 +350,29 @@ class Nvn(Base):
         self.assertTrue(want(g(pairs=True), 'g18p', False, {}))   # the archive is made of them
         self.assertTrue(want(g(), 'g18p', False, {}))   # no offline archive: runtime lists can still need pulling entries
         self.assertEqual(nsp.ios_gpus('', g()), 'none'); self.assertEqual(nsp.ios_gpus('', g('on')), 'g18p'); self.assertEqual(nsp.ios_gpus('', g('on', gpu='g18p g17p')), 'g18p,g17p'); self.assertEqual(nsp.ios_gpus('g16p', g()), 'g16p')
+        self.assertEqual(nsp.ios_gpus('', g(), 'g19p'), 'none')
+        self.assertEqual(nsp.ios_gpus('', g('on'), 'g19p'), 'g19p')
+        self.assertEqual(nsp.ios_gpus('', g('on'), 'applegpu_g19p'), 'applegpu_g19p')
+        self.assertEqual(nsp.ios_gpus('', g('on'), 'g18p,g19p'), 'g18p,g19p')
+        self.assertEqual(nsp.ios_gpus('', g('on', gpu='g18p g17p'), 'g19p'), 'g19p')
+        self.assertEqual(nsp.ios_gpus('none', g('on'), 'g19p'), 'none')
+        self.assertEqual(nsp.ios_gpus('g17p', g('on'), 'g19p'), 'g17p')
+        for bad in ('none', 'g19p none', 'g19p;rm', 'g19p,', ',g19p', 'applegpu_none', 'g'):
+            with self.assertRaises(nsp.BuildError, msg=bad):
+                nsp.ios_gpus('', g('on'), bad)
+            with self.assertRaises(nsp.BuildError, msg=bad):
+                nsp.ios_gpus('', g(), bad)
+        self.assertEqual(nsp.parse_args(['--default-gpu', 'g19p']).default_gpu, 'g19p')
+        self.assertIsNone(nsp.parse_args([]).default_gpu)
+        # Early validation in main() rejects invalid --default-gpu / --gpu before scanning or extraction (even on --platform mac-app).
+        dump = self.tmp / 'dump_early_gpu'; (dump / 'exefs').mkdir(parents=True); (dump / 'romfs').mkdir()
+        for argv, msg in (([str(dump), '--platform', 'ios', '--default-gpu', 'none'], '--default-gpu / PSO_DEFAULT_GPU'),
+                          ([str(dump), '--platform', 'mac-app', '--default-gpu', 'bad!'], '--default-gpu / PSO_DEFAULT_GPU'),
+                          ([str(dump), '--platform', 'ios', '--gpu', 'bad!'], '--gpu / PSO_GPUS')):
+            with mock.patch.object(nsp, 'scan_dump', side_effect=AssertionError('went on')), \
+                 mock.patch.object(nsp, 'check_prereqs', side_effect=AssertionError('went on')), \
+                 self.assertRaisesRegex(nsp.BuildError, re.escape(msg)):
+                nsp.main(nsp.parse_args(argv))
 
     def test_old_chain_images_go_too(self):
         self.build(True)

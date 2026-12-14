@@ -4,13 +4,19 @@ from pathlib import Path
 import struct
 import sys
 import unittest
+from unittest.mock import patch
 try: import zbic
 except ImportError: zbic=None
 
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'Worker'))
 from derived import module
-nso=module(ROOT/'Engine/nxnative/dm/tools/nso.py','lumanx_zbic_nso') if zbic is not None else None
+nso = None
+if zbic is not None:
+    tools = ROOT/'Engine/nxnative/dm/tools'
+    # Match the search path used when nxnative runs a tool from this directory.
+    with patch.object(sys, 'path', [str(tools), *sys.path]):
+        nso = module(tools/'nso.py', 'lumanx_zbic_nso')
 
 
 @unittest.skipUnless(zbic is not None,'Install requirements-runtime.txt to check ZBIC decoding')

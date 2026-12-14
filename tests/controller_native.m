@@ -27,8 +27,20 @@ int dm_players_reported(void) {abort();}
 void dm_touch_set(const dm_touch *t,int n) {(void)t;(void)n;}
 void dm_focus_set(int s) {(void)s;}
 void dm_audio_suspend(int s) {(void)s;}
+// Window focus pause belongs to the audio and clock services. The controller
+// harness must not enter it. Older snapshots do not reference these stubs.
+void dm_audio_pause(int on) {(void)on;abort();}
+void dm_audio_mute_set(int on) {(void)on;abort();}
+int dm_audio_muted(void) {abort();}
+void dm_audren_pause(int on) {(void)on;abort();}
+void guest_clock_freeze_for(int reason,int on) {(void)reason;(void)on;abort();}
 void dm_gfx_suspend(int s) {(void)s;}
 // The input tests never start a game window or drive its frame scheduler.
+void dm_lan_apply_saved_peers(void) {abort();}
+void dm_lan_discovery_start(void) {abort();}
+int dm_oe_request_exit(void (*done)(void)) {(void)done;abort();}
+uint64_t dm_gfx_capture_next(void (*cb)(void *, void *), void *ctx) {(void)cb;(void)ctx;abort();}
+void dm_gfx_capture_cancel(uint64_t id) {(void)id;abort();}
 void dm_fstep_settle(void) {abort();}
 void mtl_present_edr(float potential, float live) {(void)potential;(void)live;abort();}
 int mtl_link_vrr_120_hz(int hz) {(void)hz;abort();}
@@ -160,8 +172,20 @@ uint64_t now_ns(void) {
 - (GCControllerDirectionPad *)rightThumbstick {return self.backing.rightThumbstick;}
 @end
 
+static void set_window_focus(int focused) {
+#if __has_include("front_mac_input.h")
+    input_sync(focused, 0, 0);
+#else
+    if (focused) input_resume();
+    else input_release();
+#endif
+}
+
 int main(void) {
     @autoreleasepool {
+#if __has_include("input_map.h")
+        pad_map_default(&g_padmap);
+#endif
         GCController *snapshot=[GCController controllerWithExtendedGamepad];
         NamedController *c=[NamedController new];
         IdentityPad *pad=[IdentityPad new];pad.identity=c;pad.backing=snapshot.extendedGamepad;c.testPad=pad;
@@ -210,6 +234,7 @@ int main(void) {
         method_exchangeImplementations(discovery,fixtureDiscovery);testControllers=@[other];
         pads_changed(c);assert(received[p]==0 && received[second]==DM_BTN_A);
         int reconnected=pad_slot_take(&g_slots,(__bridge const void *)c,"reconnected");assert(reconnected==0);g_held[reconnected]=c;
+        testControllers=@[c,other];
         pad_read(pad);assert(received[reconnected]==DM_BTN_B);
         c.testCategory=@"XInput";pad_read(pad);assert(received[reconnected]==DM_BTN_A);
         c.testName=@"Unknown";c.testCategory=@"HID";pad_read(pad);assert(received[reconnected]==DM_BTN_A);
@@ -228,12 +253,12 @@ int main(void) {
         pads_motion_changed(nil);
         unsigned clearsBeforeRelease=hid_motion_clears[p];
 #endif
-        input_release();assert(received[p]==0&&axes[p][0]==0);pad_read(pad);assert(received[p]==0);
+        set_window_focus(0);assert(received[p]==0&&axes[p][0]==0);pad_read(pad);assert(received[p]==0);
 #if __has_include("motion_pro_mac.h")
         assert(hid_motion_clears[p]==clearsBeforeRelease+1);
-        testControllers=@[other];
 #endif
-        g_input_on=1;pad_read(pad);assert(received[p]&DM_BTN_A);
+        set_window_focus(1);assert(received[p]&DM_BTN_A);
+        testControllers=@[other];
         pads_changed(c);assert(received[p]==0&&axes[p][0]==0);assert(g_held[p]==nil);
 #if __has_include("motion_pro_mac.h")
         assert(hid_motion_clears[p]==clearsBeforeRelease+2);
@@ -256,11 +281,11 @@ int main(void) {
         assert(rumbleSinks[bp]==dm_switch2_rumble);
         s2pad_read(&bluetooth);
         assert(received[bp]==(DM_BTN_A|DM_BTN_R)&&axes[bp][0]>0&&axes[bp][3]<0);
-        input_release();assert(switch2Active==0);
+        set_window_focus(0);assert(switch2Active==0);
         assert(received[bp]==0&&axes[bp][0]==0&&axes[bp][3]==0);
         assert(joyClears[bp][0]==1&&joyClears[bp][1]==1);
         s2pad_read(&bluetooth);assert(received[bp]==0);
-        g_input_on=1;s2pad_read(&bluetooth);assert(received[bp]==(DM_BTN_A|DM_BTN_R));
+        set_window_focus(1);assert(switch2Active==1&&received[bp]==(DM_BTN_A|DM_BTN_R));
         testSwitch2Pads=NULL;s2pad_detach(&bluetooth);
         assert(s2pad_player(&bluetooth)==-1&&rumbleSinks[bp]==NULL);
         assert(received[bp]==0&&axes[bp][0]==0&&axes[bp][3]==0);

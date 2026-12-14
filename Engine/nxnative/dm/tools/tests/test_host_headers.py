@@ -1,0 +1,90 @@
+"""Keep dm/host/Makefile's host_headers target and every make -n caller in step.
+
+lint_c.py, gen_build.py, compile_check.py, and build_ipa_from_nsp.py all inspect
+`make -n -B dmhost` after pre-generating headers. On a developer's machine,
+leftover files in dm/host/gen/ can hide a missing header target until CI fails
+on a clean checkout. Checking `make -n -B` catches any new generated header
+added to dmhost without adding it to host_headers, even on a dirty tree.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[3]
+GAME = '010015100B514000'
+GEN_H_RE = re.compile(r'\bgen/[A-Za-z0-9_./-]+\.h\b')
+
+
+def dry_run_generated_headers(target: str, *extra_args: str) -> set[str]:
+    r = subprocess.run(
+        ['make', '-s', '-n', '-B', '-C', str(REPO / 'dm/host'), f'GAME={GAME}', *extra_args, target],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out: set[str] = set()
+    for line in r.stdout.splitlines():
+        # Ignore compiler lines (-Igen/...); header generators name gen/.../*.h as an output argument.
+        if line.lstrip().startswith(('clang', 'cc ', 'ar ', 'rm ', 'dsymutil')):
+            continue
+        out.update(GEN_H_RE.findall(line))
+    return out
+
+
+class HostHeaders(unittest.TestCase):
+    def test_host_headers_covers_every_generated_header_of_dmhost(self):
+        for sdk in ('macosx', 'iphoneos'):
+            with self.subTest(sdk=sdk):
+                dmhost_hdrs = dry_run_generated_headers('dmhost', f'MSL_SDK={sdk}')
+                target_hdrs = dry_run_generated_headers('host_headers', f'MSL_SDK={sdk}')
+                self.assertTrue(dmhost_hdrs, 'make -n dmhost produced no generated headers')
+                self.assertEqual(
+                    target_hdrs,
+                    dmhost_hdrs,
+                    'dm/host/Makefile: host_headers must build every gen/*.h header that dmhost builds',
+                )
+                self.assertIn(f'gen/{GAME}/game_profile.h', target_hdrs)
+                self.assertIn(f'gen/msl-{sdk}/host_msl_gen.h', target_hdrs)
+                self.assertIn('gen/arm32_bridges_gen.h', target_hdrs)
+
+    def test_make_dry_run_callers_build_host_headers(self):
+        callers = (
+            'dm/tools/lint_c.py',
+            'dm/ios/tools/gen_build.py',
+            'dm/ios/tools/compile_check.py',
+            'scripts/build_ipa_from_nsp.py',
+        )
+        for rel in callers:
+            with self.subTest(caller=rel):
+                text = (REPO / rel).read_text()
+                self.assertIn("'host_headers'", text, f'{rel} must build host_headers before make -n dmhost')
+
+    def test_build_ipa_from_nsp_fingerprints_every_generated_header(self):
+        text = (REPO / 'scripts/build_ipa_from_nsp.py').read_text()
+        for hdr in sorted(dry_run_generated_headers('host_headers')):
+            needle = 'game_profile.h' if hdr.endswith('/game_profile.h') else hdr
+            self.assertIn(needle, text, f'scripts/build_ipa_from_nsp.py must fingerprint {hdr}')
+
+    def test_gen_build_isolates_stdout_for_xcconfig(self):
+        # gen_build.py writes xcconfig lines to stdout; header generators must not leak into it.
+        gen_build_text = (REPO / 'dm/ios/tools/gen_build.py').read_text()
+        self.assertIn('stdout=sys.stderr', gen_build_text)
+        with tempfile.TemporaryDirectory() as d:
+            out_h = Path(d) / 'arm32_bridges_gen.h'
+            r = subprocess.run(
+                [sys.executable, str(REPO / 'dm/tools/gen_arm32_bridges.py'), str(out_h)],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertEqual(r.stdout, '', 'gen_arm32_bridges.py must write status to stderr, not stdout')
+            self.assertTrue(out_h.is_file())
+
+
+if __name__ == '__main__':
+    unittest.main()

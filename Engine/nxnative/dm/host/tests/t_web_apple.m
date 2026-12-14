@@ -14,6 +14,7 @@ void dm_input_peek(uint64_t *b, int32_t a[4]) { *b = 0; a[0] = a[1] = a[2] = a[3
 void dm_web_message(const char *msg, size_t n) { (void)msg; (void)n; }
 void dm_web_ended(uint32_t reason, const char *url) { ended++; last_reason = reason; url_set = url != NULL; }
 void dm_web_failed(const char *why) { (void)why; }
+int dm_audio_muted(void) { return 0; }
 
 @interface FakeScriptMessage : NSObject
 @property (nonatomic, strong) id body;
@@ -56,7 +57,13 @@ int main(void) {
         run_js_close(@"window.close();", 4);
         run_js_close(@"close(); close();", 4);
         run_js_close(@"nx.endApplet();", 0);
-        puts("t_web_apple: close(), window.close(), duplicate close and nx.endApplet() passed");
+        run_js_close(@"var performance = {now: function () { return 0; }};"
+                      "var seen = '';"
+                      "nx.footer.setAssign('L', 'Prev', function () { seen += 'L'; });"
+                      "nx.footer.setAssign('R', 'Next', function () { seen += 'R'; });"
+                      "nx.footer.setAssign('A', 'OK', function () { if (seen === 'LR') close(); });"
+                      "__dm.pad(64,0,0,0,0); __dm.pad(128,0,0,0,0); __dm.pad(1,0,0,0,0);", 4);
+        puts("t_web_apple: close(), window.close(), duplicate close, nx.endApplet() and footer assignments passed");
     }
     return 0;
 }

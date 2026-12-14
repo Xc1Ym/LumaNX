@@ -9,8 +9,7 @@
 #include <unistd.h>
 #include <limits.h>
 #include <dlfcn.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
+#include <libkern/OSCacheControl.h>
 #include "hle.h"
 #include "../gfx/nvn/nvn_fstep.h"   // the state page's target and tick unit (FSTEP_UNIT_OFF, nvn_fstep_target_put)
 #if TARGET_OS_IPHONE
@@ -54,6 +53,26 @@ static void build_symhash(module_t *m);
 static void parse_dynamic(module_t *m) {
     uint32_t mod0 = *(uint32_t *)(m->base + 4);
     if (memcmp(m->base + mod0, "MOD0", 4)) die("%s: no MOD0", m->name);
+    if (m->is_arm32) {
+        int64_t bss_end = mod0 + (int64_t)*(const int32_t *)(m->base + mod0 + 12);
+        if (bss_end > 0 && (uint64_t)bss_end <= m->size)
+            m->guest_size = ((uint64_t)bss_end + 0xfff) & ~0xfffull;
+        m->dyn32 = (const Elf32_Dyn *)(m->base + mod0 + *(int32_t *)(m->base + mod0 + 4));
+        uint32_t hash_off = 0;
+        for (const Elf32_Dyn *d = m->dyn32; d->d_tag; d++) switch (d->d_tag) {
+            case DT_HASH: hash_off = d->d_un.d_ptr; break;
+            case DT_SYMTAB: m->symtab32 = (const Elf32_Sym *)(m->base + d->d_un.d_ptr); break;
+            case DT_STRTAB: m->strtab = (const char *)(m->base + d->d_un.d_ptr); break;
+            case DT_INIT: m->init = d->d_un.d_ptr; break;
+            case DT_FINI: m->fini = d->d_un.d_ptr; break;
+            case DT_INIT_ARRAY: m->init_array = d->d_un.d_ptr; break;
+            case DT_INIT_ARRAYSZ: m->init_arraysz = d->d_un.d_val; break;
+        }
+        if (hash_off) m->nsym = ((const uint32_t *)(m->base + hash_off))[1];
+        else m->nsym = (unsigned)(((const uint8_t *)m->strtab - (const uint8_t *)m->symtab32) / sizeof(Elf32_Sym));
+        build_symhash(m);
+        return;
+    }
     int64_t bss_end = mod0 + (int64_t)*(const int32_t *)(m->base + mod0 + 12);
     if (bss_end > 0 && (uint64_t)bss_end <= m->key_page_off)
         m->guest_size = ((uint64_t)bss_end + 0xfff) & ~0xfffull;
@@ -83,6 +102,17 @@ static uint32_t sym_hash(const char *s) { uint32_t h = 2166136261u; while (*s) h
 static void build_symhash(module_t *m) {
     unsigned cap = 16; while (cap < m->nsym * 2) cap <<= 1;
     m->symh = calloc(cap, sizeof *m->symh); m->symh_mask = cap - 1;
+    if (m->is_arm32) {
+        for (unsigned i = 1; i < m->nsym; i++) {
+            const Elf32_Sym *s = &m->symtab32[i]; if (!s->st_shndx) continue;
+            const char *nm = m->strtab + s->st_name;
+            for (unsigned j = sym_hash(nm) & m->symh_mask;; j = (j + 1) & m->symh_mask) {
+                if (!m->symh[j]) { m->symh[j] = i; break; }
+                if (!strcmp(m->strtab + m->symtab32[m->symh[j]].st_name, nm)) break;
+            }
+        }
+        return;
+    }
     for (unsigned i = 1; i < m->nsym; i++) {
         const Elf64_Sym *s = &m->symtab[i]; if (!s->st_shndx) continue;
         const char *nm = m->strtab + s->st_name;
@@ -105,7 +135,19 @@ static const Elf64_Sym *module_find_sym(module_t *m, const char *name) {
                if (l != r) { g_symchk_bad++; LOG("[RED] DM_SYMCHECK: %s in %s hash %p ≠ linear %p", name, m->name, (const void *)r, (const void *)l); } }
     return r;
 }
+static const Elf32_Sym *module_find_sym32(module_t *m, const char *name) {
+    if (!m->symh) return NULL;
+    for (unsigned j = sym_hash(name) & m->symh_mask; m->symh[j]; j = (j + 1) & m->symh_mask) {
+        const Elf32_Sym *s = &m->symtab32[m->symh[j]];
+        if (!strcmp(m->strtab + s->st_name, name)) return s;
+    }
+    return NULL;
+}
 void *module_sym(module_t *m, const char *name) {
+    if (m->is_arm32) {
+        const Elf32_Sym *s = module_find_sym32(m, name);
+        return s ? m->base + s->st_value : NULL;
+    }
     const Elf64_Sym *s = module_find_sym(m, name);
     return s ? m->base + s->st_value : NULL;
 }
@@ -166,7 +208,11 @@ int dm_game_imports(const char *prefix) {
     size_t n = strlen(prefix);
     for (int i = 0; i < g_nmod; i++) if (g_mod[i].nro || !strcmp(g_mod[i].name, "main")) {
         module_t *m = &g_mod[i];
-        for (unsigned k = 1; k < m->nsym; k++) if (!m->symtab[k].st_shndx && !strncmp(m->strtab + m->symtab[k].st_name, prefix, n)) return 1;
+        if (m->is_arm32) {
+            for (unsigned k = 1; k < m->nsym; k++) if (!m->symtab32[k].st_shndx && !strncmp(m->strtab + m->symtab32[k].st_name, prefix, n)) return 1;
+        } else {
+            for (unsigned k = 1; k < m->nsym; k++) if (!m->symtab[k].st_shndx && !strncmp(m->strtab + m->symtab[k].st_name, prefix, n)) return 1;
+        }
     }
     return 0;
 }
@@ -201,7 +247,8 @@ int dm_sdk_major(void) {
     major = 0;
     module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
     for (int i = 0; i < nms && !major; i++) {
-        const char *b = (const char *)ms[i]->base + ms[i]->ro_off, *e = (const char *)ms[i]->base + ms[i]->key_page_off;   // read-only data, data and bss
+        size_t lim = ms[i]->is_arm32 ? ms[i]->size : ms[i]->key_page_off;
+        const char *b = (const char *)ms[i]->base + ms[i]->ro_off, *e = (const char *)ms[i]->base + lim;   // read-only data, data and bss
         for (const char *p = b; (p = memmem(p, (size_t)(e - p), "_nnSdk-", 7)); p += 7) {
             if (p - b < 11 || strncasecmp(p - 11, "NintendoSDK", 11)) continue;
             const char *v = p + 7;
@@ -222,7 +269,8 @@ int dm_sdk_ounce(void) {
     ounce = 0;
     module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
     for (int i = 0; i < nms && !ounce; i++) {
-        const char *b = (const char *)ms[i]->base + ms[i]->ro_off, *e = (const char *)ms[i]->base + ms[i]->key_page_off;
+        size_t lim = ms[i]->is_arm32 ? ms[i]->size : ms[i]->key_page_off;
+        const char *b = (const char *)ms[i]->base + ms[i]->ro_off, *e = (const char *)ms[i]->base + lim;
         if (memmem(b, (size_t)(e - b), "spec: Ounce", 11)) ounce = 1;
     }
     if (ounce) LOG("sdk: built for the Switch 2 (spec: Ounce)");
@@ -306,6 +354,56 @@ int dm_sdk_nvn2_item(unsigned item, int *out) {
     return 1;
 }
 
+// Decode ShowKeyboardArg.workBuf's byte offset from one of the SDK's initial-text helpers (SetInitialText / SetInitialTextUtf8).
+// Both functions write initialStringOffset (+0x3c0) and initialStringLength (+0x3c4) through the same ShowKeyboardArg* register,
+// then load workBuf with a 64-bit unsigned-offset LDR from that register at an offset >= 0x3c8 (verified across 162 SDK binaries,
+// SDK 1.3.1–22.2.8: +0x3e0 on SDK 1, +0x400 on SDK 3–5, +0x4d0 on SDK 6–16, +0x518 on SDK 18–22). Returns 0 if ambiguous or unrecognized.
+static size_t swkbd_fn_workbuf_offset(const module_t *m, const Elf64_Sym *s) {
+    if (!s || !s->st_shndx || (s->st_value & 3) || s->st_size < 16 || s->st_size > 0x1000 ||
+        s->st_value > m->text_end || s->st_size > m->text_end - s->st_value) return 0;
+    size_t n = (size_t)(s->st_size / 4);
+    int reg_off = -1, reg_len = -1;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t w; memcpy(&w, m->base + s->st_value + i * 4, sizeof w);
+        if ((w & 0xFFC00000u) != 0xB9000000u) continue;   // str wRt, [xRn, #imm]
+        int rn = (int)((w >> 5) & 31u);
+        if (rn == 31) continue;
+        size_t imm = (size_t)((w >> 10) & 0xFFFu) * 4;
+        if (imm == 0x3c0) { if (reg_off >= 0 && reg_off != rn) return 0; reg_off = rn; }
+        else if (imm == 0x3c4) { if (reg_len >= 0 && reg_len != rn) return 0; reg_len = rn; }
+    }
+    if (reg_off < 0 || reg_off != reg_len) return 0;
+    size_t work_off = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t w; memcpy(&w, m->base + s->st_value + i * 4, sizeof w);
+        if ((w & 0xFFC00000u) != 0xF9400000u) continue;   // ldr xRt, [xRn, #imm]
+        if ((int)((w >> 5) & 31u) != reg_off) continue;
+        size_t imm = (size_t)((w >> 10) & 0xFFFu) * 8;
+        if (imm < 0x3c8 || imm > 0x1000) continue;
+        if (work_off && work_off != imm) return 0;
+        work_off = imm;
+    }
+    return work_off;
+}
+
+size_t dm_sdk_swkbd_workbuf_offset(void) {
+    static const char k_set_u16[] = "_ZN2nn5swkbd14SetInitialTextEPNS0_15ShowKeyboardArgEPKDs";
+    static const char k_set_u8[] = "_ZN2nn5swkbd18SetInitialTextUtf8EPNS0_15ShowKeyboardArgEPKc";
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+    for (int i = 0; i < nms; i++) {
+        module_t *m = ms[i];
+        if (!m->base || !m->symtab || !m->strtab || m->nsym < 2 || !m->text_end) continue;
+        const Elf64_Sym *s16 = module_find_export(m, k_set_u16);
+        const Elf64_Sym *s8 = module_find_export(m, k_set_u8);
+        if (!s16 && !s8) continue;
+        size_t o16 = s16 ? swkbd_fn_workbuf_offset(m, s16) : 0;
+        size_t o8 = s8 ? swkbd_fn_workbuf_offset(m, s8) : 0;
+        if (s16 && s8) return o16 && o16 == o8 ? o16 : 0;
+        return o16 ? o16 : o8;
+    }
+    return 0;
+}
+
 // Cross-module symbol resolution: first look for a definition in the loaded modules, and only if not found hand over to HLE / stubs
 static uint64_t resolve_sym(module_t *m, const char *name) {
     void *p = loaded_sym(name); if (p) return (uint64_t)p;
@@ -351,7 +449,7 @@ static const char *force_entry_label(const hle_force_ent *e) {
     return "?";
 }
 static int force_build(int abort_on_error) {
-    unsigned long sz = 0; g_force = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &sz);
+    unsigned long sz = 0; g_force = (const hle_force_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swforce", &sz);
     if (g_force && sz % sizeof *g_force) {
         if (abort_on_error) die("forced takeover section size %lu is not a multiple of entry size %zu", sz, sizeof *g_force);
         LOG("forced takeover section size %lu is not a multiple of entry size %zu", sz, sizeof *g_force);
@@ -459,7 +557,10 @@ static void read_layout(module_t *m, const char *dir) {
     char line[256], key[48]; unsigned long v; unsigned seen = 0;
     while (fgets(line, sizeof line, f)) {
         if (sscanf(line, "# %47s %lx", key, &v) != 2) die("%s: the output comes from an old rewriter; rewrite the modules again with dm/tools/patch_nso.py", path);
-        if (!strcmp(key, "PATCH_OFF")) m->patch_off = strtoll(line + 2 + strlen(key), NULL, 16);   // may be negative (patch area before the base)
+        if (!strcmp(key, "ARCH")) m->is_arm32 = (v == 0x32 || v == 32);
+        else if (!strcmp(key, "TR_CODE_SIZE")) m->tr_code_size = (uint32_t)v;
+        else if (!strcmp(key, "FALLBACK_COUNT")) (void)v;
+        else if (!strcmp(key, "PATCH_OFF")) m->patch_off = strtoll(line + 2 + strlen(key), NULL, 16);   // may be negative (patch area before the base)
         else if (!strcmp(key, "IMAGE_SIZE")) m->image_size = v;
         else if (!strcmp(key, "FILE_IMAGE_LEN")) m->file_image_len = v;
         else if (!strcmp(key, "BACK_OFF")) m->back_off = v;
@@ -474,11 +575,19 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "MOVIE_NATIVE_COLOR_KEYS")) m->movie_native_color_keys = v == 1;
         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
         else if (!strcmp(key, "FRAME_STEP_120")) m->fstep_t120 = v != 0;
+        else if (!strcmp(key, "FRAME_STEP_VARIABLE")) m->fstep_variable = v == 1;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
         else if (!strcmp(key, "UE_MALLOC_SLOT")) m->ue_malloc_slot = (unsigned)v;
         else if (!strcmp(key, "FPS_TARGET_PTR")) m->fps_target_ptr = v;
+        else if (!strcmp(key, "LANOIRE_RENDER_SKIP")) m->lanoire_render_skip = v;
         else if (!strcmp(key, "FPS_TARGET_FIELD")) m->fps_target_field = (uint32_t)v;
         else if (!strcmp(key, "FPS_TARGET_F32")) m->fps_target_f32 = v == 1;
+        else if (!strcmp(key, "FPS_INTERVAL_U8")) m->fps_interval_u8 = v;
+        else if (!strcmp(key, "FROMSOFT_FLIPPER_TABLE")) m->fromsoft_flipper_table = v;
+        else if (!strcmp(key, "FROMSOFT_FLIPPER_COUNT")) m->fromsoft_flipper_count = (uint32_t)v;
+        else if (!strcmp(key, "FPS_STARTUP_INTERVAL")) m->fps_startup_interval = v;
+        else if (!strcmp(key, "FPS_CUT_MODE")) m->fps_cut_mode = v;
+        else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;
         else if (!strcmp(key, "MONOLITH_INTERVAL")) m->monolith_interval = v;
         else if (!strcmp(key, "ALIAS_CUT")) {
             char ob[40], nb[40]; size_t n;
@@ -496,6 +605,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "UNITY_TARGET_FPS")) m->unity_target_fps = v;
         else if (!strcmp(key, "UNITY_NVN_COUNT")) m->unity_nvn_count = (uint32_t)v;
         else if (!strcmp(key, "UNITY_NVN_PERIOD")) m->unity_nvn_period = (uint32_t)v;
+        else if (!strcmp(key, "UNITY_NVN_SINGLE_VBLANK")) m->unity_nvn_single_vblank = v != 0;
         else if (!strcmp(key, "UNITY_QS_PTR")) m->unity_qs_ptr = v;
         else if (!strcmp(key, "UNITY_QS_IDX")) m->unity_qs_idx = (uint32_t)v;
         else if (!strcmp(key, "UNITY_QS_ARR")) m->unity_qs_arr = (uint32_t)v;
@@ -514,6 +624,14 @@ static void read_layout(module_t *m, const char *dir) {
         }
     }
     fclose(f);
+    if (m->is_arm32) {
+        if (!m->text_end || !m->image_size || !m->file_image_len || !m->tr_code_size)
+            die("%s: incomplete 32-bit translator layout header", path);
+        if (m->fps_cut_mode && (m->fps_cut_mode < m->file_image_len || (m->fps_cut_mode & 0x3fff) ||
+                                m->image_size > UINT32_MAX || m->fps_cut_mode != m->image_size - 0x4000))
+            die("%s: invalid 32-bit timing page", path);
+        return;
+    }
     if (!m->patch_off || m->key_page_off % 0x4000 || m->key_page_size != 0x4000 || seen != (1u << KEY_N) - 1)
         die("%s: the output comes from an old rewriter; rewrite the modules again with dm/tools/patch_nso.py", path);
     if (m->patch_off < 0 && (!m->image_size || !m->file_image_len || m->file_image_len % 0x4000 || m->patch_off % 0x4000 || m->key_page_off + m->key_page_size > m->image_size))
@@ -532,24 +650,62 @@ static void read_layout(module_t *m, const char *dir) {
 // the graphics layer decides the steps and paces presents (hle_nvn.c fstep_tick)
 uint8_t *dm_fps_state;
 int dm_fps_step_max;   // the largest step the stubs give the game (STEP_MAX in its fixups table; 0 = FSTEP_MAX): the frame step holds frames and pays back within it (hle_nvn.c)
+int dm_fps_variable;   // elapsed-time steps selected at startup on a build that implements them
+static int g_fstep_variable;
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
 static int g_fstep_t120;                  // the frame step stub takes ticks of 1/120 s (the FRAME_STEP_120 capability): the page's unit (+0x38) is 120, and 40 fps is taken
 static void install_fps_state(module_t *m) {
-    if (m->fps_state_off + 0x40 > m->size || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
+    size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : 0x40;
+    if (m->fstep_variable && (m->fps_state_off & 7)) die("%s: unaligned variable frame step state", m->name);
+    if (m->fps_state_off > m->size || m->size - m->fps_state_off < need || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name; dm_fps_step_max = (int)m->step_max;
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
     g_fstep_t120 = m->fstep_t120;
+    g_fstep_variable = m->fstep_variable;
 }
+static int g_fps_cut_active;
+int dm_fps_cut_active(void) { return g_fps_cut_active; }
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
 void dm_fps_state_apply(void) {
+    // Set the startup interval or runtime 60 fps cut mode after the launcher's settings are in place.
+    g_fps_cut_active = 0;
+    for (int i = 0; i < g_nmod; i++) {
+        module_t *m = &g_mod[i];
+        if (m->fps_cut_mode && !m->native_fps_blocked) {
+            const char *e = getenv("DM_FPS_TARGET");
+            int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
+            const char *src = e ? "DM_FPS_TARGET" : "game profile fps_target";
+            uint8_t on = t == 60 ? 1 : 0;
+            m->base[m->fps_cut_mode] = on;
+            g_fps_cut_active = 1;
+            if (t == 60)
+                LOG("%s: 60 fps patch enabled (%s)", m->name, src);
+            else if (t == 0 || t == 30)
+                LOG("%s: 60 fps patch off; original 30 fps timing kept (%s)", m->name, src);
+            else
+                LOG("[RED] %s: DM_FPS_TARGET=%s: runtime frame-rate patch supports 0, 30 or 60 fps; keeping original timing", m->name, e);
+        }
+        if (!m->fps_startup_interval || m->native_fps_blocked) continue;
+        const char *e = getenv("DM_FPS_TARGET");
+        int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
+        uint8_t interval = t == 60 ? 1 : t == 30 ? 2 : 0;
+        m->base[m->fps_startup_interval] = interval;
+        if (interval)
+            LOG("%s: startup frame interval %u vsyncs (%d fps; %s)", m->name, interval, t, e ? "DM_FPS_TARGET" : "game profile fps_target");
+        else if (t)
+            LOG("[RED] %s: startup frame interval supports 30 or 60 fps, keeping the game's choice", m->name);
+    }
     if (!dm_fps_state) return;
     const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
     // The step's unit, before the target: 120 (ticks of 1/120 s) for a stub that takes them, fixed for the run (nvn_fstep.h FSTEP_UNIT_OFF); 0 = vsyncs of 1/60 s
     uint32_t unit = g_fstep_t120 ? 120 : 0; __atomic_store_n((uint32_t *)(dm_fps_state + FSTEP_UNIT_OFF), unit, __ATOMIC_RELAXED);
     if (t == 40 && !g_fstep_t120) { LOG("[RED] DM_FPS_TARGET=40: this build's frame step takes whole vsyncs of 1/60 s only (no FRAME_STEP_120 stub), so 25 ms frames cannot be stepped; using 30"); t = 30; }
     if (t != 0 && t != 30 && t != 40 && t != 60) { LOG("[RED] DM_FPS_TARGET=%s: must be 0, 30%s or 60; using the game's own frame step", e, g_fstep_t120 ? ", 40" : ""); t = 0; }
+    const char *variable = getenv("DM_VARIABLE_STEP");
+    dm_fps_variable = g_fstep_variable && t == 60 && variable && !strcmp(variable, "1");
+    if (g_fstep_variable) memset(dm_fps_state + FSTEP_RATIO_OFF, 0, FSTEP_VARIABLE_SIZE - FSTEP_RATIO_OFF);
     nvn_fstep_target_put(dm_fps_state, (float)t);
     // Render scale of the 3D views (the stubs at Tears of the Kingdom's main+0xd5cc0, Breath of the Wild's main+0x1266880, Hades II's render size, Ocarina of Time's view-size
     // update): 1.0 keeps the game's own size and dynamic resolution; another factor fixes the size at that fraction (DM_RENDER_SCALE, 0.5 to the stub's largest scale: 1.0, or
@@ -599,7 +755,7 @@ void dm_fps_state_apply(void) {
         }
     }
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
-    LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
+    LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : dm_fps_variable ? "in measured frame intervals" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
 }
 static void install_key_page(module_t *m) {
     if (m->key_page_off + m->key_page_size > m->size) die("%s: key page out of range", m->name);
@@ -609,6 +765,18 @@ static void install_key_page(module_t *m) {
     for (int k = 0; k < KEY_N; k++) if (!page[m->key_idx[k]]) die("%s: key page entry %d is 0 (host key not created) -- the game would read TSD slot 0", m->name, k);
     if (mprotect(m->base + m->key_page_off, m->key_page_size, PROT_READ)) die("%s key page mprotect", m->name);
     if (m->fps_state_off) install_fps_state(m);
+    if (m->fps_startup_interval || m->liquid_render_period || m->fps_cut_mode) {
+        int n = (m->fps_startup_interval != 0) + (m->liquid_render_period != 0) + (m->fps_cut_mode != 0);
+        uint64_t off = m->fps_startup_interval ? m->fps_startup_interval : m->liquid_render_period ? m->liquid_render_period : m->fps_cut_mode;
+        uint64_t patch = m->patch_off < 0 ? (m->back_off ? m->back_off : m->image_size) : (uint64_t)m->patch_off;
+        if (m->fps_state_off || n > 1 ||
+            off != m->key_page_off + m->key_page_size || off > UINT32_MAX || off >= patch || off > m->size - 4)
+            die("%s: engine timing page out of range", m->name);
+    }
+    if (m->liquid_render_period) {
+        const float stock = 1000.0f / 30;
+        memcpy(m->base + m->liquid_render_period, &stock, sizeof stock);
+    }
 }
 
 static void register_gates(module_t *m, const char *dir) {
@@ -677,7 +845,64 @@ static relocs_t relocs_of(const module_t *m) {
     return r;
 }
 
+static uint32_t loaded_sym32(const char *name) {
+    for (int i = 0; i < g_nloaded; i++) {
+        void *p = module_sym(g_loaded[i], name);
+        if (p) return (uint32_t)((uintptr_t)p - (uintptr_t)g_guest32_base);
+    }
+    return 0;
+}
+int arm32_hle_is_forced(const char *name);
+int arm32_hle_implements(const char *name);
+
+static void relocate32(module_t *m) {
+    uint32_t rel = 0, relsz = 0, jmprel = 0, pltsz = 0;
+    for (const Elf32_Dyn *d = m->dyn32; d->d_tag; d++) switch (d->d_tag) {
+        case DT_REL: rel = d->d_un.d_ptr; break;
+        case DT_RELSZ: relsz = d->d_un.d_val; break;
+        case DT_JMPREL: jmprel = d->d_un.d_ptr; break;
+        case DT_PLTRELSZ: pltsz = d->d_un.d_val; break;
+    }
+    const Elf32_Rel *tabs[2] = { (const Elf32_Rel *)(m->base + rel), (const Elf32_Rel *)(m->base + jmprel) };
+    uint32_t ns[2] = { relsz / (uint32_t)sizeof(Elf32_Rel), pltsz / (uint32_t)sizeof(Elf32_Rel) };
+    int cnt[3] = {0}, nweak0 = 0;
+    for (int t = 0; t < 2; t++) {
+        for (uint32_t i = 0; i < ns[t]; i++) {
+            const Elf32_Rel *r = &tabs[t][i];
+            uint32_t *where = (uint32_t *)(m->base + r->r_offset);
+            unsigned type = ELF32_R_TYPE(r->r_info), si = ELF32_R_SYM(r->r_info);
+            if (type == R_ARM_RELATIVE) { *where += m->guest_base32; cnt[0]++; continue; }
+            const Elf32_Sym *s = &m->symtab32[si];
+            const char *nm = m->strtab + s->st_name;
+            uint32_t v = 0;
+            if (arm32_hle_is_forced(nm)) {
+                v = arm32_hle_register(nm);
+            } else if (s->st_shndx) {
+                uint32_t self = m->guest_base32 + s->st_value;
+                v = (ELF64_ST_BIND(s->st_info) == STB_LOCAL || ELF64_ST_VISIBILITY(s->st_other) != STV_DEFAULT) ? self : loaded_sym32(nm);
+                if (!v) v = self;
+            } else {
+                v = loaded_sym32(nm);
+                if (!v) {
+                    if (ELF64_ST_BIND(s->st_info) == STB_WEAK && !arm32_hle_implements(nm)) {
+                        v = 0;
+                        if (nweak0++ < 8) LOG("%s (arm32): undefined weak %s bound to 0", m->name, nm);
+                    } else {
+                        v = arm32_hle_register(nm);
+                    }
+                }
+            }
+            if (type == R_ARM_ABS32) { *where += v; cnt[1]++; }
+            else if (type == R_ARM_GLOB_DAT) { *where = v; cnt[1]++; }
+            else if (type == R_ARM_JUMP_SLOT) { *where = v; cnt[2]++; }
+            else die("%s (arm32): unsupported relocation type %u for %s", m->name, type, nm);
+        }
+    }
+    LOG("%s (arm32): reloc relative=%d abs/glob=%d jump=%d weak0=%d", m->name, cnt[0], cnt[1], cnt[2], nweak0);
+}
+
 static void relocate(module_t *m) {
+    if (m->is_arm32) { relocate32(m); return; }
     relocs_t rl = relocs_of(m);
     int cnt[3] = {0}, nint = 0, nweak0 = 0;
     unsigned nrelr = rl.relr ? relr_apply(m, rl.relr, rl.relrsz, (uint64_t)m->base) : 0;
@@ -961,6 +1186,32 @@ static uint8_t *jit_slot(module_t *m, uint64_t size, uint64_t pre) {
 }
 
 
+// The dense ARM index may be followed by sparse Thumb entries. Both platforms
+// consume the same file, including older images with no Thumb entries.
+static void arm32_index(module_t *m, uint32_t gbase, size_t imgsz, uint8_t *code, size_t code_size,
+                        const uint8_t *data, size_t size) {
+    uint32_t hdr[4];
+    if (size < sizeof hdr) die("%s: short tr.idx", m->name);
+    memcpy(hdr, data, sizeof hdr);
+    if (hdr[0] != ARM32_TR_MAGIC || hdr[1] != ARM32_TR_VERSION) die("%s: bad tr.idx magic/version", m->name);
+    size -= sizeof hdr;
+    uint32_t text = hdr[2];
+    if ((text & 3) || text > imgsz || text > size || hdr[3] > code_size) die("%s: invalid ARM index", m->name);
+    size_t extra = size - text;
+    if (extra % 8 || extra / 8 > text / 2) die("%s: invalid Thumb index size", m->name);
+    m->tr_off = malloc(size);
+    if (!m->tr_off) die("%s: cannot allocate tr.idx", m->name);
+    memcpy(m->tr_off, data + sizeof hdr, size);
+    const uint32_t *pairs = m->tr_off + text / 4;
+    for (size_t i = 0; i < extra / 4; i += 2) {
+        uint32_t pc = pairs[i], offset = pairs[i+1];
+        if (!(pc & 1) || pc >= text || (i && pc <= pairs[i-2]) || (offset & 3) || offset >= hdr[3])
+            die("%s: bad Thumb index entry at %#x", m->name, pc);
+    }
+    m->arm32_desc = (arm32_mod_desc_t){ gbase, text, code, m->tr_off, m->name, (uint32_t)imgsz, (uint32_t)(extra / 8) };
+    arm32_register_module(&m->arm32_desc);
+}
+
 #if TARGET_OS_IPHONE
 // iOS does not allow code loaded at run time to execute, and Apple allows an executable only one segment with execute permission (ITMS-90999): the image is compiled into this executable by dm/ios/tools/gen_embed.py --
 // the two code blocks (original text, patch area) are sections in __TEXT, and W (the rest of ro + data + bss) is a separate RW segment. The three blocks are not adjacent in the file; here one contiguous address range is reserved,
@@ -973,10 +1224,11 @@ static void remap_at(module_t *m, vm_address_t to, const void *from, unsigned lo
     if (kr != KERN_SUCCESS || a != to) die("%s vm_remap %p → %#lx (%#lx bytes) failed: %d", m->name, from, (unsigned long)to, size, kr);
     if ((cur & need) != need) die("%s permissions after vm_remap %#x, missing %#x", m->name, cur, need);
 }
-// The image the module sections are read from (front.h dm_set_game_image_header). getsectiondata takes any loaded image's header and applies its slide
+// The image the game's embedded sections (modules, NROs, JIT image) are read from (front.h dm_set_game_image_header). getsectiondata takes any loaded image's header and applies its slide
 #include "front.h"
-static const struct mach_header_64 *g_game_image = &_mh_execute_header;
-void dm_set_game_image_header(const void *mh) { g_game_image = mh; }
+static const struct mach_header_64 *g_game_image = DM_HOST_IMAGE;
+void dm_set_game_image_header(const void *mh) { g_game_image = mh ? mh : DM_HOST_IMAGE; }
+const struct mach_header_64 *dm_game_image_header(void) { return g_game_image; }
 #define IMAGE_MH g_game_image
 // The NRO modules (loader.c "NRO modules") are packed instead of getting sections of their own: a Mach-O file has at most 255 sections, and Super Smash Bros. Ultimate's 98 NROs would
 // take 294. gen_embed.py puts their pieces one after another, each 16K aligned, in __TEXT,__dm_nro_x0 / __DM_NRO_W,__img / __TEXT,__dm_nro_x1, and __DATA,__dm_nro_tab lists them:
@@ -997,7 +1249,48 @@ static int nro_pieces(const char *name, const uint8_t **x0, unsigned long *z0, c
     }
     return 0;
 }
+static uint32_t g_arm32_next_base = ARM32_MOD_START;
+
+static void map_image32(module_t *m, const char *dir) {
+    (void)dir;
+    if (!g_is_arm32) { g_is_arm32 = 1; arm32_runtime_init(); }
+    uint32_t gbase = (g_arm32_next_base + 0xFFFFu) & ~0xFFFFu;
+    size_t imgsz = (size_t)((m->image_size + 0xFFFFu) & ~0xFFFFu);
+    if (gbase + imgsz > ARM32_MOD_END) die("arm32: modules exceed %#x", ARM32_MOD_END);
+    g_arm32_next_base = gbase + (uint32_t)imgsz;
+    m->guest_base32 = gbase;
+    m->base = g_guest32_base + gbase;
+    m->size = imgsz;
+
+    char str[17], sw[17], six[17]; const char *g = embed_tag();
+    snprintf(str, sizeof str, "__dm%s%str", g, m->name);
+    snprintf(sw,  sizeof sw,  "__DM%s%sW",  g, m->name);
+    snprintf(six, sizeof six, "__dm%s%six", g, m->name);
+    unsigned long ztr = 0, zw = 0, zix = 0;
+    const uint8_t *xtr = getsectiondata(IMAGE_MH, "__TEXT", str, &ztr);
+    const uint8_t *w   = getsectiondata(IMAGE_MH, sw, "__img", &zw);
+    const uint8_t *xix = getsectiondata(IMAGE_MH, "__DATA", six, &zix);
+    if (!xtr || !w || !xix || (ztr & 0x3FFF) || ((uintptr_t)xtr & 0x3FFF))
+        die("%s arm32 embedded sections (%s / %s / %s) missing or misaligned", m->name, str, sw, six);
+    if (zw > imgsz) die("%s arm32 embedded image %#lx > %#zx", m->name, zw, imgsz);
+    if (mprotect(m->base, imgsz, PROT_READ | PROT_WRITE)) die("%s arm32 mprotect image (errno %d)", m->name, errno);
+    memcpy(m->base, w, zw);
+
+    // Reserve meta_page (16 KiB) + translated signed __TEXT code pages via vm_remap
+    vm_address_t tr_map = 0;
+    if (vm_allocate(mach_task_self(), &tr_map, ztr + 0x4000, VM_FLAGS_ANYWHERE) != KERN_SUCCESS)
+        die("%s arm32 vm_allocate tr (%#lx)", m->name, ztr);
+    *(uint32_t *)tr_map = gbase;
+    if (mprotect((void *)tr_map, 0x4000, PROT_READ)) die("%s arm32 mprotect meta_page", m->name);
+    remap_at(m, tr_map + 0x4000, xtr, ztr, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+    m->tr_map = (uint8_t *)tr_map; m->tr_map_size = ztr + 0x4000;
+
+    arm32_index(m, gbase, imgsz, (uint8_t *)(tr_map + 0x4000), ztr, xix, zix);
+    LOG("%s (arm32 iOS): guest %#x +%#zx  tr %p +%#lx", m->name, gbase, imgsz, (void *)(tr_map + 0x4000), ztr);
+}
+
 static void map_image(module_t *m, const char *dir) {
+    if (m->is_arm32) { map_image32(m, dir); return; }
     (void)dir;
     char sx0[17], sx1[17], dm[17]; const char *g = embed_tag();
     snprintf(sx0, sizeof sx0, "__dm%s%sx0", g, m->name); snprintf(sx1, sizeof sx1, "__dm%s%sx1", g, m->name); snprintf(dm, sizeof dm, "__DM%s%sW", g, m->name);
@@ -1029,7 +1322,10 @@ static void map_image(module_t *m, const char *dir) {
     // (KERN_INVALID_ARGUMENT), which stopped the app at launch on an iPhone at the first such NRO (found in PR #94)
     if (z1) remap_at(m, base + m->patch_off, x1, z1, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
     if (z2) remap_at(m, base + m->back_off, x2, z2, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
-    m->base = (uint8_t *)base; install_key_page(m);
+    m->base = (uint8_t *)base;
+    if (front && !m->nro && m->key_page_off > m->file_image_len)
+        dm_guest_file_map_bss(m->name, m->base + m->file_image_len, m->key_page_off - m->file_image_len);
+    install_key_page(m);
 }
 static void mod_span_init(int n) { (void)n; }
 uint8_t *dm_mod_rtld_slot(size_t *page_out) { (void)page_out; return NULL; }
@@ -1100,6 +1396,10 @@ static void undo_alias_cuts(module_t *m) {
         LOG("%s: %d cuts for a small alias region kept (DM_KEEP_ALIAS_CUTS=%s)", m->name, m->n_alias_cut, keep);
         return;
     }
+    if (DM_GAME_MEM_39BIT) {
+        LOG("%s: %d cuts for a small alias region kept (mem_39bit keeps the guest block below 2^39)", m->name, m->n_alias_cut);
+        return;
+    }
     size_t a = dm_alias_size();
     if (a < DM_SWITCH_ALIAS) {
         LOG("%s: %d cuts for a small alias region kept (alias region %#zx, needs %#llx to restore)", m->name, m->n_alias_cut, a, (unsigned long long)DM_SWITCH_ALIAS);
@@ -1117,7 +1417,51 @@ static void undo_alias_cuts(module_t *m) {
 
 // Seal the code area immediately after copying into anonymous pages (16 KB pages): [0, text_end) and the patch area are read-only+execute, and from then on any write to the code area crashes on the spot;
 // what lies between (ro and data on the same page can only go together) is writable
+static uint32_t g_arm32_next_base = ARM32_MOD_START;
+
+static void map_image32(module_t *m, const char *dir) {
+    if (!g_is_arm32) { g_is_arm32 = 1; arm32_runtime_init(); }
+    uint32_t gbase = (g_arm32_next_base + 0xFFFFu) & ~0xFFFFu;
+    size_t imgsz = (size_t)((m->image_size + 0xFFFFu) & ~0xFFFFu);
+    if (gbase + imgsz > ARM32_MOD_END) die("arm32: modules exceed %#x", ARM32_MOD_END);
+    g_arm32_next_base = gbase + (uint32_t)imgsz;
+    m->guest_base32 = gbase;
+    m->base = g_guest32_base + gbase;
+    m->size = imgsz;
+    if (mprotect(m->base, imgsz, PROT_READ | PROT_WRITE)) die("%s arm32 mprotect image (errno %d)", m->name, errno);
+
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%s.bin", dir, m->name);
+    size_t sz; uint8_t *raw = slurp(path, &sz);
+    if (sz > imgsz) die("%s: .bin %#zx > image_size %#zx", path, sz, imgsz);
+    memcpy(m->base, raw, sz);
+    free(raw);
+
+    // Map translated AArch64 code (.tr.bin) preceded by 16 KiB meta_page holding guest_base32
+    snprintf(path, sizeof path, "%s/%s.tr.bin", dir, m->name);
+    size_t tr_sz; uint8_t *tr_raw = slurp(path, &tr_sz);
+    size_t tr_pad = (tr_sz + 0x3FFFu) & ~0x3FFFull;
+    uint8_t *tr_map = mmap(NULL, tr_pad + 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (tr_map == MAP_FAILED) die("%s arm32 mmap tr (%#zx)", m->name, tr_pad);
+    *(uint32_t *)tr_map = gbase; // meta_page[0] at tr_base - 0x4000
+    uint8_t *tr_base = tr_map + 0x4000;
+    memcpy(tr_base, tr_raw, tr_sz);
+    free(tr_raw);
+    if (mprotect(tr_map, 0x4000, PROT_READ)) die("%s arm32 mprotect meta_page", m->name);
+    if (mprotect(tr_base, tr_pad, PROT_READ | PROT_EXEC)) die("%s arm32 mprotect tr_code", m->name);
+    sys_icache_invalidate(tr_base, tr_pad);
+    m->tr_map = tr_map; m->tr_map_size = tr_pad + 0x4000;
+
+    // Load .tr.idx (16-byte header + uint32_t tr_off[text_end / 4])
+    snprintf(path, sizeof path, "%s/%s.tr.idx", dir, m->name);
+    size_t idx_sz; uint8_t *idx_raw = slurp(path, &idx_sz);
+    arm32_index(m, gbase, imgsz, tr_base, tr_sz, idx_raw, idx_sz);
+    free(idx_raw);
+    LOG("%s (arm32): guest %#x +%#zx  tr %p +%#zx", m->name, gbase, imgsz, tr_base, tr_pad);
+}
+
 static void map_image(module_t *m, const char *dir) {
+    if (m->is_arm32) { map_image32(m, dir); return; }
     char path[1024]; snprintf(path, sizeof path, "%s/%s.patched.bin", dir, m->name);
     size_t sz; uint8_t *raw = slurp(path, &sz);
     if (m->patch_off < 0) {
@@ -1133,7 +1477,10 @@ static void map_image(module_t *m, const char *dir) {
         if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
         m->base = a + pre;
         memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - bl - fl); if (bl) memcpy(m->base + m->back_off, raw + sz - bl, bl);
-        free(raw); install_key_page(m); undo_alias_cuts(m);
+        free(raw);
+        if (!m->nro && m->key_page_off > m->file_image_len)
+            dm_guest_file_map_bss(m->name, m->base + m->file_image_len, m->key_page_off - m->file_image_len);
+        install_key_page(m); undo_alias_cuts(m);
         if (bl && mprotect(m->base + m->back_off, bl, PROT_READ | PROT_EXEC)) die("%s mprotect back patch", m->name);
         uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
         if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
@@ -1160,6 +1507,7 @@ const char *dm_module_dir(void) { return g_module_dir; }
 // The runtime linker gives each auto-loaded module the address of one shared callback slot.
 // nn::ro::InitializeForRuntime writes LookupGlobalManual through that pointer during SDK startup.
 static void init_rtld_manual_lookup(module_t *m) {
+    if (m->is_arm32) return;
     static void *lookup;
     const Elf64_Sym *s = module_find_export(m, "_ZN2nn2ro6detail36g_pLookupGlobalManualFunctionPointerE");
     if (s && s->st_value >= m->data_off &&
@@ -1184,13 +1532,13 @@ void load_modules(const char *dir, const char **names, int n) {
     }
     create_keys();
     jit_layout_init();
-    mod_span_init(n);
+    if (!g_mod[0].is_arm32) mod_span_init(n);
     for (int i = 0; i < n; i++) {
         module_t *m = &g_mod[i];
         t = now_ns(); map_image(m, m->dir); tm += now_ns() - t;   // On return the code area is already read-only+execute; from here on the loader only writes data
-        if (!i) tsd_check();
+        if (!i && !m->is_arm32) tsd_check();
         t = now_ns(); parse_dynamic(m); tp += now_ns() - t;
-        t = now_ns(); register_gates(m, m->dir); tg += now_ns() - t;
+        if (!m->is_arm32) { t = now_ns(); register_gates(m, m->dir); tg += now_ns() - t; }
         LOG("%s: base %p size %#zx%s%s", m->name, m->base, m->size, m->dir != g_module_dir ? " from " : "", m->dir != g_module_dir ? m->dir : "");
         m->loaded = 1; g_loaded[g_nloaded++] = m; g_nmod++;
     }
@@ -1218,6 +1566,11 @@ void run_module_inits(void) {
     for (int i = g_nmod - 1; i >= 0; i--) {
         module_t *m = &g_mod[i];
         if (!m->init || m->nro) continue;   // an NRO's init runs when the game loads it (hle_ro.c)
+        if (m->is_arm32) {
+            LOG("%s (arm32): DT_INIT +%#llx (init_array %llu entries)", m->name, m->init, m->init_arraysz / 4);
+            arm32_call(m->guest_base32 + (uint32_t)m->init, 0, 0, 0, 0);
+            continue;
+        }
         LOG("%s: DT_INIT +%#llx (init_array %llu entries)", m->name, m->init, m->init_arraysz / 8);
         ((void (*)(void))(m->base + m->init))();
         dm_exl_sync_all();   // flush any persistent MapProcessMemory views before earlier modules' (e.g. main's) DT_INIT runs

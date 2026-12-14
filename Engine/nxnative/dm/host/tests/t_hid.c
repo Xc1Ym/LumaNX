@@ -640,15 +640,15 @@ static void t_script(void) {
 }
 
 // DM_REC (GitHub issue #313): player 1's physical input written as DM_KEYS steps, read back by the DM_KEYS parser and played on the scripted path at the game's reads (keys_sync);
-// the game's view of every frame (buttons with their press latch, the shake, sticks, the touchscreen) is the same in the recording and the replay, to the recorder's stick and touch
-// steps, also for input that arrived after a frame's read
+// the game's view of every frame (buttons with their press latch, the shake, sticks, the touchscreen) is the same in the recording and the replay, sticks exactly and the touch
+// to the recorder's touch steps, also for input that arrived after a frame's read
 typedef struct { uint64_t btn; int32_t q[4]; int touch; int32_t tx, ty; } frame_view;
 enum { REC_FRAMES = 64, REC_END = 62 };
 static frame_view rec_live[REC_FRAMES], rec_replay[REC_FRAMES];
 static frame_view game_reads(void) {   // what the game reads in this frame (and consumes: the press latches, a new touch)
     NpadState s; fill(&s, 0, STYLE_FULLKEY);
     frame_view v = {(s.buttons & 0xffff) | ((atomic_load(&g_btn) | atomic_load(&g_sc_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE)};
-    int32_t a[4] = {s.lx, s.ly, s.rx, s.ry}; for (int i = 0; i < 4; i++) v.q[i] = (int32_t)lrint(a[i] * 100.0 / DM_STICK_MAX);
+    v.q[0] = s.lx; v.q[1] = s.ly; v.q[2] = s.rx; v.q[3] = s.ry;
     if ((v.touch = touch_down || touch_new)) { v.tx = (int32_t)lrintf(touch_x * 1000); v.ty = (int32_t)lrintf(touch_y * 1000); }
     touch_new = 0;
     return v;
@@ -664,7 +664,7 @@ static void t_rec(void) {
     CHECK(rec_open(path), "DM_REC opens its file");
     live_to(10); dm_input_set(DM_BTN_A, 0, 0, 0, 0);                         // the keyboard's A
     live_to(12); dm_pad_set(0, 16384, -8192, 0, 0);                          // the controller's left stick half right, a quarter down
-    live_to(13); dm_pad_set(0, 16400, -8200, 0, 0);                          // drift within a step: no new step
+    live_to(13); dm_pad_set(0, 16400, -8200, 0, 0);                          // a small move: a new step, the game read the new value
     live_to(15); dm_input_set(0, 0, 0, 0, 0);
     live_to(20); dm_pad_set(0, 0, 0, 0, 0);
     live_to(22); dm_input_set(DM_BTN_B, 0, 0, 0, 0); dm_input_set(0, 0, 0, 0, 0);   // B tapped between two reads: the latch hands it to frame 22's read, recorded there
@@ -673,6 +673,8 @@ static void t_rec(void) {
     live_to(31); dm_touch_set(&(dm_touch){0, .3f, .75f}, 1);
     live_to(32); dm_touch_set(&(dm_touch){0, .302f, .75f}, 1);               // moved within a step
     live_to(33); dm_touch_set(NULL, 0);
+    live_to(35); dm_pad_set(0, 40, -3, 0, 0);                                // a deflection far below a hundredth of full tilt: recorded and replayed as it is
+    live_to(37); dm_pad_set(0, 0, 0, 0, 0);
     live_to(40); dm_input_set(DM_BTN_ZR | DM_BTN_SHAKE, 0, 0, 0, 0);
     live_to(41); script_set(DM_BTN_X, 0, 0, 0, 0); dm_touch_script(&(dm_touch){0, .5f, .5f}, 1);   // scripted input (DM_KEYS, DM_CTL) is never recorded
                  game_reads(); script_set(0, 0, 0, 0, 0); dm_touch_script(NULL, 0);
@@ -685,18 +687,32 @@ static void t_rec(void) {
     dm_input_set(0, 0, 0, 0, 0); game_reads();
 
     char text[1024] = {0}; FILE *f = fopen(path, "r"); size_t n = f ? fread(text, 1, sizeof text - 1, f) : 0; if (f) fclose(f); text[n] = 0; unlink(path);
-    const char *want = "f10:A~f2,\nf12:A+L0.50/-0.25~f3,\nf15:L0.50/-0.25~f5,\nf22:B~f1,\nf30:T0.250x0.750~f1,\nf31:T0.300x0.750~f2,\nf40:ZR+Shake~f5,\nf51:X~f4,\nf60:Y~f2,\n";
+    const char *want = "f10:A~f2,\nf12:A+L0.500015/-0.250008~f1,\nf13:A+L0.500504/-0.250252~f2,\nf15:L0.500504/-0.250252~f5,\nf22:B~f1,\nf30:T0.250x0.750~f1,\nf31:T0.300x0.750~f2,\nf35:L0.001221/-0.000092~f2,\nf40:ZR+Shake~f5,\nf51:X~f4,\nf60:Y~f2,\n";
     CHECK(!strcmp(text, want), "DM_REC writes the expected DM_KEYS steps");
     if (strcmp(text, want)) fprintf(stderr, "recorded:\n%s", text);
 
     keys_parse(text);
-    CHECK(g_nsteps == 9, "the DM_KEYS parser reads every recorded step");
-    if (g_nsteps == 9) {
-        CHECK(g_steps[1].frame && g_steps[1].at == 12 && g_steps[1].fhold && g_steps[1].hold == 3 && g_steps[1].btn == DM_BTN_A && g_steps[1].lx == 16384 && g_steps[1].ly == -8192,
+    CHECK(g_nsteps == 11, "the DM_KEYS parser reads every recorded step");
+    if (g_nsteps == 11) {
+        CHECK(g_steps[1].frame && g_steps[1].at == 12 && g_steps[1].fhold && g_steps[1].hold == 1 && g_steps[1].btn == DM_BTN_A && g_steps[1].lx == 16384 && g_steps[1].ly == -8192,
               "a recorded step reads back as its frame, frame hold, buttons and stick");
-        CHECK(g_steps[4].tap && g_steps[4].tx == .25f && g_steps[4].ty == .75f && g_steps[6].btn == (DM_BTN_ZR | DM_BTN_SHAKE), "touches and the shake read back");
+        CHECK(g_steps[2].lx == 16400 && g_steps[2].ly == -8200, "a small stick move reads back to the same axis values");
+        CHECK(g_steps[5].tap && g_steps[5].tx == .25f && g_steps[5].ty == .75f && g_steps[8].btn == (DM_BTN_ZR | DM_BTN_SHAKE), "touches and the shake read back");
+        CHECK(g_steps[7].lx == 40 && g_steps[7].ly == -3, "a deflection far below a hundredth of full tilt reads back exactly");
     }
     CHECK(keys_framed(), "a recording is all frame steps held in frames: it is played at the game's reads");
+    {   // every axis value, written as the recorder writes it, reads back as the same value (the left stick's x and y, the right stick's y)
+        int wrong = 0, first = 0; char keys[160], line[200];
+        for (int32_t v = -DM_STICK_MAX; v <= DM_STICK_MAX; v++) {
+            if (!v) continue;
+            rec_state rs = {0}; rs.q[0] = v; rs.q[1] = -v; rs.q[3] = v; rec_keys(&rs, keys, sizeof keys);
+            snprintf(line, sizeof line, "f1:%s~f1,", keys); g_nsteps = 0; keys_parse(line);
+            if (g_nsteps != 1 || g_steps[0].lx != v || g_steps[0].ly != -v || g_steps[0].rx || g_steps[0].ry != v) { if (!wrong++) first = v; }
+        }
+        CHECK(!wrong, "every stick value the recorder writes reads back exactly");
+        if (wrong) fprintf(stderr, "%d stick values read back differently, the first %d\n", wrong, first);
+        g_nsteps = 0; keys_parse(text);
+    }
     touch_downs = 0; g_sync_next = g_sync_held = 0; atomic_store(&g_sync_on, 1);
     for (test_frame = 0; test_frame <= REC_END; test_frame++) rec_replay[test_frame] = game_reads();
     CHECK(touch_downs == 1, "a recorded drag replays as one finger that moves, not as taps");
@@ -704,7 +720,7 @@ static void t_rec(void) {
     int bad = -1;
     for (int i = 0; i < REC_END && bad < 0; i++) {
         const frame_view *a = &rec_live[i], *b = &rec_replay[i]; int same = a->btn == b->btn && a->touch == b->touch;
-        for (int k = 0; k < 4; k++) same &= abs(a->q[k] - b->q[k]) < REC_STICK_STEP;
+        for (int k = 0; k < 4; k++) same &= a->q[k] == b->q[k];
         if (a->touch) same &= abs(a->tx - b->tx) < REC_TOUCH_STEP && abs(a->ty - b->ty) < REC_TOUCH_STEP;
         if (!same) bad = i;
     }
@@ -919,7 +935,7 @@ static void t_motion_hid(void) {
 // touch points asked for only in handheld mode. Numbered apart (docked from the npad counter, 65536; handheld from 1), a game started docked dropped every touch after
 // leaving the dock: Unity's touch reader (Aokana main+0xd2bde0) takes a state only if its sampling number is above the last one it took, empty states included.
 // A read makes a sample only 4 ms after the newest one (or on a mode change) and keeps the last 16, newest first (the touch resource's 4 ms LIFO); the clock only moves forward here.
-static void touch_hist_clear(void) { g_touch_kept = 0; }
+static void touch_hist_clear(void) { g_touch_kept = 0; g_touch_started = 0; }
 static int64_t touch_num(const uint8_t *p) { int64_t v; memcpy(&v, p, 8); return v; }
 static int32_t touch_cnt(const uint8_t *p) { int32_t v; memcpy(&v, p + 8, 4); return v; }
 static int touch_guard(const uint8_t *buf, size_t from, size_t to) { for (size_t i = from; i < to; i++) if (buf[i] != 0xA5) return 0; return 1; }
@@ -967,6 +983,24 @@ static void t_touch_sampling(void) {
         CHECK(ok, "touch: states are the newest samples, newest first, the oldest dropped after 16");
     }
     CHECK(touch_guard(h, 0x290 * 16, sizeof h), "touch: a read for 20 states writes 16 and leaves the rest");
+    // The LIFO fills after initialization even if the game waits before reading it.
+    touch_hist_clear();
+    h_hid_InitTouch2(0, 0);
+    motion_now += 2 * TOUCH_GRID_NS;
+    memset(h, 0xA5, sizeof h);
+    CHECK(h_hid_TouchN_16(h, 16) == 3 && touch_guard(h, 3 * 0x290, sizeof h), "touch: a first read during startup only writes the elapsed samples");
+    touch_hist_clear();
+    h_hid_InitTouch();
+    motion_now += TOUCH_HIST * TOUCH_GRID_NS;
+    h_hid_InitTouch();   // reinitializing must not restart sampling
+    touch_stub_n = 1; touch_stub_attr[0] = 1;
+    memset(h, 0xA5, sizeof h);
+    CHECK(h_hid_TouchN_16(h, 16) == 16 && touch_cnt(h) == 1, "touch: the first read after startup has a full history and reports the current finger");
+    int startup_ok = touch_guard(h, 16 * 0x290, sizeof h);
+    for (int i = 1; i < 16; i++) startup_ok &= touch_num(h + i * 0x290) == touch_num(h) - i && touch_cnt(h + i * 0x290) == 0;
+    int32_t first_attr; memcpy(&first_attr, h + 0x10 + 8, 4);
+    CHECK(startup_ok && first_attr == 1, "touch: startup history is numbered, idle, and leaves the Start for the newest sample");
+    touch_stub_attr[0] = 0;
     // A smaller reader: n below the samples kept returns n, each state at the reader's own stride with its count clamped to N
     touch_stub_n = 3; motion_now += TOUCH_GRID_NS; h_hid_TouchN_16(h, 1);   // one sample with 3 fingers, then more
     for (int k = 0; k < 4; k++) { motion_now += TOUCH_GRID_NS; h_hid_TouchN_16(h, 1); }
@@ -1927,6 +1961,46 @@ static void t_single_joy_fallback(void) {
     CHECK(h_hid_SixHandles(h, 2, &id, STYLE_HANDHELD | STYLE_JOYLEFT) == 1 && h[0] == 6 && six_connected(h[0]), "one connected left sensor with the mixed style mask");
     CHECK(h_hid_VibHandles(h, 2, &id, STYLE_JOYLEFT) == 1 && h[0] == 6, "one left vibration handle");
     dm_input_set(0, 0, 0, 0, 0); npad_of(id, STYLE_JOYLEFT);
+    key_step rails = {0}; char keys[] = "SL+SR", recorded[32];
+    parse_keys(keys, &rails);
+    CHECK(rails.btn == (DM_BTN_RSL | DM_BTN_RSR), "script rail inputs use the whole controller's SL/SR buttons");
+    rec_keys(&(rec_state){.btn = rails.btn}, recorded, sizeof recorded);
+    CHECK(!strcmp(recorded, "SL+SR"), "recorded SL/SR round-trip through the script format");
+    h_hid_HoldType(JOY_HOLD_HORIZONTAL);
+    script_set(rails.btn, 12000, -9000, 0, 0);
+    st = npad_of(id, STYLE_JOYLEFT);
+    CHECK(st.buttons == (DM_BTN_LSL | DM_BTN_LSR), "both rail buttons reach the left Joy-Con");
+    CHECK(st.lx == -9000 && st.ly == -12000 && !st.rx && !st.ry, "sideways left Joy-Con receives the inverse stick rotation");
+    h_hid_SetStyles(STYLE_JOYRIGHT);
+    st = npad_of(id, STYLE_JOYRIGHT);
+    CHECK(st.buttons == (DM_BTN_RSL | DM_BTN_RSR), "both rail buttons reach the right Joy-Con");
+    CHECK(!st.lx && !st.ly && st.rx == 9000 && st.ry == 12000, "sideways right Joy-Con receives the inverse stick rotation");
+    script_set(0, 0, 0, 0, 0);
+    // Horizontal hold maps whole-controller L/R shoulders to SL/SR and rotates the sideways diamond back to upright Joy-Con buttons (no spurious L/R).
+    static const struct { uint64_t in, left, right; } hcases[] = {
+        {DM_BTN_L, DM_BTN_LSL, DM_BTN_RSL}, {DM_BTN_R, DM_BTN_LSR, DM_BTN_RSR},
+        {DM_BTN_L | DM_BTN_R, DM_BTN_LSL | DM_BTN_LSR, DM_BTN_RSL | DM_BTN_RSR},
+        {DM_BTN_ZL, DM_BTN_ZL, DM_BTN_ZR}, {DM_BTN_ZR, DM_BTN_ZL, DM_BTN_ZR},
+        {DM_BTN_A, DM_BTN_DOWN, DM_BTN_X}, {DM_BTN_B, DM_BTN_LEFT, DM_BTN_A},
+        {DM_BTN_X, DM_BTN_RIGHT, DM_BTN_Y}, {DM_BTN_Y, DM_BTN_UP, DM_BTN_B},
+        {DM_BTN_RIGHT, DM_BTN_DOWN, DM_BTN_X}, {DM_BTN_DOWN, DM_BTN_LEFT, DM_BTN_A},
+        {DM_BTN_UP, DM_BTN_RIGHT, DM_BTN_Y}, {DM_BTN_LEFT, DM_BTN_UP, DM_BTN_B},
+        {DM_BTN_LS | DM_BTN_PLUS, DM_BTN_LS | DM_BTN_MINUS, DM_BTN_RS | DM_BTN_PLUS},
+    };
+    for (size_t i = 0; i < sizeof hcases / sizeof hcases[0]; i++) {
+        dm_pad_set_player(0, hcases[i].in, 0, 0, 0, 0);
+        h_hid_SetStyles(STYLE_JOYLEFT);
+        CHECK(npad_of(id, STYLE_JOYLEFT).buttons == hcases[i].left, "horizontal JoyLeft maps sideways shoulders and face buttons");
+        h_hid_SetStyles(STYLE_JOYRIGHT);
+        CHECK(npad_of(id, STYLE_JOYRIGHT).buttons == hcases[i].right, "horizontal JoyRight maps sideways shoulders and face buttons");
+    }
+    dm_pad_set_player(0, 0, 0, 0, 0, 0);
+    h_hid_SetStyles(STYLE_FULLKEY);
+    script_set(rails.btn, 12000, -9000, 0, 0);
+    st = npad_of(id, STYLE_FULLKEY);
+    CHECK(!st.buttons && st.lx == 12000 && st.ly == -9000 && !st.rx && !st.ry, "full-key state keeps its axes and omits the rail buttons");
+    h_hid_HoldType(0);
+    script_set(0, 0, 0, 0, 0);
     dm_haptics_init(NULL, 0); dm_pad_players(1); h_hid_SetStyles(0xffffffffu);
 }
 
@@ -2038,6 +2112,17 @@ int main(void) {
         for (int i = 0; i < DM_PLAYERS; i++) pad_slot_take_lowest(&f, &o[i], "pad");
         CHECK(pad_slot_take_lowest(&f, &o[DM_PLAYERS], "pad") == -1, "press: none left when every player is held");
         CHECK(pad_slot_take_lowest(&f, NULL, "pad") == -1, "press: no owner, no slot");
+        // Reassign Players clears slots and remembered names, and waits for a held button to release before rejoining
+        pad_slots r = {0};
+        CHECK(pad_slot_take(&r, &x, "Xbox 1") == 0 && pad_slot_take(&r, &y, "Xbox 2") == 1, "reassign: initial slots 1 and 2");
+        pad_slots_reset(&r);
+        pad_slot_hold_until_release(&r, &x);
+        CHECK(!pad_slot_mask(&r) && !pad_slot_ready(&r, &x, DM_BTN_A), "reassign: held button on old P1 does not immediately rejoin");
+        CHECK(pad_slot_ready(&r, &y, DM_BTN_A) && pad_slot_take_lowest(&r, &y, "Xbox 2") == 0, "reassign: second pad takes player 1");
+        CHECK(!pad_slot_ready(&r, &x, 0) && pad_slot_ready(&r, &x, DM_BTN_A) && pad_slot_take_lowest(&r, &x, "Xbox 1") == 1, "reassign: released then pressed pad takes player 2");
+        pad_slots_reset(&r);
+        pad_slot_hold_until_release(&r, &x);
+        CHECK(pad_slot_free(&r, &x) == -1 && pad_slot_ready(&r, &x, DM_BTN_A), "reassign: disconnect clears held-until-release entry so a reused address is not blocked");
     }
     t_bind_gap();
     printf("hid players: %d checks, %d failed\n", checks, fails);

@@ -50,7 +50,8 @@ static OSStatus vt_test_create(CFAllocatorRef allocator, CMVideoFormatDescriptio
     return vt_create_status;
 }
 
-uint64_t now_ns(void) { return 1; }
+static _Atomic uint64_t test_now = 1;
+uint64_t now_ns(void) { return atomic_load(&test_now); }
 __thread _Atomic int dm_host_work;   // hle_thread.c
 void dm_host_helper_qos(qos_class_t q) { (void)q; }   // hle_thread.c: the decoder's thread keeps the default class in the unit test
 static struct { void *ev; int bound, set; pthread_t by; } g_ev[16];   // by: the thread that signalled it last
@@ -385,6 +386,32 @@ int main(void) {
     assert(dm_movie_hz() == 60);
     assert(!h_cv_vp9flush(dec) && dm_movie_hz() == 60);
     assert(!h_cv_vp9stop(dec) && dm_movie_hz() == 0);
+    // Under a 30 fps target (issue #4073): a time-paced 60 fps stream (2 pictures per present) keeps dm_movie_hz() == 0; a starved 1-picture-per-present stream lifts to 60,
+    // keeps its lift across a Flush (loop), and ends on Stop
+    {   uint64_t pres = 1, t = 10000000000ull;
+        atomic_store(&test_now, t); dm_movie_present(pres, 30);
+        for (int f = 0; f < 10; f++) {
+            t += 33333333; atomic_store(&test_now, t); dm_movie_present(++pres, 30);
+            for (int j = 0; j < 2; j++) {
+                h_cv_vp9rel(dec, 1, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 1);
+                assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, (int64_t)(f * 2 + j) * 16666667, false));
+                settle(dec); assert(h_gs_trywait(&sync));
+            }
+            assert(dm_movie_hz() == 0);
+        }
+        assert(!h_cv_vp9stop(dec) && dm_movie_hz() == 0);
+        // Starved 1-picture-per-present 60 fps stream: pictures pre-decoded in held[] (decoded == 0 on release) lift after MD_RATE_PICS
+        for (int k = 0; k < MD_RATE_PICS; k++) {
+            assert(!h_cv_vp9submit(&id, dec, vp9, sizeof vp9, 2000000000 + (int64_t)k * 16666667, false));
+            settle(dec);
+            t += 33333333; atomic_store(&test_now, t); dm_movie_present(++pres, 30);
+            h_cv_vp9rel(dec, 1, sync); assert(!h_cv_vp9acq(&idx, &sync, dec) && idx == 1 && h_gs_trywait(&sync));
+        }
+        assert(dm_movie_hz() == 60);
+        assert(!h_cv_vp9flush(dec) && dm_movie_hz() == 60);
+        assert(!h_cv_vp9stop(dec) && dm_movie_hz() == 0);
+        dm_movie_present(0, 0);
+    }
     assert(!h_cv_vp9fin(dec) && !cv_of(dec) && !g_ev[ev_slot(ev)].bound);
     // A decoder initialised again in the same memory, cleared in between (Donkey Kong Bananza's second movie): its event is bound anew.
     // Finalized with packets it has not decoded: its thread ends first, and they go with it
@@ -439,16 +466,29 @@ int main(void) {
     {   _Alignas(16) static uint8_t dh[0x400], ph[0x40], mh[64 * 64 * 4]; static uint8_t yuv[64 * 64 * 3 / 2];
         cv_pref p64 = h_cv_pref(64, 64, 3, 0);
         assert(!h_cv_poolsize(&size, &align, &p64, 1) && !h_cv_pool(ph, mh, size, &p64, 1, 0));
-        assert(!h_cv_h264init2(dh, 0x10000, 64, 64, 1, 1, 3, NULL, 0) && cv_of(dh) && cv_of(dh)->codec == CV_H264 && cv_of(dh)->avc);
+        assert(!h_cv_h264init2(dh, 0x10000, 128, 96, 1, 1, 3, NULL, 0) && cv_of(dh) && cv_of(dh)->codec == CV_H264 && cv_of(dh)->avc);
         assert(!h_cv_h264reg(dh, 0, ph, 0) && !h_cv_h264acq(&idx, &sync, dh));
         h_cv_h264rel(dh, 0, sync); assert(!h_cv_h264acq(&idx, &sync, dh) && !h_gs_trywait(&sync));
         assert(!h_cv_h264submit(&id, dh, h264, sizeof h264, 5000000, true));   // end of stream: VideoToolbox gives its picture out
         settle(dh); assert(h_gs_trywait(&sync));
         assert(!h_cv_h264props(&w, &h, &cw, &ch, &ts, &eos, dh, 0) && w == 64 && h == 64 && ts == 5000000 && eos);
+        assert(pool_of(ph)->img[0] && pool_of(ph)->img[0]->cs == VPX_CS_BT_601 && pool_of(ph)->img[0]->range == VPX_CR_STUDIO_RANGE);
         assert(!h_cv_nv12(ph, 0, 0, 0, 64, 64, yuv, 64, 4096, yuv + 4096, 64, 2048));
         for (int i = 0; i < 4096; i++) assert(abs(yuv[i] - 81) <= 4);
         for (int i = 4096; i < 6144; i += 2) { assert(abs(yuv[i] - 90) <= 6); assert(abs(yuv[i + 1] - 240) <= 6); }
+        assert(!cv_of(dh)->avc->locked);   // the take loop released VideoToolbox's pixel buffer on its terminating call
         assert(!h_cv_h264fin(dh) && !cv_of(dh)); h_cv_poolfin(ph);
+        // Direct NV12 plane view (mavc_take_picture): locked planes without an intermediate buffer, unlocked on next call or drop, refused in RGBA mode
+        mavc *c = mavc_new(NULL); mavc_picture hp = {0};
+        assert(!mavc_decode(c, h264, sizeof h264, 4242));
+        assert(mavc_take_picture(c, 1, &hp) == 1 && c->locked && hp.w == 64 && hp.h == 64 && hp.pts_us == 4242 && hp.matrix == 1);
+        for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) assert(abs(hp.y[(size_t)y * hp.ystride + x] - 81) <= 4);
+        for (int y = 0; y < 32; y++) for (int x = 0; x < 64; x += 2) { assert(abs(hp.uv[(size_t)y * hp.uvstride + x] - 90) <= 6); assert(abs(hp.uv[(size_t)y * hp.uvstride + x + 1] - 240) <= 6); }
+        assert(!mavc_take_picture(c, 1, &hp) && !c->locked);
+        assert(!mavc_decode(c, h264, sizeof h264, 5252) && mavc_take_picture(c, 1, &hp) == 1 && c->locked);
+        mavc_drop(c); assert(!c->locked);
+        mavc_set_rgba(c); assert(!mavc_decode(c, h264, sizeof h264, 6262) && !mavc_take_picture(c, 1, &hp) && mavc_queued(c) == 1);
+        mavc_free(c);
     }
     {   // AV1: a decoder of its own codec through SDK 22's entry point, whose last two arguments lie on the stack (the guest's 8-byte slots), and a packet with no sequence header yet gives no picture
         uint8_t da[0x400]; memset(da, 0, sizeof da);

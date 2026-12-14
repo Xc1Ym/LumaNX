@@ -1,4 +1,6 @@
-"""Prevent a release rebuild from deleting a live app's runtime dependencies."""
+"""Keep signing and publication failures from replacing a working app."""
+from contextlib import redirect_stderr
+from io import StringIO
 from pathlib import Path
 import os
 import shutil
@@ -25,6 +27,23 @@ class PackageGuardTests(unittest.TestCase):
     def tearDown(self): self.tmp.cleanup()
     def ps(self,code=0,executables=''):
         return patch('package.subprocess.run',return_value=SimpleNamespace(returncode=code,stdout=executables))
+    def test_adhoc_signing_retries_timestamp_error_and_verifies_signature(self):
+        timestamp_error = 'libclrgc.dylib: timestamps differ by 182 seconds - check your system clock\n'
+        results = [SimpleNamespace(returncode=1, stderr=timestamp_error), SimpleNamespace(returncode=0)]
+        binary = self.staged/'libclrgc.dylib'
+        output = StringIO()
+        with patch('package.subprocess.run', side_effect=results+[None]) as run, redirect_stderr(output):
+            package.sign_adhoc(binary)
+        sign = ['codesign', '--force', '--timestamp=none', '--sign', '-', str(binary)]
+        self.assertEqual([call.args[0] for call in run.call_args_list], [sign, sign, ['codesign', '--verify', '--strict', str(binary)]])
+        self.assertIn(timestamp_error, output.getvalue())
+    def test_adhoc_signing_reports_other_errors_without_retry(self):
+        binary = self.staged/'libclrgc.dylib'
+        failure = SimpleNamespace(returncode=1, stderr='resource fork not allowed')
+        with patch('package.subprocess.run', return_value=failure) as run:
+            with self.assertRaisesRegex(RuntimeError, 'resource fork not allowed'):
+                package.sign_adhoc(binary)
+        run.assert_called_once()
     def test_native_app_or_runtime_child_blocks_replacement(self):
         for path in ('Contents/MacOS/LumaNX','Contents/Resources/Runtime/python/bin/python3.14','Contents/Resources/Runtime/bin/spirv-cross'):
             with self.subTest(path=path),self.ps(executables=str(self.target/path)+'\n'):

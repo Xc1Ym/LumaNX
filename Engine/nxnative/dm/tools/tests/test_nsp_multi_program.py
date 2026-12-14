@@ -192,7 +192,7 @@ class EndToEndBuildOrder(unittest.TestCase):
         os.environ.pop('DM_GAMES_DIR', None)
         os.environ.pop('DM_GAMES_FIRST', None)
 
-    def run_provisional_collection(self, platform: str):
+    def run_provisional_collection(self, platform: str, *, capture=False):
         events = []
         fam = {'base': self.nsps / 'base.nsp', 'base_version': 0, 'updates': [], 'dlc': []}
         profile_root = self.nsps / f'{APP:016X}_build' / 'profile'
@@ -238,7 +238,7 @@ class EndToEndBuildOrder(unittest.TestCase):
             out_ipa.write_bytes(b'ipa')
             return 0
 
-        def fake_rewrite(py, repo, exefs, patched, env, logs, g, prov):
+        def fake_rewrite(py, repo, exefs, patched, env, logs, g, prov, **_kw):
             events.append(('rewrite', g.id))
             patched.mkdir(parents=True, exist_ok=True)
             (patched / 'main.patched.bin').write_bytes(b'code')
@@ -248,6 +248,12 @@ class EndToEndBuildOrder(unittest.TestCase):
             (sh / 'vk').mkdir(parents=True, exist_ok=True)
             (sh / 'vk/k.metallib').write_bytes(b'lib')
             return sh
+
+        def fake_capture(repo, game, patched, work, env, logs, g, api):
+            programs = env.get('DM_PROGRAMS')
+            rows = Path(programs).read_text().splitlines() if programs else []
+            events.append(('capture', g.id, rows))
+            return game / 'vk_capture'
 
         args = nsp.parse_args([str(self.nsps), '-k', str(self.keys), '--platform', platform, '--no-heap-check', '--app-name', 'ACA Vol.9'])
         said = []
@@ -263,9 +269,9 @@ class EndToEndBuildOrder(unittest.TestCase):
                 ('check_prereqs', {}), ('find_nx_extract', {'return_value': Path('/bin/true')}),
                 ('extract', {'side_effect': fake_extract}), ('extract_html', {}), ('check_formats', {}),
                 ('check_versions_aarch64', {}), ('free_gb', {'return_value': 100}),
-                ('build_sources', {'return_value': {'graphics': ('vulkan', 'test'), 'vk_capture': (False, '')}}),
+                ('build_sources', {'return_value': {'graphics': ('vulkan', 'test'), 'vk_capture': (capture, '')}}),
                 ('rewrite', {'side_effect': fake_rewrite}), ('chain_header', {}), ('uses_jit', {'return_value': False}),
-                ('build_vk_shaders', {'side_effect': fake_vk_shaders}),
+                ('build_vk_shaders', {'side_effect': fake_vk_shaders}), ('capture_shaders', {'side_effect': fake_capture}),
                 ('discover_sibling_programs', {'side_effect': fake_discover}),
                 ('mac_host', {'side_effect': fake_mac_host}), ('mac_app', {'side_effect': fake_mac_app}),
                 ('run', {'side_effect': fake_build_ipa}), ('say', {'side_effect': said.append}),
@@ -313,6 +319,17 @@ class EndToEndBuildOrder(unittest.TestCase):
         rows = [ln for ln in Path(ipa_event[2]).read_text().splitlines() if not ln.startswith('#')]
         self.assertEqual([r.split('\t')[:2] for r in rows], [['0', f'{APP:016X}'], ['6', f'{APP + 6:016X}']])
 
+    def test_child_shader_capture_can_mount_program_zero_romfs(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop('DM_PROGRAMS', None)
+            events, _, _ = self.run_provisional_collection('mac', capture=True)
+        root_romfs = self.nsps / f'{APP:016X}_build/extract/v0/RomFS'
+        captures = [event for event in events if event[0] == 'capture']
+        self.assertEqual(captures, [
+            ('capture', f'{APP:016X}', []),
+            ('capture', f'{APP + 6:016X}', [f'0\tDM_ROMFS={root_romfs}']),
+        ])
+
 
 class PackAppProgramsTsv(unittest.TestCase):
     def test_child_without_shader_map_omits_nvn_shmap(self):
@@ -341,6 +358,47 @@ class PackAppProgramsTsv(unittest.TestCase):
         self.assertTrue(rows[1].startswith('6\t'))
         self.assertNotIn('DM_NVN_SHMAP=', rows[1])
         self.assertIn('DM_PROGRAM=6', rows[1])
+
+
+class Switch2EditionOptionalSibling(unittest.TestCase):
+    """A Switch 1 profile that also serves as program 0 of a Switch 2 Edition (e.g. Jamboree 0100… listing 1=0400…)
+    must pack program 1 only when the input actually carries that Switch 2 sibling, so standalone Switch 1 builds stay intact."""
+    S1 = 0x0100F00000010000
+    S2 = 0x0400F00000010001
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.args = nsp.parse_args([str(self.tmp)])
+
+    def test_standalone_switch1_inputs_skip_absent_switch2_sibling(self):
+        g = make_profile(self.tmp / 'profiles', self.S1, programs=f'1={self.S2:016X}')
+        nup_s1_only = types.SimpleNamespace(siblings={})
+        for label, fam in (
+            ('Switch 1 NSP', {'base': self.tmp / 'base.nsp', 'updates': [], 'dlc': []}),
+            ('Switch 1 NUP', {'base': object(), 'updates': [], 'dlc': [], 'nup': nup_s1_only}),
+            ('Switch 1 dump', {'base': self.tmp / 'base', 'updates': [], 'dlc': [], 'dump': True}),
+            ('existing build', {'base': None, 'updates': [], 'dlc': [], 'extracted': True}),
+        ):
+            with self.subTest(label=label), mock.patch.object(nsp, 'main', side_effect=AssertionError('must not pack absent Switch 2 sibling')):
+                self.assertEqual(nsp.other_programs(self.args, g, app=self.S1, fam=fam, nsp_dir=self.tmp), {})
+
+    def test_switch2_edition_nup_and_same_family_collection_still_pack_siblings(self):
+        g_ed = make_profile(self.tmp / 'profiles', self.S1, programs=f'1={self.S2:016X}')
+        nup_ed = types.SimpleNamespace(siblings={1: (self.S2, object(), {})})
+        seen = []
+        def fake_main(sub):
+            seen.append(sub.program); return {'tid': self.S2}
+        with mock.patch.object(nsp, 'main', side_effect=fake_main), mock.patch.object(nsp, 'say'):
+            got = nsp.other_programs(self.args, g_ed, app=self.S1, fam={'nup': nup_ed}, nsp_dir=self.tmp)
+        self.assertEqual((seen, got), ([1], {1: {'tid': self.S2}}))
+
+        # Same-family Switch 1 multi-program collection (0100…000 -> 0100…001) remains strict even when absent from fam.
+        g_coll = make_profile(self.tmp / 'profiles_coll', self.S1, programs=f'1={self.S1 + 1:016X}')
+        seen.clear()
+        with mock.patch.object(nsp, 'main', side_effect=fake_main), mock.patch.object(nsp, 'say'):
+            nsp.other_programs(self.args, g_coll, app=self.S1, fam={'base': self.tmp / 'base.nsp'}, nsp_dir=self.tmp)
+        self.assertEqual(seen, [1])
 
 
 if __name__ == '__main__':

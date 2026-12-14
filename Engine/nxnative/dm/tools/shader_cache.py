@@ -2,8 +2,8 @@
 # The shader build's compile cache, one file per translation chain version (a generation): <cache folder>/cas-<chain>.db, read and written in place. It was a folder of a few files per shader (Metroid Dread: 84,541 files), kept as a tar between builds and unpacked
 # for each build that ran. Nothing is unpacked now: an entry goes in and comes out by its name, and a file a tool needs is written only then.
 # SQLite, as it is in Python and takes several writers: dmsh_build.py's threads share one connection (its worker processes use that one too, through this process: Served). Regression builds share their own per-game file, with read-only reuse of the player's cache.
-# Generations: a chain's build writes only its own file. Its per-shader entries never hit another chain's (their digests cover the chain), and the Metal compiles it reuses from an older generation
-# (keyed by the MSL, the convention and the compiler alone) are copied into its file when it takes them (for_chain). After a successful build the NSP script removes the other generations whole
+# Generations: a chain's build writes only its own file. Older generations supply matching shader outputs (dmsh_build.shader_key covers their inputs, code and tools) and Metal compiles
+# (keyed by MSL, convention and compiler). Both are copied into the current file on read (for_chain). After a successful build the NSP script removes the other generations whole
 # (drop_generations): an old chain, a stopped build of one, or a development build of another chain is one file, removed or deleted by hand without a vacuum. cas.db, the one file from before
 # generations, holding every chain's entries, is the oldest generation and goes the same way.
 # Two tables: entry (name, the blob it names, when it was written) and blob (the bytes, once each, stored as a standard Zstd frame when smaller than raw). A library kept under its MSL's digest and under its shader's digest was one APFS clone of the other; inside
@@ -11,13 +11,18 @@
 # It only saves work: a damaged file costs the work it held and is made anew, and a full drive is one [RED] line. An entry is written and read whole, so its file is never seen half written.
 # Names, as in the folder this replaces: metallib/<target>/<digest>[_x].metallib (dmsh_mtlcache.py), shader/<digest>/<mac|ios>/<output>, index/<key>.json, variant/<digest>/<file> (dmsh_build.py).
 # Not part of the translation chain: it decides no output (dmsh_chain.py), like dmsh_mtlcache.py.
-import contextlib, fcntl, hashlib, json, multiprocessing, os, re, shutil, sqlite3, tarfile, threading, time
+import contextlib, fcntl, hashlib, json, multiprocessing, os, re, shutil, sqlite3, sys, tarfile, threading, time
 from pathlib import Path
 
-try: from compression import zstd
-except ImportError:
-    try: from backports import zstd   # pyright: ignore[reportMissingImports]  # optional before Python 3.14
-    except ImportError: zstd = None
+_TOOLS = str(Path(__file__).resolve().parent)
+if _TOOLS not in sys.path: sys.path.insert(0, _TOOLS)
+from decomp import zstd_mod
+
+try: import vol_space   # beside this module in dm/tools
+except ImportError: vol_space = None
+
+try: zstd = zstd_mod()
+except ImportError: zstd = None
 
 # v2 schema stores (codec, payload) instead of v1's raw (data) column so older checkouts fail closed with "no such column: b.data" instead of reading Zstd bytes as raw libraries.
 SCHEMA = ('CREATE TABLE IF NOT EXISTS blob(id INTEGER PRIMARY KEY, hash BLOB UNIQUE NOT NULL, codec INTEGER NOT NULL, payload BLOB NOT NULL)',
@@ -27,6 +32,7 @@ _TLS = threading.local()
 SHADER_ENTRY = re.compile(r'shader/([0-9a-f]{64})/')
 WAIT = 600   # seconds another process's write may hold this one up
 _DAMAGED = ('malformed', 'not a database', 'disk image')
+NETWORK_FS = ('smbfs', 'nfs', 'afpfs', 'webdav')   # network file systems where SQLite WAL (-shm mmap + POSIX locks) and synchronous=OFF risk corruption
 DBMOVED = 1032   # SQLITE_READONLY_DBMOVED, an error's sqlite_errorcode (Python 3.11+)
 READ_ONLY = None   # set only by --run: the harness supplies this module to older SQLite-based builders too
 GENERATION = re.compile(r'cas-([0-9a-f]{12})\.db')   # a chain's file in a cache folder
@@ -65,15 +71,19 @@ def generations(folder):
     try: names = os.listdir(folder)
     except OSError: return []
     def when(p):
-        try: return max(os.path.getmtime(p + s) for s in ('', '-wal') if os.path.exists(p + s))
-        except (OSError, ValueError): return 0
+        # Opening a read-only generation can create a new empty WAL. Ignore its timestamp until it holds data.
+        try: written = os.path.getmtime(p)
+        except OSError: return 0
+        try: wal = os.stat(p + '-wal')
+        except OSError: return written
+        return max(written, wal.st_mtime) if wal.st_size else written
     gens = sorted((os.path.join(folder, n) for n in names if GENERATION.fullmatch(n)), key=when, reverse=True)
     return gens + ([os.path.join(folder, LEGACY)] if LEGACY in names else [])
 
 
 class _ReadOnly:
     """Live SQLite readers of other compile cache files, asked in order: mode=ro sees a writer's committed WAL, never migrates, repairs or writes them. Mutable index/stage bookkeeping is local to each build.
-    prefixes: the names they serve (an older generation serves only its Metal compiles: a per-shader entry of another chain never hits)"""
+    prefixes: the content-addressed names they serve"""
     def __init__(self, paths, say, prefixes=('shader/', 'variant/', 'metallib/')):
         self.say, self.lock, self.prefixes, self.dbs, self._v2 = say, threading.RLock(), prefixes, [], {}
         for p in map(os.fspath, paths):
@@ -183,11 +193,13 @@ class _Files:   # an entry from or to a file, by get and put
 class Store(_Files):
     def __init__(self, path, say=print, *, readonly=None, older=()):
         """readonly: another cache (a file, or a cache folder's generations) whose shared entries are read, never copied (regress.py's fallback to the player's).
-        older: the files of earlier generations of this one (for_chain), whose Metal compiles are copied into this file when they are read"""
+        older: the files of earlier generations of this one (for_chain), whose matching shaders and Metal compiles are copied here on read"""
         self.path, self.say = os.fspath(path), say
         self.lock = threading.RLock()   # one connection, for dmsh_build.py's threads: a read or a write of an entry takes microseconds next to a compile
         self.readers, self.wal, self.opener, self.v2 = {}, False, threading.get_ident(), True   # each other thread's own connection for get, read-only (_reader), where the file's log lets a reader stand beside the writer
         self.full = False   # set by the first write that fails (a full drive): no later write is tried, and the batch it was part of is rolled back
+        self.resets = 0   # incremented whenever _damage() wipes and recreates the database file
+        self.network = bool(vol_space and vol_space.fs_type(self.path) in NETWORK_FS)
         self.outer = False   # inside the outermost batch: SQLite may end the transaction itself on a failed write, so its own flag cannot tell
         source = readonly if readonly is not None else READ_ONLY
         if source and os.path.realpath(source) == os.path.realpath(self.path): raise ValueError('the writable and read-only shader caches must differ')
@@ -201,7 +213,7 @@ class Store(_Files):
         sources = generations(source) if source and os.path.isdir(source) else [source] if source else []
         self.readonly = _ReadOnly([p for p in sources if os.path.realpath(p) != own], say) if source else None
         older = [p for p in map(os.fspath, older) if os.path.realpath(p) != own]
-        self.older = _ReadOnly(older, say, ('metallib/',)) if older else None
+        self.older = _ReadOnly(older, say, ('metallib/', 'shader/')) if older else None
         self._open()
 
     def _connect(self): return sqlite3.connect(self.path, timeout=WAIT, check_same_thread=False, isolation_level=None)
@@ -223,9 +235,15 @@ class Store(_Files):
 
     def _prepare(self):   # the file's settings and tables; each step does nothing to a file that has them, so a reopened file takes it again
         self.db.execute('PRAGMA page_size=16384'); self.db.execute('PRAGMA auto_vacuum=INCREMENTAL')   # both only before the first table
-        # WAL: a reader in another process does not wait for a writer, and a commit needs no fsync. A drive that cannot share its memory file stays on the rollback journal, unsynced: a stop costs the cache at worst
-        self.wal = self.db.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower() == 'wal'
-        self.db.execute('PRAGMA synchronous=NORMAL' if self.wal else 'PRAGMA synchronous=OFF')
+        if self.network:
+            # Network file systems (SMB, NFS, ...) cannot safely share WAL's -shm mmap or tolerate synchronous=OFF; stay single-connection with a rollback journal.
+            self.db.execute('PRAGMA journal_mode=DELETE')
+            self.wal = False
+            self.db.execute('PRAGMA synchronous=NORMAL')
+        else:
+            # WAL: a reader in another process does not wait for a writer, and a commit needs no fsync. A drive that cannot share its memory file stays on the rollback journal, unsynced: a stop costs the cache at worst
+            self.wal = self.db.execute('PRAGMA journal_mode=WAL').fetchone()[0].lower() == 'wal'
+            self.db.execute('PRAGMA synchronous=NORMAL' if self.wal else 'PRAGMA synchronous=OFF')
         if 'data' in _blob_cols(self.db):
             self.v2 = False   # existing legacy raw cache (v1): read and write raw in place without rewriting
             self.db.execute(SCHEMA[1])
@@ -235,6 +253,7 @@ class Store(_Files):
 
     def _damage(self, e, force=False):   # True when e says the file is damaged, which is now made anew
         if not force and not any(w in str(e) for w in _DAMAGED): return False
+        self.resets += 1
         self.say(f'[RED] the shader compile cache {self.path} is damaged, and is made anew: {e}')
         self._close_readers()
         with contextlib.suppress(sqlite3.Error): self.db.close()
@@ -397,14 +416,14 @@ class Store(_Files):
         A write that fails in it, or its commit, fails all of it: it is rolled back and full is set, which a caller holding files for it checks once the batch is over (dmsh_build.py's commit)"""
         with self.lock:
             if self.outer or self.db.in_transaction: yield; return
-            was = self.full
+            was, was_resets = self.full, self.resets
             self.db.execute('BEGIN IMMEDIATE'); self.outer = True
             try: yield
             except BaseException:
                 if self.db.in_transaction: self.db.rollback()
                 raise
             else:
-                if self.full and not was:
+                if (self.full and not was) or self.resets != was_resets:
                     if self.db.in_transaction: self.db.rollback()
                 else:
                     try: self.db.commit()
@@ -412,6 +431,10 @@ class Store(_Files):
                         with contextlib.suppress(sqlite3.Error):
                             if self.db.in_transaction: self.db.rollback()
                         self._unwritable(e)
+                    except sqlite3.DatabaseError as e:
+                        with contextlib.suppress(sqlite3.Error):
+                            if self.db.in_transaction: self.db.rollback()
+                        if not self._damage(e): raise
             finally: self.outer = False
 
     def prune_shaders(self, keep, since):
@@ -450,15 +473,16 @@ class Store(_Files):
 
     def holds(self, prefix): return bool(self._run('SELECT 1 FROM entry WHERE name>=? AND name<? LIMIT 1', prefix, prefix + '\U0010ffff'))
 
-    def take(self, path, prefix):
-        """Copy the entries of the cache file path whose names start with prefix into this one, as they are (bytes, names, times); an entry this file holds stays. Returns the number taken"""
+    def take(self, path, prefix, *, links_only=False):
+        """Copy the entries of the cache file path whose names start with prefix into this one, as they are (bytes, names, times); an entry this file holds stays. With links_only, take only names whose bytes are already here. Returns the number taken"""
         hi = prefix + '\U0010ffff'
         with self.lock:
             self.db.execute('ATTACH DATABASE ? AS old', (os.fspath(path),))
             try:
                 old_v2 = 'payload' in _blob_cols(self.db, 'old')
                 with self.batch():
-                    if self.v2 and old_v2:
+                    if links_only: pass   # the join below already excludes missing blobs
+                    elif self.v2 and old_v2:
                         self.db.execute('INSERT OR IGNORE INTO main.blob(hash, codec, payload) SELECT b.hash, b.codec, b.payload FROM old.entry e JOIN old.blob b ON b.id=e.blob WHERE e.name>=? AND e.name<?', (prefix, hi))
                     elif self.v2:
                         rows = self.db.execute('SELECT DISTINCT b.hash, b.data FROM old.entry e JOIN old.blob b ON b.id=e.blob WHERE e.name>=? AND e.name<? AND b.hash NOT IN (SELECT hash FROM main.blob)', (prefix, hi))
@@ -579,7 +603,7 @@ class Served:
         for j, (here, there) in enumerate(self.pipes):
             here.close()
             if j != i: there.close()
-        return Remote(self.pipes[i][1], self.store.v2)
+        return Remote(self.pipes[i][1], self.store.v2, self.store.resets)
 
     def _serve(self, conn):
         try:
@@ -598,23 +622,23 @@ class Served:
             try:
                 if op == 'begin' and not inside:
                     try:
-                        with s.batch(): conn.send((True, None, s.full)); self._calls(conn, True)
+                        with s.batch(): conn.send((True, None, s.full, s.resets)); self._calls(conn, True)
                     except _Abort: pass
                     value = None   # the answer to the batch's end, once it is committed or rolled back
                 elif op in self.OPS: value = getattr(s, op)(*args)
                 else: raise ValueError(f'shader cache: no call {op!r}')
             except _Gone: raise
-            except Exception as e: conn.send((False, e, s.full))
-            else: conn.send((True, value, s.full))
+            except Exception as e: conn.send((False, e, s.full, s.resets))
+            else: conn.send((True, value, s.full, s.resets))
 
 
 class Remote(_Files):
     """A worker's store (Served.worker): each call is made by the process that opened the file; compression, decompression and hashing run in the worker process"""
-    def __init__(self, conn, v2=True): self.conn, self.v2, self.lock, self.inside, self.full = conn, v2, threading.RLock(), False, False
+    def __init__(self, conn, v2=True, resets=0): self.conn, self.v2, self.lock, self.inside, self.full, self.resets = conn, v2, threading.RLock(), False, False, resets
 
     def _call(self, op, *args):
         with self.lock:
-            self.conn.send((op, args)); ok, value, self.full = self.conn.recv()
+            self.conn.send((op, args)); ok, value, self.full, self.resets = self.conn.recv()
         if not ok: raise value
         return value
 
@@ -709,7 +733,7 @@ def chain_file(folder, chain): return os.path.join(os.fspath(folder), f'cas-{cha
 
 
 def for_chain(folder, chain, say=print, **kw):
-    """The cache of chain's build in a cache folder: its own file, cas-<chain>.db, over the folder's other generations (their Metal compiles, copied in when read)"""
+    """The cache of chain's build in a cache folder: its own file, cas-<chain>.db, over the folder's other generations (matching shaders and Metal compiles, copied in when read)"""
     return Store(chain_file(folder, chain), say, older=generations(folder), **kw)
 
 
@@ -728,16 +752,22 @@ def drop_generations(folder, chain, say=print, remove=None):
     try:
         for t in TARGETS:
             prefix = f'metallib/{t}/'
-            if store.holds(prefix): continue
+            # A shader hit adopts its library under shader/<digest>/... without asking the Metal cache.
+            # Keep the MSL lookup for those same bytes too, so a later translator edit can still reuse them.
+            links_only = store.holds(prefix)
             for p in others:
                 src = _ReadOnly([p], say)
                 try: has = bool(next(src._each('SELECT 1 FROM entry WHERE name>=? AND name<? LIMIT 1', prefix, prefix + '\U0010ffff'), None))
                 finally: src.close()
-                if has:
-                    n = store.take(p, prefix)
-                    if n: say(f'kept {n:,} {t} Metal compiles of {os.path.basename(p)}: this build compiled none for {t}')
-                    break
-        if store.full: return []
+                if not has: continue
+                try: n = store.take(p, prefix, links_only=links_only)
+                except sqlite3.OperationalError as e:
+                    say(f'[RED] could not copy shader cache entries from {p}, keeping the old caches: {e}')
+                    return []
+                if store.full: return []
+                if n and not links_only: say(f'kept {n:,} {t} Metal compiles of {os.path.basename(p)}: this build compiled none for {t}')
+                # A stopped generation can hold only some of the libraries a shader hit adopted.
+                links_only = True
     finally: store.close()
     gone, size = [], 0
     for p in others:

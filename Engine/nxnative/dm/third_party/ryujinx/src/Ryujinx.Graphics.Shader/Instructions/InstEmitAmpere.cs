@@ -73,9 +73,11 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             // 0xf55 and 0xf56 move convergence barrier B15 to and from R26 around warp shuffles (BMOV): Hyrule Warriors: Age of Imprisonment's pixel shaders
-            // 02e49c189b769074 and 49241cf469c76830 save it before each block of SHFL and restore it after, 16 times each. With the barriers themselves no-ops,
-            // they are too: no other instruction reads R26 after them, and the general register next to the barrier field (R15) is read live by an FMUL.
-            foreach (int op in new[] { 0xf55, 0xf56 })
+            // 02e49c189b769074 and 49241cf469c76830 save it before each block of SHFL and restore it after, 16 times each. 0x355 and 0x356 are the general-register
+            // BMOV.32[.CLEAR] Rd, B# / BMOV.32 B#, Rb forms (The Elder Scrolls IV: Oblivion Remastered's 16 cs_global compute shaders, e.g. bc0ba9935ea9a856,
+            // saving and restoring B0 around nested BSSY/BSYNC/BREAK). With the barriers themselves no-ops, they are too: in all observed shaders the saved register
+            // is read only by the matching restore.
+            foreach (int op in new[] { 0x355, 0x356, 0xf55, 0xf56 })
             {
                 X(op, InstName.Nop, InstEmit.ANop, InstProps.None, writesRd: false);
             }
@@ -426,6 +428,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
         private static Operand AFloat(EmitterContext context, ASrc s, Instruction fpType = Instruction.FP32)
         {
             return context.FPAbsNeg(AGet(context, s), s.Abs, s.Neg, fpType);
+        }
+
+        // A 64-bit float operand (F64): a 32-bit immediate supplies the high word with the low word zero (as on Maxwell);
+        // registers, uniform registers and constant buffers supply the 64-bit pair low word first.
+        private static Operand ADouble(EmitterContext context, ASrc s)
+        {
+            Operand raw = s.Kind == AKind.Imm
+                ? context.PackDouble2x32(Const(0), Const(s.Value))
+                : context.PackDouble2x32(AGet(context, s), AGetHigh(context, s));
+
+            return context.FPAbsNeg(raw, s.Abs, s.Neg, Instruction.FP64);
         }
 
         private static Operand AInt(EmitterContext context, ASrc s)

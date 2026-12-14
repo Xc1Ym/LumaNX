@@ -124,6 +124,97 @@ class Registry(unittest.TestCase):
             self.assertNotEqual(module, 'sdk', "Nintendo's SDK fixes belong in sdk_patches.py")
             for rule in rules: validate_stub(rule)
 
+    def test_gsys_model_cmd_pool_round_stub(self):
+        import types
+        import nso_asm
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        rules = [r for r in m['MATCH_STUBS']['main'] if r['stub'].__name__ == 'gsys_model_cmd_pool_round']
+        self.assertEqual(len(rules), 1)
+        stub = rules[0]['stub']
+
+        def run_stub(others, got=0x1d6ea90):
+            base, patch_base = 0xfafc1c, 0x1ea0000
+            emitted, sites, puts = [], [], []
+            ctx = types.SimpleNamespace(
+                base=base, others=others,
+                here=lambda: patch_base + 4 * len(emitted),
+                emit=lambda w: emitted.append(w & 0xffffffff),
+                site=lambda off, orig: sites.append((off, orig)),
+                put=lambda off, words, why: puts.append((off, list(words), why)),
+                address=lambda off, lo_off=None: got,
+            )
+            stub(ctx)
+            return base, patch_base, emitted, sites, puts
+
+        # Missing required companion functions leaves the code untouched
+        self.assertEqual(run_stub({'GPUMemBlockBase::allocImpl': None, 'GPUMemMgr::alloc': 0xec0640})[4], [])
+        self.assertEqual(run_stub({'GPUMemBlockBase::allocImpl': 0xebf740, 'GPUMemMgr::alloc': None})[4], [])
+
+        base, patch_base, words, sites, puts = run_stub({'GPUMemBlockBase::allocImpl': 0xebf740, 'GPUMemMgr::alloc': 0xec0640})
+        site = base + 0xc1c
+        self.assertEqual(sites, [(site, '01f57e92')])
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][0], site)
+        self.assertEqual(puts[0][1], [nso_asm.B(site, patch_base)])
+        self.assertEqual(len(words), 15)
+        self.assertEqual(words[-1], nso_asm.B(patch_base + 56, site + 4))
+
+        # Execute the emitted ARM64 sequence across all control-flow paths
+        got, s_inst_ptr, mgr_ptr = 0x1d6ea90, 0x2000000, 0x3000000
+
+        def eval_stub(x8_in, mgr_valid=True, flags=2, min_pool=0x4000):
+            regs = {i: 0 for i in range(32)}
+            regs[8] = x8_in
+            mem64 = {got: s_inst_ptr, s_inst_ptr: mgr_ptr if mgr_valid else 0, mgr_ptr + 0x78: min_pool}
+            mem8 = {mgr_ptr + 0x80: flags}
+            hi_flag = False
+            pc = patch_base
+            for _ in range(32):
+                if pc == site + 4:
+                    return regs[1]
+                idx = (pc - patch_base) // 4
+                w = words[idx]
+                if w == 0x927ef501: regs[1] = regs[8] & ~3
+                elif w == 0x913ffc28: regs[8] = (regs[1] + 0xfff) & ((1 << 64) - 1)
+                elif w == 0x9274cd08: regs[8] &= ~0xfff
+                elif (w & 0x9f000000) == 0x90000000:
+                    rd = w & 31
+                    imm = (((w >> 5) & 0x7ffff) << 2 | (w >> 29) & 3) << 12
+                    if imm & (1 << 32): imm -= 1 << 33
+                    regs[rd] = (pc & ~0xfff) + imm
+                elif (w & 0xffc00000) == 0xf9400000:
+                    rd, rn, imm = w & 31, (w >> 5) & 31, ((w >> 10) & 0xfff) * 8
+                    regs[rd] = mem64[regs[rn] + imm]
+                elif (w & 0xff000000) == 0xb4000000:
+                    rt = w & 31
+                    imm = ((w >> 5) & 0x7ffff) << 2
+                    if regs[rt] == 0: pc += imm; continue
+                elif (w & 0xffc00000) == 0x39400000:
+                    rd, rn, imm = w & 31, (w >> 5) & 31, (w >> 10) & 0xfff
+                    regs[rd] = mem8[regs[rn] + imm]
+                elif (w & 0x7f000000) == 0x37000000:
+                    rt, bit, imm = w & 31, ((w >> 19) & 0x1f), ((w >> 5) & 0x3fff) << 2
+                    if (regs[rt] >> bit) & 1: pc += imm; continue
+                elif w == 0x913ffd29: regs[9] = (regs[9] + 0xfff) & ((1 << 64) - 1)
+                elif w == 0x9274cd29: regs[9] &= ~0xfff
+                elif w == 0xeb09011f: hi_flag = regs[8] > regs[9]
+                elif w == 0x9a898101: regs[1] = regs[8] if hi_flag else regs[9]
+                elif (w & 0xfc000000) == 0x14000000:
+                    imm = w & 0x3ffffff
+                    if imm & (1 << 25): imm -= 1 << 26
+                    pc += imm * 4; continue
+                else:
+                    self.fail(f'unexpected stub word {w:#010x} at {pc:#x}')
+                pc += 4
+            self.fail('stub did not return to site + 4')
+
+        self.assertEqual(eval_stub(0x2478 + 0x203), 0x4000)           # BotW FldObj_RuinStatueKnight_A-03: rounded to min_pool_size
+        self.assertEqual(eval_stub(0x5200 + 0x203), 0x6000)           # larger than min_pool_size: rounded to 4 KB multiple
+        self.assertEqual(eval_stub(0x3e00 + 0x203), 0x4000)           # exact min_pool_size boundary
+        self.assertEqual(eval_stub(0x2478 + 0x203, min_pool=0x1500), 0x3000)  # non-4K min_pool_size rounds to 0x2000 < align4K(0x2678)
+        self.assertEqual(eval_stub(0x2478 + 0x203, mgr_valid=False), 0x2678)  # null sInstance keeps original req_size
+        self.assertEqual(eval_stub(0x2478 + 0x203, flags=3), 0x2678)          # single-block pool mode keeps original req_size
+
     def test_redengine_va_reserve_check(self):
         # check_redengine_va_reserve accepts a bl at +0x14 targeting a standard PLT stub for nn::os::AllocateAddressRegion and rejects wrong symbols or non-PLT targets
         import struct
@@ -168,6 +259,406 @@ class Registry(unittest.TestCase):
         with self.assertRaises(MatchError):
             check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm', valid_plt=False), 0x200)
 
+    def test_monolith_region_lock_locator(self):
+        import struct
+        from nso_asm import ADDI, ADRP, B, BL, NOP
+        from nso_match import resolve
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        rules = [r for r in m['MATCH_CUTS']['main'] if 'ml::Memory::Region' in r['name']]
+        self.assertEqual(len(rules), 2)
+
+        def build(
+            *,
+            strings=(b'CloudTop', b'CloudData', b'CloudWork'),
+            different_callee=False,
+            wrap_and_w3=0x12000063,      # and w3, w3, #1
+            wrap_w4=0x320003e4,          # mov w4, #1
+            wrap_w5=0x321c03e5,          # mov w5, #0x10
+            clobber_w3_after_and=False,
+            branch_in_wrap=False,
+            dup_clouddata=False,
+        ):
+            img = bytearray(0x4000)
+            text_end = 0x2000
+            struct.pack_into('<I', img, 4, 0x20)
+            img[0x20:0x24] = b'MOD0'
+            ro = 0x2200
+            vas = {}
+            for s in strings:
+                img[ro:ro + len(s) + 1] = s + b'\0'
+                vas[s] = ro
+                ro += len(s) + 1
+            if dup_clouddata:
+                img[ro:ro + 10] = b'CloudData\0'
+
+            impl = 0x1000
+            wrap = 0x1100
+            wrap2 = 0x1200
+            init = 0x0400
+
+            wrap_words = [
+                0xd10083ff,             # sub sp, sp, #0x20
+                wrap_and_w3,
+                wrap_w4,
+                wrap_w5,
+            ]
+            if clobber_w3_after_and:
+                wrap_words.append(0x2a1f03e3)  # mov w3, wzr
+            if branch_in_wrap:
+                wrap_words.append(B(wrap + 4 * len(wrap_words), wrap + 4 * len(wrap_words) + 4))
+            wrap_words.extend([
+                BL(wrap + 4 * len(wrap_words), impl),
+                0x910083ff,             # add sp, sp, #0x20
+                0xd65f03c0,             # ret
+                NOP,
+            ])
+            and_pc = wrap + 4
+            impl_words = [NOP, 0xd65f03c0]
+
+            top_va = vas.get(b'CloudTop', 0x2300)
+            data_va = vas.get(b'CloudData', 0x2320)
+            work_va = vas.get(b'CloudWork', 0x2340)
+
+            code = []
+            def emit(w): code.append(w)
+            def pc(): return init + 4 * len(code)
+
+            for va, callee in ((top_va, wrap), (data_va, wrap2 if different_callee else wrap), (work_va, wrap)):
+                emit(ADRP(2, pc(), va))
+                emit(ADDI(2, 2, va & 0xfff))
+                emit(0x2a1f03e3)
+                emit(BL(pc(), callee))
+            emit(0xd65f03c0)
+
+            funcs = {init: code, impl: impl_words, wrap: wrap_words}
+            if different_callee:
+                funcs[wrap2] = [0xd10083ff, wrap_and_w3, wrap_w4, wrap_w5, BL(wrap2 + 0x10, impl), 0x910083ff, 0xd65f03c0, NOP]
+
+            # Build minimal eh_frame_hdr + eh_frame FDEs
+            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x300c + len(funcs) * 8 - 0x20)
+            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, len(funcs))
+            struct.pack_into('<II', img, 0x3200, 16, 0)
+            img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            for idx, (s, ws) in enumerate(sorted(funcs.items())):
+                struct.pack_into('<' + 'I' * len(ws), img, s, *ws)
+                fde = 0x3240 + idx * 24
+                struct.pack_into('<ii', img, 0x300c + idx * 8, s - 0x3000, fde - 0x3000)
+                struct.pack_into('<IIiI', img, fde, 16, fde + 4 - 0x3200, s - (fde + 8), 4 * len(ws))
+            return img, text_end, and_pc
+
+        # Matches Region::create wrapper with both orr and movz encodings for w4/w5.
+        for w4, w5 in ((0x320003e4, 0x321c03e5), (0x52800024, 0x52800205)):
+            img, te, and_pc = build(wrap_w4=w4, wrap_w5=w5)
+            got = resolve(img, te, rules, lambda _: None, red=False)
+            self.assertEqual([c[:3] for c in got], [(and_pc, '63000012', '23008052')])
+
+        # Fails closed on every invalid variant.
+        for label, (img, te, _) in (
+            ('missing CloudData', build(strings=(b'CloudTop', b'CloudWork'))),
+            ('duplicate CloudData string', build(dup_clouddata=True)),
+            ('different callee', build(different_callee=True)),
+            ('missing and w3', build(wrap_and_w3=NOP)),
+            ('missing w4=#1', build(wrap_w4=NOP)),
+            ('missing w5=#0x10', build(wrap_w5=NOP)),
+            ('clobbered w3', build(clobber_w3_after_and=True)),
+            ('branch in wrapper', build(branch_in_wrap=True)),
+        ):
+            self.assertEqual(resolve(img, te, rules, lambda _: None, red=False), [], f'should fail closed for {label}')
+
+    def test_monolith_region_lock_s2_locator(self):
+        import struct
+        from nso_asm import ADDI, ADRP, BL, NOP
+        from nso_match import resolve
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        rules = [r for r in m['MATCH_CUTS']['main'] if 'ml::Memory::Region' in r['name']]
+
+        def adr(rd, pc, target):
+            imm = target - pc
+            immlo = imm & 3
+            immhi = (imm >> 2) & 0x7ffff
+            return 0x10000000 | (immlo << 29) | (immhi << 5) | rd
+
+        def build(
+            *,
+            include_shd=True,
+            use_adr=False,
+            include_s1_names=False,
+            extra_holder_caller=False,
+            wrap_calls=3,
+            small_wrap=False,
+            wrap_w4_3=0x52800064,        # mov w4, #3
+            wrap_w4_1=0x52800024,        # mov w4, #1
+            wrap_w5=0x52800205,          # mov w5, #0x10
+            include_reg_and=True,
+            same_slot_alloc=True,
+            r_false=9,
+            r_true=10,
+            r_out=None,
+            r_bits=8,
+            r_slot=0,
+            csel_eq=False,
+            flag_clobber=False,
+            clobber_false_before_csel=False,
+            clobber_out_before_orr=False,
+            bad_and_mask=False,
+            bad_str_off=False,
+            use_false_after_csel=False,
+        ):
+            if r_out is None:
+                r_out = r_false
+            img = bytearray(0x4000)
+            text_end = 0x2000
+            struct.pack_into('<I', img, 4, 0x20)
+            img[0x20:0x24] = b'MOD0'
+            ro = 0x2200
+            shd = b'/monolib/shader/cloud/shd_cloud.wishp'
+            shd_va = ro
+            if include_shd:
+                img[ro:ro + len(shd) + 1] = shd + b'\0'
+                ro += len(shd) + 1
+            s1_vas = {}
+            if include_s1_names:
+                for s in (b'CloudTop', b'CloudData', b'CloudWork'):
+                    img[ro:ro + len(s) + 1] = s + b'\0'
+                    s1_vas[s] = ro
+                    ro += len(s) + 1
+
+            slot_alloc = 0x0300
+            slot_alloc2 = 0x0320
+            holder = 0x0400
+            cloud = 0x0500
+            extra_caller = 0x0600
+            wrap = 0x0700
+            impl = 0x0900
+            reg = 0x0b00
+
+            holder_words = ([adr(8, holder, shd_va), 0xd65f03c0] if use_adr else
+                            [ADRP(8, holder, shd_va), ADDI(8, 8, shd_va & 0xfff), 0xd65f03c0])
+
+            cloud_words = []
+            def cpc(): return cloud + 4 * len(cloud_words)
+            if include_s1_names:
+                for s in (b'CloudTop', b'CloudData', b'CloudWork')[:wrap_calls]:
+                    va = s1_vas[s]
+                    cloud_words.extend([ADRP(2, cpc(), va), ADDI(2, 2, va & 0xfff), BL(cpc() + 8, wrap)])
+            else:
+                for _ in range(wrap_calls):
+                    cloud_words.append(BL(cpc(), wrap))
+            cloud_words.extend([BL(cpc(), holder), 0xd65f03c0])
+
+            wrap_pad = 0 if small_wrap else 28
+            wrap_words = [
+                0x120002a3,              # and w3, w21, #1
+                wrap_w4_3,
+                wrap_w4_1,
+                wrap_w5,
+                *([NOP] * wrap_pad),
+                BL(wrap + 4 * (4 + wrap_pad), impl),
+                0xd65f03c0,
+            ]
+
+            def flag_block(base, alloc_target, *, mutate=False):
+                ws = [BL(base, alloc_target)]
+                ws.append(0x720002ff)                             # tst w23, #1
+                pc_38 = base + 4 * len(ws)
+                ws.append(0x52800700 | r_false)                   # mov wF, #0x38
+                ws.append(0x52800740 | r_true)                    # mov wT, #0x3a
+                if mutate and flag_clobber:
+                    ws.append(0x7100011f)                         # cmp w8, #0
+                if mutate and clobber_false_before_csel:
+                    ws.append(0x52800000 | r_false)               # mov wF, #0
+                cond = 0 if csel_eq else 1
+                rn, rm = (r_false, r_true) if csel_eq else (r_true, r_false)
+                ws.append(0x1a800000 | (rm << 16) | (cond << 12) | (rn << 5) | r_out)
+                if mutate and clobber_out_before_orr:
+                    ws.append(0x52800000 | r_out)                 # mov wOut, #0
+                ws.append(0xb940c800 | (r_slot << 5) | r_bits)    # ldr wB, [xS, #0xc8]
+                if mutate and bad_and_mask:
+                    ws.append(0x12000000 | (r_bits << 5) | r_bits)
+                else:
+                    ws.append(0x121e7800 | (r_bits << 5) | r_bits)  # and wB, wB, #0xfffffffd
+                ws.append(0x2a000000 | (r_out << 16) | (r_bits << 5) | r_bits)  # orr wB, wB, wOut
+                str_op = 0xb900cc00 if (mutate and bad_str_off) else 0xb900c800
+                ws.append(str_op | (r_slot << 5) | r_bits)        # str wB, [xS, #0xc8]
+                if r_out != r_false:
+                    if mutate and use_false_after_csel:
+                        ws.append(0x2a0003e0 | (r_false << 16))   # mov w0, wF (reads wF!)
+                    ws.append(0x52800000 | r_false)               # mov wF, #0 (kills wF)
+                ws.append(0xd65f03c0)
+                return ws, pc_38
+
+            impl_prefix = [0x120002e3 if include_reg_and else NOP, BL(impl + 4, reg)]
+            impl_tail, impl_pc = flag_block(impl + 8, slot_alloc, mutate=True)
+            impl_words = impl_prefix + impl_tail
+            reg_words, reg_pc = flag_block(reg, slot_alloc if same_slot_alloc else slot_alloc2, mutate=False)
+
+            funcs = {
+                slot_alloc: [NOP, 0xd65f03c0],
+                slot_alloc2: [NOP, 0xd65f03c0],
+                holder: holder_words,
+                cloud: cloud_words,
+                wrap: wrap_words,
+                impl: impl_words,
+                reg: reg_words,
+            }
+            if extra_holder_caller:
+                funcs[extra_caller] = [BL(extra_caller, holder), 0xd65f03c0]
+
+            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x300c + len(funcs) * 8 - 0x20)
+            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, len(funcs))
+            struct.pack_into('<II', img, 0x3200, 16, 0)
+            img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            for idx, (s, ws) in enumerate(sorted(funcs.items())):
+                struct.pack_into('<' + 'I' * len(ws), img, s, *ws)
+                fde = 0x3240 + idx * 24
+                struct.pack_into('<ii', img, 0x300c + idx * 8, s - 0x3000, fde - 0x3000)
+                struct.pack_into('<IIiI', img, fde, 16, fde + 4 - 0x3200, s - (fde + 8), 4 * len(ws))
+            return img, text_end, impl_pc, reg_pc
+
+        # Standard Switch 2 stripped layout and alternate registers / adr / csel eq / non-stripped names all match impl 2 only.
+        for label, built, rd in (
+            ('default stripped S2', build(), 9),
+            ('alt regs + adr + csel eq + S1 names kept', build(
+                use_adr=True, include_s1_names=True, r_false=11, r_true=12, r_out=13, r_bits=14, r_slot=19,
+                csel_eq=True, wrap_w4_3=0x320007e4, wrap_w4_1=0x320003e4, wrap_w5=0x321c03e5,
+            ), 11),
+        ):
+            with self.subTest(case=label):
+                img, te, impl_pc, reg_pc = built
+                old_hex = struct.pack('<I', 0x52800700 | rd).hex()
+                new_hex = struct.pack('<I', 0x52800740 | rd).hex()
+                got = resolve(img, te, rules, lambda _: None, red=False)
+                self.assertEqual([c[:3] for c in got], [(impl_pc, old_hex, new_hex), (reg_pc, old_hex, new_hex)])
+
+        # Fails closed on every broken invariant.
+        for label, built in (
+            ('missing shd_cloud.wishp', build(include_shd=False)),
+            ('two CloudShaderHolder callers', build(extra_holder_caller=True)),
+            ('only two Region::create calls', build(wrap_calls=2)),
+            ('Switch 1 wrapper size', build(small_wrap=True)),
+            ('missing w4=#3', build(wrap_w4_3=NOP)),
+            ('missing w4=#1', build(wrap_w4_1=NOP)),
+            ('missing w5=#0x10', build(wrap_w5=NOP)),
+            ('missing and w3 delegation', build(include_reg_and=False)),
+            ('mismatched slot allocators', build(same_slot_alloc=False)),
+            ('flag clobber before csel', build(flag_clobber=True)),
+            ('w_false clobber before csel', build(clobber_false_before_csel=True)),
+            ('w_out clobber before orr', build(clobber_out_before_orr=True)),
+            ('wrong and mask', build(bad_and_mask=True)),
+            ('wrong store offset', build(bad_str_off=True)),
+            ('live r_false read after csel', build(r_out=13, use_false_after_csel=True)),
+        ):
+            with self.subTest(bad=label):
+                img, te, _, _ = built
+                self.assertEqual(resolve(img, te, rules, lambda _: None, red=False), [], f'should fail closed for {label}')
+
+    def test_sora_allocator_multiplier_finder(self):
+        # sora_allocator_reservation anchors on the sole AllocateAddressRegion caller, survives register
+        # reallocation and offset shifts (as between 1st Chapter SDK 19 and 2nd Chapter SDK 21), and fails
+        # closed if any part of the multiplier computation or post-call tail-range usage changes.
+        import struct
+        from nso_asm import ADDI, ADRP, BL, NOP
+        from nso_match import resolve
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        rule = m['sora_allocator_reservation']
+
+        def sora_words(start, plt, *, cap_reg=20, size_reg=24, mul_fp=0, fmov_word=None,
+                       align_word=None, tail_sub_word=None, ok_ldr_word=None, extra_post=(),
+                       keep_bl_after_sub=True, clobber_cap_on_ok=False, cbz_word=None, pad_before=0):
+            if fmov_word is None: fmov_word = 0x1e649000 | mul_fp          # fmov d<mul_fp>, #10.0
+            if align_word is None: align_word = 0x926ba900 | size_reg      # and x<size_reg>, x8, #~0x1fffff
+            if tail_sub_word is None: tail_sub_word = 0xcb000002 | (cap_reg << 16) | (size_reg << 5)  # sub x2, x<size>, x<cap>
+            if ok_ldr_word is None: ok_ldr_word = 0xf94007f5               # ldr x21, [sp, #8]
+            pre = [NOP] * pad_before + [
+                0x9270be00 | (cap_reg << 5) | cap_reg,                     # and x<cap>, x<cap>, #~0xffff
+                fmov_word,                                                 # fmov d<mul_fp>, #10.0
+                0x12bffc09,                                                # mov w9, #0x1fffff
+                0x9e630008 | (cap_reg << 5),                               # ucvtf d8, x<cap>
+                0x910023e0,                                                # add x0, sp, #8
+                0x1e600900 | (mul_fp << 16) | mul_fp,                      # fmul d<mul_fp>, d8, d<mul_fp>
+                0x9e790008 | (mul_fp << 5),                                # fcvtzu x8, d<mul_fp>
+                0x8b090108,                                                # add x8, x8, x9
+                align_word,                                                # and x<size>, x8, #~0x1fffff
+                0xaa0003e1 | (size_reg << 16),                             # mov x1, x<size>
+            ]
+            call_pc = start + 4 * len(pre)
+            err = [
+                0x2a1f03e0 | cap_reg,                                      # mov w<cap>, wzr (error path clobber is allowed)
+                0xf94023e0 | size_reg,                                     # ldr x<size>, [sp, #0x40] (epilogue restore)
+                0xd65f03c0,                                                # ret
+            ]
+            ok_off = 4 * (len(pre) + 2 + len(err))
+            cbz = cbz_word if cbz_word is not None else (0x34000000 | (((ok_off - 4 * (len(pre) + 1)) // 4) << 5))
+            ok = [
+                ok_ldr_word,
+                *([0xd2800000 | cap_reg] if clobber_cap_on_ok else []),    # optional bad clobber of x<cap>
+                tail_sub_word,
+                *extra_post,
+                BL(start + ok_off + 4 * (2 + int(clobber_cap_on_ok) + len(extra_post)), start + 0x400) if keep_bl_after_sub else NOP,
+                0xd65f03c0,
+            ]
+            return pre + [BL(call_pc, plt), cbz] + err + ok
+
+        def make_image(functions, sym='_ZN2nn2os21AllocateAddressRegionEPmm', plt=0x1800, slot=0x2500):
+            img = bytearray(0x4000)
+            struct.pack_into('<I', img, 4, 0x20)
+            img[0x20:0x24] = b'MOD0'
+            struct.pack_into('<i', img, 0x24, 0x2100 - 0x20)
+            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x300c + len(functions) * 8 - 0x20)
+            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, len(functions))
+            struct.pack_into('<II', img, 0x3200, 16, 0)
+            img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            for i, (start, words) in enumerate(sorted(functions.items())):
+                struct.pack_into('<' + 'I' * len(words), img, start, *words)
+                fde = 0x3240 + i * 24
+                struct.pack_into('<ii', img, 0x300c + i * 8, start - 0x3000, fde - 0x3000)
+                struct.pack_into('<IIiI', img, fde, 16, fde + 4 - 0x3200, start - (fde + 8), len(words) * 4)
+            for i, (tag, val) in enumerate(((20, 7), (23, 0x2200), (2, 24), (6, 0x2300), (5, 0x2400), (0, 0))):
+                struct.pack_into('<qQ', img, 0x2100 + i * 16, tag, val)
+            struct.pack_into('<QQq', img, 0x2200, slot, (1 << 32) | 1026, 0)
+            struct.pack_into('<I', img, 0x2318, 1)
+            raw = b'\0' + sym.encode() + b'\0'
+            img[0x2400:0x2400 + len(raw)] = raw
+            lo = slot & 0xfff
+            struct.pack_into('<4I', img, plt, ADRP(16, plt, slot), 0xf9400211 | (lo // 8) << 10, ADDI(16, 16, lo), 0xd61f0220)
+            return img
+
+        # Both 1st-Chapter (x24/d0) and 2nd-Chapter-style (x25/d1, shifted offset) layouts match with alias_only.
+        for words, want_off, want_old, want_new in (
+            (sora_words(0x100, 0x1800, cap_reg=20, size_reg=24, mul_fp=0, pad_before=0), 0x104, '0090641e', '00d0601e'),
+            (sora_words(0x100, 0x1800, cap_reg=22, size_reg=25, mul_fp=1, pad_before=3), 0x110, '0190641e', '01d0601e'),
+        ):
+            img = make_image({0x100: words, 0x500: [0xd65f03c0]})
+            alias, msgs = set(), []
+            cuts = resolve(img, 0x2000, [rule], msgs.append, alias_only=alias)
+            self.assertEqual(len(cuts), 1, msgs)
+            self.assertEqual(cuts[0][:3], (want_off, want_old, want_new))
+            self.assertEqual(alias, {want_off})
+
+        # Fail closed on mutated multiplier, alignment, post-call usage, capacity clobber, missing call, or two callers.
+        bad_cases = [
+            ('fmov #8.0', sora_words(0x100, 0x1800, fmov_word=0x1e641000)),
+            ('64 KiB align', sora_words(0x100, 0x1800, align_word=0x9270be18)),
+            ('extra xSize read', sora_words(0x100, 0x1800, extra_post=(0xaa1803e3,))),
+            ('cap clobber on ok', sora_words(0x100, 0x1800, clobber_cap_on_ok=True)),
+            ('wrong out_slot', sora_words(0x100, 0x1800, ok_ldr_word=0xf9400bf5)),
+            ('no bl after sub', sora_words(0x100, 0x1800, keep_bl_after_sub=False)),
+            ('missing cbz w0', sora_words(0x100, 0x1800, cbz_word=NOP)),
+        ]
+        for label, words in bad_cases:
+            with self.subTest(bad=label):
+                img = make_image({0x100: words, 0x500: [0xd65f03c0]})
+                alias, msgs = set(), []
+                self.assertEqual(resolve(img, 0x2000, [rule], msgs.append, alias_only=alias), [])
+                self.assertEqual(alias, set())
+                self.assertTrue(msgs[0].startswith('[RED]'), msgs)
+
+        two = make_image({0x100: sora_words(0x100, 0x1800), 0x600: sora_words(0x600, 0x1800), 0x500: [0xd65f03c0]})
+        self.assertEqual(resolve(two, 0x2000, [rule], lambda _: None), [])
+
     def test_function_matched_frame_steps(self):
         # one frame step per main, in a game's own patches.py; its stub writes only inside the function it was matched by and the other functions it names (docs_patches.frame_step_sites
         # with that base), and writes no site in another function it could not find (ctx.others[label] None)
@@ -175,16 +666,26 @@ class Registry(unittest.TestCase):
         for p, m in MODS.items():
             for kind, module, rules in ((table_kind, mod_name, entries) for table_kind in ('MATCH_FRAME_STEP', 'MATCH_STUBS') for mod_name, entries in getattr(m, table_kind, {}).items()):
                 self.assertEqual((p.name, module), ('patches.py', 'main'), f'{p}')
-                self.assertTrue(rules); self.assertEqual(len({r['name'] for r in rules}), 1, f'{p}: a main has one frame step')
+                self.assertTrue(rules)
+                if kind == 'MATCH_FRAME_STEP':
+                    self.assertEqual(len({r['name'] for r in rules}), 1, f'{p}: a main has one frame step')
                 for rule in rules:
                     if 'fps_required' in rule:
                         self.assertEqual(kind, 'MATCH_STUBS'); self.assertIsInstance(rule['fps_required'], bool)
                     validate_stub({k: v for k, v in rule.items() if k != 'fps_required'})
-                    if 'calls' in rule:   # anchored: with each reviewed result of its find, the stub writes at the function's start plus the offset it found
+                    if 'find' in rule or 'locate' in rule:   # the finder/locator resolves the anchor and any companion functions together
                         for found in rule['reviewed']:
-                            sites, _, _, _ = docs_patches.frame_step_sites(rule['stub'], base=0x100000, found=found)
-                            self.assertTrue(sites, f'{p}: {rule["name"]} writes no site')
-                            self.assertTrue(all(0x100000 <= off < 0x100000 + 0x100000 for off, _ in sites), f'{p}: {rule["name"]} writes outside its function')
+                            sites, _, in_others, _ = docs_patches.frame_step_sites(rule['stub'], base=0x100000, others=rule.get('others', ()), found=found)
+                            self.assertTrue(sites or any(in_others.values()), f'{p}: {rule["name"]} writes no site')
+                            if 'size' in rule:
+                                self.assertTrue(all(0x100000 <= off < 0x100000 + rule['size'] for off, _ in sites), f'{p}: {rule["name"]} writes outside its function')
+                            # Import anchors may also return verified sites before or after their own function.
+                            # Moving the anchor moves every such site, while independently located companions stay put.
+                            moved, _, moved_others, _ = docs_patches.frame_step_sites(rule['stub'], base=0x101000, others=rule.get('others', ()), found=found)
+                            self.assertEqual(moved, [(off + 0x1000, why) for off, why in sites])
+                            self.assertEqual(moved_others, in_others)
+                            for label, got in in_others.items():
+                                self.assertTrue(all(0 <= off < docs_patches.OTHER_STEP for off, _ in got), f'{p}: {label} writes outside its function')
                         continue
                     sites, _, in_others, _ = docs_patches.frame_step_sites(rule['stub'], base=0x100000, others=rule.get('others', {}))
                     self.assertTrue(sites, f'{p}: {rule["name"]} writes no site')

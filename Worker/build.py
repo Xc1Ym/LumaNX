@@ -6,18 +6,42 @@ from inspect import signature
 from core import *
 from library import requirements, inspect
 import milestones as ms
+import managed_sources
 from shader_artifacts import generate_tables, validate_library
 
 class ShaderProgress:
     """Count only finished reflection/library pairs; do not infer progress from queue order."""
-    def __init__(self,g,repo,cache):
+    def __init__(self,g,repo,cache,progress=None):
         self.keys=set()
         for line in g.table('shader_map.tsv').read_text().splitlines():
             columns=line.split('\t')
             if len(columns)>4 and (columns[0].endswith('.bin') or columns[0].startswith('main.rodata@')):self.keys.add(columns[3])
         chain=chain_of(repo,g)
         self.path=Path(cache)/('b-'+chain)
+        self.progress=Path(progress) if progress else None
+        self.latest=None
     def __call__(self):
+        if self.progress:
+            try:
+                value=json.loads(self.progress.read_text())
+                done,total=value['done'],value['total']
+                if not isinstance(done,(int,float)) or not isinstance(total,(int,float)) or not 0<=done<=total or total<=0: raise ValueError('invalid progress')
+                self.latest=value
+            except (OSError,ValueError,KeyError,TypeError): pass
+            value=self.latest
+            if value:
+                done,total=value['done'],value['total']
+                if value.get('step')=='cache check':
+                    return dict(done=done,total=total,unit='shaders',step='Checking shader cache')
+                if done<total:
+                    return dict(done=done,total=total,unit='shaders',step='Compiling shaders')
+                image=Path(str(self.path)+'.img.part')
+                try: size=image.stat().st_size
+                except OSError: size=None
+                if size is not None:
+                    return dict(done=size,total=None,unit='B',step=f'All {int(total):,} shaders compiled; packaging library')
+                return dict(done=None,total=None,unit='shaders',step=f'All {int(total):,} shaders compiled; finalizing shader tables')
+            return dict(done=None,total=None,unit='shaders',step='Preparing shader compiler')
         names=set(os.listdir(self.path)) if self.path.is_dir() else set()
         done=sum(k+'_b.json' in names and k+'_b.metallib' in names for k in self.keys)
         return {'done':done,'total':len(self.keys),'unit':'shaders','step':'编译并验证 Metal 库'}
@@ -25,6 +49,7 @@ class ShaderProgress:
 class Stages:
     def __init__(self,c,root,graph=None,legacy=None):
         from incremental import cache_object, checkpoints
+        __import__('compact_cache').restore(c, root)
         self.c=c; self.root=root; self.file=root/'checkpoints.json'; self.saved=checkpoints(self.file)
         self.warningfile=root/'checkpoint-warnings.json';self.warnings=cache_object(self.warningfile)
         self.graph=graph;self.legacy=legacy or {}
@@ -166,11 +191,11 @@ def container_runner(c, g):
                     args[4]=Path(args[4]).with_suffix('')
             if str(args[2]) == '--aoc':
                 index=int(Path(args[4]).name)
-                title=int(g['id'],16)+0x1000+index
+                title=int(g.get('titleId',g['id']),16)+0x1000+index
                 package=max((p for p in g['packages'] if p['type']=='dlc' and int(p['titleId'],16)==title),key=lambda p:p['version'])
                 version=package['version']
             else:
-                title=int(g['id'],16)
+                title=int(g.get('titleId',g['id']),16)
                 match=re.fullmatch(r'v([0-9]+)(?:\.partial)?',Path(args[4]).name)
                 if not match: raise Failure('无法识别游戏元数据，请检查密钥、文件完整性和文件类型。')
                 version=int(match[1])
@@ -185,10 +210,14 @@ def prepare(c,g,target='macos'):
     from engine import inspect_source
     info=inspect_source(c)
     dynamic=info.get('derivedProfiles',False) and getattr(c,'r',{}).get('operation')!='migrate'
-    ps=profiles(c.engine); profile=ps.get(g['id']); missing=requirements(g,profile,dynamic)
+    title_id=g.get('titleId',g['id'])
+    from derived import supported
+    from library import preparation_strategy
+    if g.get('independentSource'):
+        dynamic = supported(c.engine)
+    ps=profiles(c.engine); profile=ps.get(title_id); missing=requirements(g,profile,dynamic)
     if missing: raise Failure('；'.join(missing))
-    from derived import plan
-    strategy=plan(g,profile,dynamic)
+    strategy=preparation_strategy(g,profile,dynamic)
     from incremental import Graph, engine_matches, legacy_keys, pipeline_version, workspace
     tc=tools(c,target); identity={'tools':tc,'sources':sorted(x['sha256'] for x in g['packages']),'game':g['id'],'target':target,'schema':3,'preparation':strategy,'pipeline':pipeline_version(target)}
     key=hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()[:24]
@@ -198,15 +227,20 @@ def prepare(c,g,target='macos'):
     from engine import prepared_tools
     source=prepared_tools(c)/'source'
     if not (repo/'.source-ready').is_file() or (repo/'.source-ready').read_text()!=tc['engineSource'] or not engine_matches(c,repo,source): refresh_engine(c,root,tc)
-    env=c.env(g['id'],root); env['MACOSX_DEPLOYMENT_TARGET']='26.0'; env['J']=str(min(os.cpu_count() or 4,8))
+    env=c.env(title_id,root); env['MACOSX_DEPLOYMENT_TARGET']='26.0'; env['J']=str(min(os.cpu_count() or 4,8))
     if target == 'ios':
         from ipa import environment
         env=environment(c,env)[0]
     chain_tools(c,repo,env,root)
+    if target == 'macos':
+        from offline_engine import bundled_revision
+        # Provenance is recorded after computing the cache key.
+        if revision := bundled_revision(c, info):
+            identity['offlineEngine'] = revision
     atomic(root/'identity.json',identity)
     spec=importlib.util.spec_from_file_location('lumanx_upstream',repo/'scripts/build_ipa_from_nsp.py'); up=importlib.util.module_from_spec(spec); spec.loader.exec_module(up)
     sys.path.insert(0,str(repo/'dm/games')); import game
-    game.HERE=repo/'dm/games'; gp=game.load(g['id'])
+    game.HERE=repo/'dm/games'; gp=game.load(title_id)
     if dynamic and strategy['mode']=='registered' and strategy['version']!=gp.get('package'):
         from derived import select_registered
         gp=select_registered(gp,strategy['version'])
@@ -219,11 +253,12 @@ def prepare(c,g,target='macos'):
             c.emit(resetProgress=True)
         def _out(self,text): pass
         def set(self,**kw):
+            previous=self.cur.step if self.cur else None
             super().set(**kw)
             if self.cur:
                 st=self.cur
-                # Estimated totals are intentionally indeterminate in the UI.
-                c.emit(message=st.step,done=st.done,total=None if st.est else st.total,unit=st.unit)
+                # A subphase can have a different unit or no measurable total.
+                c.emit(message=st.step,done=st.done,total=None if st.est else st.total,unit=st.unit,resetProgress=previous!=st.step)
         def say(self,msg): c.emit('message',msg)
     up.PROG=Bridge(); up.run=container_runner(c,g)
     return root,repo,env,up,gp,key
@@ -277,14 +312,30 @@ def verified_captured_nros(c, upstream, patched):
     return folder
 
 
+def release_version_fields(packages, internal_version, profile_display):
+    """Capture the selected release's display version before sources can be cleared."""
+    result = {'internalVersion': internal_version}
+    package = next((p for p in packages if p['type'] in ('base', 'update')
+                    and f"v{p['version']}" == internal_version), {})
+    for candidate, origin in ((package.get('display'), package.get('retailVersionSource', 'package')),
+                              (profile_display, 'profile')):
+        if isinstance(candidate, str) and re.fullmatch(r'[vV]?\d+\.\d+(?:\.\d+){0,2}', candidate.strip()):
+            result.update(retailVersion=candidate.strip().lstrip('vV'), retailVersionSource=origin)
+            break
+    return result
+
+
 def install(c,root,repo,gp,key,host,romfs,modules,shader,aoc=None,font=None):
-    dst=c.library/'games'/gp.id; releases=dst/'releases'; releases.mkdir(parents=True,exist_ok=True)
+    game_id=c.game()['id']
+    dst=c.library/'games'/game_id; releases=dst/'releases'; releases.mkdir(parents=True,exist_ok=True)
     stage=dst/'install.partial'; shutil.rmtree(stage,ignore_errors=True); stage.mkdir()
     def cp(src,name):
         if src and Path(src).exists(): clone_tree(src,stage/name,c.progress)
     if Path(romfs).is_file(): clone(romfs,stage/'romfs.img',c.progress)
     else: cp(romfs,'romfs')
-    cp(modules,'modules'); cp(shader,'shaders'); cp(aoc,'aoc')
+    cp(modules,'modules'); cp(aoc,'aoc')
+    from runtime_payload import copy_shaders
+    copy_shaders(c,shader,stage/'shaders',chain_of(repo,gp),gp.get('graphics','nvn'))
     clone(host,stage/'dmhost'); os.chmod(stage/'dmhost',0o755)
     (stage/'profile').mkdir()
     for name in ('shader_map.tsv', 'pso_manifest.tsv', 'pso_manifest.tsv.gz'):
@@ -298,21 +349,38 @@ def install(c,root,repo,gp,key,host,romfs,modules,shader,aoc=None,font=None):
     elif gp.get('graphics','nvn') not in ('vulkan','gl'):
         generate_tables(c,repo,stage/'shaders'/('b-'+chain),lambda name:stage/'profile'/name,root/'logs/c1.log',c.env(gp.id,root))
         if not (stage/'profile/c1_full.tsv').read_text().startswith('# chain b-'+chain+' '): raise Failure('着色器常量表版本不一致。')
-    if font: cp(font,'font')
+    if font: cp(font, 'font')
+    elif gp.id == '0400D4201C6EA000' and (repo / 'dm/tools/make_shared_fonts.py').is_file():
+        # Tennis's smaller font engine needs nxnative's reduced font set.
+        c.run([sys.executable, repo / 'dm/tools/make_shared_fonts.py', stage / 'font'],
+              root / 'logs/font.log', c.env(gp.id, root))
     else:
         (stage/'font').mkdir()
         fontpath=next((p for p in [Path('/System/Library/Fonts/Supplemental/Arial Unicode.ttf'),Path('/System/Library/Fonts/Helvetica.ttc')] if p.exists()),None)
         if not fontpath: raise Failure('找不到本机系统字体。')
         clone(fontpath,stage/'font/standard.ttf')
         c.run([sys.executable,repo/'dm/tools/make_ext_font.py',stage/'font/nintendo_ext.ttf'],root/'logs/font.log',c.env(gp.id,root))
-    manifest={'schema':1,'gameId':gp.id,'engine':read(root/'identity.json',{}).get('tools',{}).get('engine','external'),'cacheKey':key,'sourceHashes':read(root/'identity.json',{}).get('sources',[]),'chain':chain,'graphics':gp.get('graphics','nvn'),'version':gp.builds()[gp.get('package')]['display'],'inputConfig':read(root/'identity.json',{}).get('tools',{}).get('inputConfig',False),'created':time.time(),'preparationMode':'derived' if own else 'registered','pipeline':read(root/'identity.json',{}).get('pipeline')}
+    manifest={'schema':1,'gameId':game_id,'engine':read(root/'identity.json',{}).get('tools',{}).get('engine','external'),'cacheKey':key,'sourceHashes':read(root/'identity.json',{}).get('sources',[]),'chain':chain,'graphics':gp.get('graphics','nvn'),'version':gp.builds()[gp.get('package')]['display'],'inputConfig':read(root/'identity.json',{}).get('tools',{}).get('inputConfig',False),'created':time.time(),'preparationMode':'derived' if own else 'registered','pipeline':read(root/'identity.json',{}).get('pipeline')}
+    if game_id != gp.id: manifest['titleId'] = gp.id
+    manifest.update(release_version_fields(c.game()['packages'], gp.get('package'), manifest['version']))
+    if revision := read(root/'identity.json',{}).get('offlineEngine'):
+        manifest['offlineEngine'] = revision
     from incremental import runtime_inventory
+    from compressed_assets import host_supports
+    capable=host_supports(stage/'dmhost')
+    manifest['assetCompressionReader']=1 if capable else 0
+    requested=bool(c.game().get('assetCompressionRequested',False))
+    if requested:
+        if not capable:raise Failure('This engine cannot read compressed assets. Use a compression-capable bundled engine or turn compression off.')
+        from asset_storage import convert_files
+        convert_files(c,stage,True)
+    manifest['assetCompression']=requested
     manifest['artifacts']=runtime_inventory(c,stage)
     atomic(stage/'manifest.json',manifest)
     validate_runtime(stage,gp)
     if (dst/'current').exists():
         from recovery import snapshot
-        snapshot(c,gp.id,'beforeVersionChange',optional=True)
+        snapshot(c,game_id,'beforeVersionChange',optional=True)
     c.check()
     # A symlink switch is atomic; the old successful release remains intact on every failure.
     target=releases/(key+'-'+str(time.time_ns())); stage.rename(target)
@@ -324,6 +392,9 @@ def validate_runtime(path,gp=None):
     romfs=path/'romfs.img' if (path/'romfs.img').is_file() else path/'romfs'
     if not (path/'dmhost').is_file() or not (romfs.is_file() or romfs.is_dir()): raise Failure('运行目录不完整。')
     mods=gp.words('modules') if gp else [p.name.split('.')[0] for p in (path/'modules').glob('*.patched.bin')]
+    if gp and hasattr(gp, 'build_modules'):
+        main = gp.builds().get(gp.get('package'), {}).get('main')
+        mods = gp.build_modules().get(main, mods)
     if not mods: raise Failure('运行目录缺少代码模块。')
     for mod in mods:
         for ext in ('patched.bin','fixups.tsv','gates.tsv'):
@@ -332,7 +403,11 @@ def validate_runtime(path,gp=None):
         from derived import module
         rfs=module(Path(__file__).resolve().parents[1]/'Engine/nxnative/dm/tools/romfs.py','lumanx_runtime_romfs')
         try:
-            image=rfs.Image(romfs)
+            from compressed_assets import is_compressed,validate_romfs
+            if is_compressed(romfs):
+                if m.get('assetCompressionReader')!=1:raise ValueError('Compressed assets require a capable runtime')
+                image=validate_romfs(rfs,romfs)
+            else:image=rfs.Image(romfs)
             if gp and gp.get('romfs_marker'): image.find(gp.get('romfs_marker'))
         except FileNotFoundError: raise Failure('游戏资源缺少配置指定的文件。')
         except (OSError,ValueError): raise Failure('运行目录不完整。')
@@ -344,7 +419,7 @@ def validate_runtime(path,gp=None):
         if m.get('preparationMode')=='derived':
             from types import SimpleNamespace
             from derived import validate_tables
-            validate_tables(path/'shaders',SimpleNamespace(id=m['gameId'],table=lambda name:path/'profile'/name),m['chain'])
+            validate_tables(path/'shaders',SimpleNamespace(id=m.get('titleId',m['gameId']),table=lambda name:path/'profile'/name),m['chain'])
         validate_library(path/'shaders',m['chain'])
 
 def build(c,target='macos'):
@@ -360,14 +435,22 @@ def build(c,target='macos'):
         ms.plan(c,g,target,versions,gp,read(root/'identity.json',{}))
         base=next((x for x in g['packages'] if x['type']=='base' and x['version']==0),None)
         sources=list({x['path']:x for x in g['packages']}.values())
+        source_paths={}
+        remote_stamps={}
+        nas_dumps={}
         ms.enter(c,'verify','校验游戏源文件');source_total=sum(x['size'] for x in sources);source_done=0
         for x in sources:
-            c.check(); p=c.library/x['path']
-            if g.get('sourceKind')=='dump':
-                import dump
-                dump.verify(c,x)
-            elif not p.is_file() or digest(p,lambda n,t:c.progress(source_done+n,source_total))!=x['sha256']: raise Failure('托管源文件已丢失或内容发生改变，请重新导入。')
+            c.check(); p=managed_sources.resolve(c,x); source_paths[x['path']]=p
+            try:
+                if x.get('nasSource'): remote_stamps[p]=managed_sources.stamp(p)
+                tree = managed_sources.verify(c,x,p,lambda n,t:c.progress(source_done+n,source_total),
+                                              nas=bool(x.get('nasSource')))
+                if x.get('nasSource') and tree is not None: nas_dumps[x['path']] = tree['files']
+            except OSError as error:
+                if x.get('nasSource'): raise Failure(managed_sources.RECONNECT) from error
+                raise
             source_done+=x['size']
+        cleanup.enter_context(managed_sources.explain_disconnect(remote_stamps))
         needed=max(sum(x['size'] for x in sources),g.get('sourceExpandedSize',0))*2+(10 if target=='ios' else 3)*2**30
         if shutil.disk_usage(c.library).free<needed and not st.saved: raise Failure(f'准备游戏需要约 {needed/2**30:.0f} GB 可用空间。')
         dirs={}
@@ -377,43 +460,59 @@ def build(c,target='macos'):
         # Tell them apart by parameter name and build the tail once.
         fields=list(signature(up.extract).parameters)
         modern=len(fields)>6 and fields[6]=='logs' and 'repo' in fields
-        extraction={} if modern else ({'app':int(g['id'],16)} if 'app' in fields else {})
-        tail=[logs,int(g['id'],16),repo] if modern else [None,logs,gp]
+        title=int(g.get('titleId',g['id']),16)
+        extraction={} if modern else ({'app':title} if 'app' in fields else {})
+        tail=[logs,title,repo] if modern else [None,logs,gp]
         for index,ver in enumerate(versions):
-            upd=next((c.library/x['path'] for x in g['packages'] if x['type']=='update' and f"v{x['version']}"==ver),None)
+            update=next((x for x in g['packages'] if x['type']=='update' and f"v{x['version']}"==ver),None)
+            upd=source_paths[update['path']] if update else None
             d=root/'extract'/ver; dirs[ver]=d
             if g.get('sourceKind')=='dump':
-                st.run('解包与合并 '+ver,[d],lambda d=d,upd=upd: dump.extract(c,upd or c.library/base['path'],d),milestone=f'unpack-{index}')
+                import dump
+                path=(update or base)['path']
+                st.run('解包与合并 '+ver,[d],lambda: dump.extract(c,source_paths[path],d,nas_files=nas_dumps.get(path)),
+                       milestone=f'unpack-{index}')
             elif g.get('sourceKind')=='nup':
                 import nup
-                st.run('解包与合并 '+ver,[d],lambda d=d,ver=ver:nup.extract(c,c.library/sources[0]['path'],int(ver[1:]),d),milestone=f'unpack-{index}')
+                package = next((p for p in g['packages'] if p['type'] in ('base', 'update') and f"v{p['version']}" == ver), None)
+                if package is None: raise Failure('NUP 中缺少所需游戏版本。')
+                source = source_paths[package['path']]
+                st.run('解包与合并 '+ver,[d],lambda d=d,ver=ver,source=source:nup.extract(c,source,int(ver[1:]),d),milestone=f'unpack-{index}')
             else:
-                st.run('解包与合并 '+ver,[d],lambda ver=ver,upd=upd: up.extract(c.nx(),c.keys,root/'extract',ver,c.library/base['path'],upd,*tail,**extraction),milestone=f'unpack-{index}')
+                st.run('解包与合并 '+ver,[d],lambda ver=ver,upd=upd: up.extract(c.nx(),c.keys,root/'extract',ver,source_paths[base['path']],upd,*tail,**extraction),milestone=f'unpack-{index}')
         if own:
             import derived
             gp,sources_info=derived.prepare_profile(c,st,up,gp,root,repo,env,dirs[strategy['version']],strategy['version'])
             if st.graph: st.graph.profile=gp
             c.emit('message','按实际游戏版本生成配置与着色器；可玩性仍需验证。')
-        aoc=root/'aoc'; dlcs=[(int(x['titleId'],16),x['version'],c.library/x['path']) for x in g['packages'] if x['type']=='dlc']
+        aoc=root/'aoc'; dlcs=[(int(x['titleId'],16),x['version'],source_paths[x['path']]) for x in g['packages'] if x['type']=='dlc']
         def dlc():
-            if g.get('sourceKind')=='dump': dump.extract_dlc(c,[p for p in g['packages'] if p['type']=='dlc'],aoc,gp.id)
-            elif g.get('sourceKind')=='nup': nup.extract_dlc(c,c.library/sources[0]['path'],aoc)
+            if g.get('sourceKind')=='dump': dump.extract_dlc(c,[p for p in g['packages'] if p['type']=='dlc'],aoc,gp.id,nas_dumps=nas_dumps)
+            elif g.get('sourceKind')=='nup': nup.extract_registered_dlc(c, g['packages'], aoc)
             elif dlcs: up.extract_aoc(c.nx(),c.keys,repo,root,int(gp.id,16),{'dlc':dlcs},logs)
             else: aoc.mkdir(); (aoc/'.empty').write_text('no DLC')
         st.run('处理 DLC',[aoc],dlc,milestone='dlc')
+        managed_sources.check_stamps(remote_stamps)
+        for package in sources:
+            if package.get('nasSource') and package.get('sourceKind') == 'dump':
+                managed_sources.verify(c,package,source_paths[package['path']],nas=True)
         patched=root/('patched_'+gp.get('package')); selected=dirs[gp.get('package')]
         def rewrite():
             up.rewrite(sys.executable, repo, selected / 'ExeFS', patched, env, logs, gp)
             verified_captured_nros(c, up, patched)
 
         nro_cache = patched.with_name('nro_' + patched.name.removeprefix('patched_'))
+        rewrite_outputs = (nro_cache, nro_cache.with_name(nro_cache.name + '.key'))
+        if own:
+            rewrite_outputs += (patched.with_name(patched.name + '.key'),)
         st.run('重写原生代码', [patched], rewrite, milestone='rewrite',
-               optional_paths=(nro_cache, nro_cache.with_name(nro_cache.name + '.key')))
+               optional_paths=rewrite_outputs)
         # nxnative needs captured runtime NROs to read some RomFS archive indexes.
         if nro_dir := verified_captured_nros(c, up, patched):
             env = dict(env, DM_NRO_DIR=str(nro_dir))
         if own:
-            gp=up.refine_after_rewrite(gp,selected,patched);derived.seal_profile(st,gp)
+            gp = derived.check_after_rewrite(c, up, repo, root, env, gp, selected, patched, target)
+            derived.seal_profile(st,gp)
             if st.graph: st.graph.profile=gp
             sh=derived.shaders(c,st,up,repo,root,env,gp,selected,patched,dirs,sources_info,target)
         else:
@@ -449,19 +548,48 @@ def build(c,target='macos'):
                 # Keep the old split API for external engines without decoder support.
                 if oodle: split_options['oodle'] = oodle
                 if 'dlc_roms' in split_params: split_options['dlc_roms'] = dlc_sources(aoc)
+                # Upstream proves that only DLC-owned shader content changed before
+                # invoking this callback. Preserve registered module fixes/settings.
+                shader_profile=root/'shader-profiles'/gp.id
+                dlc_proof=sh/'pkg.dlc.key'
+                def derive_dlc_profile():
+                    nonlocal gp
+                    from derived import module
+                    up.nacp=module(repo/'dm/tools/nacp.py','lumanx_nacp')
+                    up.derive_profile(gp,shader_profile,gp.get('package'),selected,
+                                      gp.words('modules'),shader_only=True)
+                    gp=type(gp)(shader_profile)
+                    env.update(DM_GAMES_DIR=str(shader_profile.parent),DM_GAMES_FIRST='1')
+                    c.emit('message','Using verified DLC-only shader tables; registered module fixes are preserved.')
+                    return gp
+                registered_map = not split_options.get('write_tables')
+                if registered_map and split_options.get('dlc_roms') and 'derive_dlc' in split_params:
+                    split_options['derive_dlc'] = derive_dlc_profile
                 roms = [romfs_source(d) for d in split_dirs] + [d/'glslc_capture' for d in split_dirs if (d/'glslc_capture').exists()]
                 mains = [d/'ExeFS/main' for d in split_dirs]
                 st.run('提取并核对着色器', split_outputs,
                        lambda: up.split_shaders(sys.executable, repo, roms, mains, sh/'pkg', env, logs, gp, **split_options),
-                       milestone='extract')
+                       milestone='extract', optional_paths=(shader_profile, dlc_proof))
+                # A checkpoint can reuse the split without invoking its callback.
+                # Stages verifies the generated profile and discards it before an invalidated split.
+                if 'derive_dlc' in split_options and (shader_profile/'game.tsv').is_file():
+                    gp=type(gp)(shader_profile)
+                    env.update(DM_GAMES_DIR=str(shader_profile.parent),DM_GAMES_FIRST='1')
+                if st.graph: st.graph.profile=gp
                 def shaders():
-                    up.PROG.stage('iOS shaders' if target=='ios' else 'Mac shaders',poll=ShaderProgress(gp,repo,sh/'ios' if target=='ios' else sh/'cache'))
-                    try: c.run([sys.executable,repo/'dm/gfx/tools/dmsh_build.py',sh/'pkg',sh/'cache'],logs/'dmsh_build.log',dict(env,IOSOUT=str(sh/'ios')) if target=='ios' else env)
+                    progress=sh/'progress.json';progress.unlink(missing_ok=True)
+                    benv=dict(env,DMSH_PROGRESS=str(progress))
+                    if target=='ios': benv['IOSOUT']=str(sh/'ios')
+                    compiler=repo/'dm/gfx/tools/dmsh_build.py'
+                    feed=progress if compiler.is_file() and 'DMSH_PROGRESS' in compiler.read_text() else None
+                    up.PROG.stage('iOS shaders' if target=='ios' else 'Mac shaders',poll=ShaderProgress(gp,repo,sh/'ios' if target=='ios' else sh/'cache',feed))
+                    try: c.run([sys.executable,repo/'dm/gfx/tools/dmsh_build.py',sh/'pkg',sh/'cache'],logs/'dmsh_build.log',benv)
                     finally: up.PROG.watch(None)
                     if target=='ios':
                         from ipa import validate_shaders
                         validate_shaders(sh/'ios',gp,repo)
                 st.run('转换并编译 Metal 着色器',[sh/'cache']+([sh/'ios'] if target=='ios' else []),shaders,milestone='shaders')
+        managed_sources.check_stamps(remote_stamps)
         if target == 'ios':
             from ipa import package
             ms.enter(c,'ipa')
@@ -537,7 +665,10 @@ def launch(c):
     from toolchain import require_launch_environment
     require_launch_environment(c)
     with c.lock('execution'):
-        g=c.game(); runtime=c.library/'games'/g['id']/'current'; validate_runtime(runtime)
+        from nas_play import launch_paths
+        g=c.game(); current=c.library/'games'/g['id']/'current'
+        runtime,host,modules=launch_paths(c,g,current)
+        if runtime == current: validate_runtime(runtime)
         c.begin('游戏运行中',1,1)
         save=c.library/'saves'/g['id']; temp=c.library/'temp'/g['id']; pso=c.library/'games'/g['id']/'pso_user/pipelines.tsv'
         for p in (save,temp,pso.parent): p.mkdir(parents=True,exist_ok=True)
@@ -547,14 +678,15 @@ def launch(c):
             from input_config import validate
             validate(config); cfg=c.private/'runtime-input'/f'{g["id"]}.json'; atomic(cfg,config)
         else: cfg=None
-        env=c.env(g['id'],temp); env.update(DM_WINDOW='1',DM_AUDIO='1',DM_LANG=language,DM_ROMFS=str(runtime/'romfs'),DM_SAVE=str(save),DM_TEMP=str(temp),DM_AOC_DIR=str(runtime/'aoc'),DM_FONT_DIR=str(runtime/'font'),DM_MSL_DIR=str(runtime/'shaders'),DM_NVN_SHMAP=str(runtime/'profile/shader_map.tsv'),DM_PSO_USER=str(pso))
+        env=c.env(g.get('titleId',g['id']),temp); env.update(DM_WINDOW='1',DM_AUDIO='1',DM_LANG=language,DM_ROMFS=str(runtime/'romfs'),DM_SAVE=str(save),DM_TEMP=str(temp),DM_AOC_DIR=str(runtime/'aoc'),DM_FONT_DIR=str(runtime/'font'),DM_MSL_DIR=str(runtime/'shaders'),DM_NVN_SHMAP=str(runtime/'profile/shader_map.tsv'),DM_PSO_USER=str(pso))
         if (runtime/'romfs.img').is_file(): env['DM_ROMFS']=str(runtime/'romfs.img')
+        env['DM_ASSET_ZSTD_LIBRARY']=str(c.runtime/'lib/libzstd.1.dylib')
         if cfg: env['DM_INPUT_CONFIG']=str(cfg)
         # Always override inherited state; native controller policy is independent
         # of the optional keyboard/mouse mapping interface. Missing file = labels.
         env['DM_CONTROLLER_LAYOUTS']=str(c.private/'controller-layouts.json')
         log=c.private/'logs'/f'game-{g["id"]}.log'
-        try: c.run([runtime/'dmhost',runtime/'modules'],log,env,cwd=temp)
+        try: c.run([host,modules],log,env,cwd=temp)
         except Failure as error:
             with log.open('rb') as f:
                 f.seek(max(0,log.stat().st_size-16384)); tail=f.read().decode(errors='replace')
@@ -564,3 +696,9 @@ def launch(c):
             elif 'unimplemented' in tail or '[RED]' in tail: summary='游戏运行遇到引擎兼容问题。请查看日志；实验性配置可能尚不能正常运行。'
             raise Failure(summary,error.diagnostic)
         return {'gameId':g['id']}
+
+
+# Storage maintenance changes no producer inputs or stage fingerprints.
+build = __import__('compact_cache').after_build(build)
+# Retention changes no stage inputs and must not invalidate compiler caches.
+build = __import__('recovery').after_build(build)

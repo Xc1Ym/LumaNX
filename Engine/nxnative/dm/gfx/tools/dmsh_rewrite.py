@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # The rewrites dmsh_build.py makes in a translated shader's MSL before it compiles it, where Metal or the translator falls short of what the Switch code does: precise
-# arithmetic (precise), warp-synchronous shared memory fences (tg_fence), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
-# fold into switches (uniform_tests), Ampere's HMMA as simdgroup matrices (hmma_msl), first stores and shared-memory stores (first_store, shared_store_msl), threadgroup memory
+# arithmetic (precise), warp-synchronous shared memory fences (tg_fence), LDSM's barriers ordering device memory (ldsm_barriers), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
+# fold into switches (uniform_tests), Ampere's HMMA as simdgroup matrices (hmma_msl), shared-memory stores (shared_store_msl), threadgroup memory
 # past Metal's limit (tg_spill), one copy of the raw global memory lookup's search (raw_noinline), texture gathers with offsets (gather_offsets), border colours Metal has no sampler state for (border_emu), a pixel shader's depth snapped to
-# its position (frag_z_snap) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
+# its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify), the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask) and constant-value subgroup shuffles (const_subgroup_shuffle). Functions of the MSL text and the library ABI only, with no build state,
 # so tests import them. Part of the translation chain (dmsh_chain.FILES) and of every shader's cache key (dmsh_build.py CODE_FP).
 import bisect, collections, itertools, re
 import dmsh_abi as abi, dmsh_side
@@ -75,20 +75,47 @@ def bit0_mask(msl):
     out = BIT0_BODY.sub(body, msl)
     return out if out != msl else msl
 
-TG_FENCE = 'atomic_thread_fence(mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_simdgroup);'
+# On Apple's AGX1 GPUs (M1/M2 applegpu_g13s/g14g/g14s and A14-A16 g13p/g14p/g15p; verified with metalfe-32023.922.4 / metal-tt 32023.922, macOS 27.2.1), Apple's GPU backend
+# emits no hardware fence instruction for atomic_thread_fence(mem_flags::mem_threadgroup, ..., thread_scope_simdgroup) (bit-for-bit identical to no fence), so a cross-lane load
+# in a warp can read an old word stored earlier in shared memory (Ocarina of Time agl_ndsr_vr_light fa3033d05c0a41d6 on M2 Pro, GitHub issue #3945: lanes 30-31 read stale data
+# from lane 3's 7th store across dmsh_tg_fence, flickering pixels at x mod 64 = 14, 15, y mod 8 = 1: 795 -> 8-9 with mem_device added; encoder time unchanged at 5.14 ms).
+# Adding mem_flags::mem_device (in spill order so tg_spill and dmsh_meshstage._device do not duplicate it) emits the 2-byte memory fence `f5 96` on AGX1 across compute, object
+# and mesh shaders, and compiles to bit-for-bit identical machine code (zero extra instructions) on M3+/A17+ (g15s-g17s, g16p-g18p).
+TG_FENCE = 'atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_threadgroup, memory_order_seq_cst, thread_scope_simdgroup);'
 TG_FENCE_FN = re.compile(r'\bvoid dmsh_tg_fence\(\)\s*\{')   # tg_fence looks for the name 'dmsh_tg_fence' before it runs this: a change of the name here is one there too
 def tg_fence(src):
     """Warp-synchronous shared memory. Ampere code relies on lockstep warps and leaves the barrier out of small scans (Unreal's GPU radix sort downsweep d032ce5090303e01
     at 0x2eb0: STS / LDS [x-4] / STS / LDS [x-8]); for one thread the load and the earlier store do not alias, so Metal moves the load above the store and reads another
     lane's old value (Orbitals: Niagara's sorted index list wrong every frame, PR #1775). The translator calls dmsh_tg_fence() before each shared memory load that some path
     reaches from a shared memory store with no barrier between (SharedMemoryFence.cs). Its body there is a memory barrier at workgroup scope, which SPIRV-Cross prints as a
-    threadgroup-scope fence on every memory (MSL 3.2); here it becomes a simdgroup-scope fence on threadgroup memory, which is the order a warp needs and, not being
-    an execution barrier, safe in divergent code. A kernel whose arrays spill to device memory gets the device scope too (tg_spill, after this). The text rule before it put a
-    fence after every threadgroup store: 25,108 in 699 of Ocarina of Time's shaders, and Apple's compiler crashed on a foliage mesh pipeline on an M2 (GitHub issue #2481)"""
+    threadgroup-scope fence on every memory (MSL 3.2); here it becomes a simdgroup-scope fence on device | threadgroup memory (see the note above TG_FENCE: mem_threadgroup alone
+    emits no instruction on AGX1, GitHub issue #3945), which is the order a warp needs and, not being an execution barrier, safe in divergent code. The flag order matches
+    tg_spill and dmsh_meshstage._device so spilled arrays do not duplicate mem_device. The text rule before SharedMemoryFence.cs put a fence after every threadgroup store:
+    25,108 in 699 of Ocarina of Time's shaders, and Apple's compiler crashed on a foliage mesh pipeline on an M2 (GitHub issue #2481)"""
     if 'dmsh_tg_fence' not in src: return src   # every helper match needs its name; let the pattern check its declaration
     m = TG_FENCE_FN.search(src)
     if not m: return src
     return src[:m.end()] + '\n    ' + TG_FENCE + '\n' + src[block_end(src, m.end() - 1):]
+
+# LDSM's brackets. The translator puts a subgroup barrier before each matrix load's per-lane reads, so that the rows the other lanes stored have landed, and one after, so that
+# no lane's next store reaches the rows before every lane has read them (InstEmitAmpereTensor.ALdsm); spirv-cross writes both as simdgroup_barrier(mem_flags::mem_threadgroup).
+# On Apple's AGX1 GPUs (M1/M2 applegpu_g13s/g14s and A14-A16 g13p/g14p/g15p; verified with metal-tt 32023.922.4, macOS 27.2.1), Apple's GPU backend emits no hardware barrier
+# instruction for simdgroup_barrier(mem_flags::mem_threadgroup) (identical to mem_none) or for simdgroup/threadgroup atomic_thread_fence(mem_threadgroup), so a lane's next
+# store into the rows overtakes another lane's in-flight read. Tears of the Kingdom - Switch 2 Edition's movie network, second layer c6c355bcbd668eca (one SIMD group a
+# threadgroup, M2 Pro, macOS 27.2.1), run offline on a captured frame: its weight groups stage into the same bytes, and the first input rows' staging follows the last of them;
+# at the call sites of the multiplies 450 lane values of 215 threadgroups held, in place of the last group's weights, zero or the input data that staging had just stored there,
+# and 23 of those threadgroups wrote their channels 10 and 11 wrong for their whole life (12 of 12 runs wrong, 10 to 29 threadgroups each; the frame as the game ran it: 29,538
+# outputs; with the GPU busier every run had nearly every output 1-10 % off). Adding mem_flags::mem_device makes AGX1 emit the 2-byte memory fence `f5 96` at every barrier site
+# (without a threadgroup-wide `68 00` barrier or L2 flush; on M3+/A17+ g15s-g17s/g16p-g18p both forms emit zero barrier instructions): 0 of 154 runs wrong (with mem_device alone
+# 0 of 26; on the second bracket alone 0 of 61, on the first alone wrong in every run; threadgroup_barrier 0 of 9; a fence after it 8 to 10 of 25 wrong; dispatch time 4.70
+# against 4.68 ms). The flag order matches spirv-cross, tg_spill and dmsh_meshstage._device so spilled kernels do not duplicate mem_device. The scope stays the SIMD group's,
+# since a threadgroup_barrier is every thread's to reach and a warp may run an LDSM alone. These are the kernel text's: hmma_msl, which runs after this, writes its helper with
+# five simdgroup_barrier(mem_flags::mem_threadgroup) calls of its own (three post-read), left as they were since no run showed them failing
+LDSM_BARRIER = 'simdgroup_barrier(mem_flags::mem_threadgroup)'
+LDSM_BARRIER_DEVICE = 'simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)'
+def ldsm_barriers(src):
+    """LDSM's brackets order device memory as well: on AGX1 (M1/M2, A14-A16) that emits the hardware memory fence `f5 96` so the barrier waits for in-flight reads (see the note above)"""
+    return src.replace(LDSM_BARRIER, LDSM_BARRIER_DEVICE) if LDSM_BARRIER in src else src
 
 # A float add to storage memory whose result nothing reads (RED.F32, InstEmitMemory EmitAtomicAddF32) reaches the MSL as a compare-and-swap loop on the word. Metal has
 # atomic_float on device memory (MSL 3.0, which the Mac's and the iPhone's deployment targets both compile at), but the translator cannot ask for it: its storage buffers are uint arrays,
@@ -122,6 +149,27 @@ FLOAT_ADD_BOUND = re.compile(r'(?m)^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do
                              r'(?P=ind)        (?P=res) = (?P=seen);\n'
                              r'(?P=ind)    \}\n(?P=ind)    else\n(?P=ind)    \{\n(?P=ind)        (?P=res) = 0u;\n(?P=ind)    \}\n'
                              r'(?P=ind)    uint (?P<found>_\d+) = (?P=res);\n(?P=ind)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=ind)\} while \((?P=again)\);\n')
+# Sized storage bindings add a fallback load and compare-and-swap through the same page table.
+FLOAT_ADD_SPARSE = re.compile(
+    r'(?m)^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do\n(?P=ind)\{\n'
+    r'(?P=ind)    bool (?P<c1>_\d+) = (?P<cond>[^;\n]+);\n'
+    r'(?P=ind)    float (?P<old>_\d+) = as_type<float>\(dmsh_sparse_storage_load\((?P=c1), (?P<page>[^,\n]+, [^,\n]+), '
+    r'(?:(?P=c1) \? (?P<buf>\(\*\w+\.\w+\)\._m0)\[(?:(?P=c1) \? (?P<idx>[^:\n]+) : 0|(?P<bi>int\((?P=c1)\)))\] : 0u'
+    r'|select\(0u, (?P<bufs>\(\*\w+\.\w+\)\._m0)\[(?P=c1) \? (?P<idxs>[^:\n]+) : 0\], (?P=c1)\))\)\);\n'
+    r'(?P=ind)    float (?P<sum>_\d+) = (?:(?P=old) \+ (?P<val>[^;\n]+)|spvFAdd\((?P=old), (?P<valp>[^;\n]+)\));\n'
+    r'(?P=ind)    bool (?P<c2>_\d+) = (?P=cond);\n'
+    r'(?P=ind)    uint (?P<want>_\d+) = as_type<uint>\((?P=old)\);\n'
+    r'(?P=ind)    uint (?P<new>_\d+) = as_type<uint>\((?P=sum)\);\n'
+    r'(?P=ind)    uint (?P<res>_\d+);\n(?P=ind)    if \((?P=c2)\)\s*\{\s*'
+    r'uint (?P<seen>_\d+);\s*do\s*\{\s*(?P=seen) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P<buf2>\(\*\w+\.\w+\)\._m0)'
+    r'\[(?:(?P=c2) \? (?P<idx2>[^:\n]+) : 0|(?P<bi2>int\((?P=c2)\)))\], &(?P=seen), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen) == (?P=want)\);\s*'
+    r'(?P=res) = (?P=seen);\s*\}\s*else\s*\{\s*'
+    r'ulong (?P<a2>_\d+) = dmsh_sparse_storage_address\((?P=page)\);\s*'
+    r'uint (?P<result>_\d+);\s*if \((?P=a2) != 0ul\)\s*\{\s*'
+    r'uint (?P<seen2>_\d+);\s*do\s*\{\s*(?P=seen2) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)\(reinterpret_cast<device uint\*>\((?P=a2)\)\), '
+    r'&(?P=seen2), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen2) == (?P=want)\);\s*(?P=result) = (?P=seen2);\s*\}\s*else\s*\{\s*(?P=result) = 0u;\s*\}\s*'
+    r'(?P=res) = (?P=result);\s*\}\n'
+    r'(?P=ind)    uint (?P<found>_\d+) = (?P=res);\n(?P=ind)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=ind)\} while \((?P=again)\);\n')
 # Workaround for Apple's AGX3 GPU compiler defect (AIR-NT 32023.922, GitHub issue #2825): on M5 / M5 Pro (applegpu_g17g / g17s, macOS 26.x) and M5 iPad Pro / iPhone 17 (applegpu_g17g /
 # g18p, iOS 26.x), an inline atomic_fetch_add_explicit on a dispatch-uniform device atomic_float* hoists @llvm.agx3.disable.smashing.float into agc.main.constant_program, where GlobalISel
 # aborts MTLCompilerService with "cannot select". Calling atomic_fetch_add_explicit through a noinline leaf helper keeps the intrinsic out of the constant program while keeping hardware float atomics.
@@ -142,6 +190,16 @@ def float_add_msl(msl):
                 f"{m.group('ind')}    dm_atomic_add_f32((device atomic_float*)&{m.group('buf1')}[{idx1}], {m.group('val') or m.group('valp')});\n"
                 f"{m.group('ind')}}}\n{m.group('ind')}bool {m.group('again')} = false;\n")
     out = FLOAT_ADD_BOUND.sub(bound_sub, out)
+    def sparse_sub(m):
+        buf = m['buf'] or m['bufs']
+        idx = '1' if m['bi'] else (m['idx'] or m['idxs'])
+        if buf != m['buf2'] or idx != ('1' if m['bi2'] else m['idx2']): return m[0]
+        i, v = m['ind'], m['val'] or m['valp']
+        return (f"{i}if ({m['cond']})\n{i}{{\n{i}    dm_atomic_add_f32((device atomic_float*)&{buf}[{idx}], {v});\n{i}}}\n"
+                f"{i}else\n{i}{{\n{i}    ulong {m['a2']} = dmsh_sparse_storage_address({m['page']});\n"
+                f"{i}    if ({m['a2']} != 0ul) dm_atomic_add_f32(reinterpret_cast<device atomic_float*>({m['a2']}), {v});\n{i}}}\n"
+                f"{i}bool {m['again']} = false;\n")
+    if 'dmsh_sparse_storage_address' in out: out = FLOAT_ADD_SPARSE.sub(sparse_sub, out)
     if out == msl or '#define DM_ATOMIC_ADD_F32' in out: return out
     head = re.search(r'^using namespace metal;\n', out, re.M)
     if not head: raise ValueError('float_add_msl: no "using namespace metal;" to put dm_atomic_add_f32 after')
@@ -280,24 +338,44 @@ def uniform_tests(msl):
 # call's A loads none (FlagAReuse), C = 0 is a multiply (FlagCZero), and A an LDSM read is loaded from shared memory where it read it (FlagADirect: row 0 of matrix i at lane 0's
 # row address + offset i, rows stride bytes apart, transposed for .MT88), which leaves the LDSM's own per-lane code unused. That needs the caller's shared memory array: the
 # one threadgroup array the calling functions declare besides the scratch, passed as one more argument; with no such array FlagADirect is ignored and A goes through the block.
+# Where the LDSM's rows are not strided (agl's NDSR reads their addresses from a table), FlagAGather: each lane copies the 16-byte row whose address it holds into the block,
+# where A's register holding that matrix lies, which also leaves the LDSM's per-lane code (four shuffles) unused; on an M4 Pro a chain of such HMMAs took 3.1 ns an HMMA and
+# SIMD-group against 6.0, with the same bits (the same array; ignored without it). A that is the D of two earlier calls (a network's next layer, FlagAFromD) is taken from
+# the keep slots (dk, 24 pairs) those calls left their D in (FlagDKeep), with no trip through the block; a D used only that way is not written to the registers (FlagDKeepOnly).
+# B that is MOVM.MT88 of two registers (FlagBMovm: a layer's activations, transposed for the next) is those registers stored where B goes and loaded without the transpose:
+# the same matrix, and the MOVM's per-lane code (two shuffles a lane) goes unused.
 # On the NDVE networks of Ocarina of Time's movies (14 dispatches a frame) the frame's compute went from 26.7 to 18.9 ms on an M4 (8 GPU cores)
 # (shaders.md, HMMA chains keep their matrices in the SIMD-group)
 HMMA_BODY = '''{
     threadgroup uint* s = &%(scr)s[uint(%(blk)s)];
     threadgroup half* h = (threadgroup half*)s;
-    const int f = int(%(fl)s), k = (f >> 8) * 2;
-    const bool areuse = f & 1, cslot = f & 2, dslot = f & 4, czero = f & 8, adirect = %(adirect)s;
+    const int f = int(%(fl)s), k = ((f >> 8) & 7) * 2, xs = ((f >> 12) & 31) * 2, ys = ((f >> 17) & 31) * 2, ks = ((f >> 22) & 31) * 2;
+    const bool areuse = f & 1, cslot = f & 2, dslot = f & 4, czero = f & 8, adirect = %(adirect)s, agather = %(agather)s, afromd = f & 128, dkeep = f & 2048, donly = f & (1 << 27), bmovm = f & (1 << 28);
     const bool btake = bmode >= 0 && (bmode & 1), bfill = bmode >= 0 && !(bmode & 1); const int bk = (bmode >> 1) * 2;
     uint g = uint(%(lane)s) >> 2, t = uint(%(lane)s) & 3;
-    if (!areuse && !adirect) { s[g * 8 + t] = uint(%(a0)s); s[(g + 8) * 8 + t] = uint(%(a1)s); s[g * 8 + 4 + t] = uint(%(a2)s); s[(g + 8) * 8 + 4 + t] = uint(%(a3)s); }
-    if (!btake) { s[128 + g * 8 + t] = uint(%(b0)s); s[128 + g * 8 + 4 + t] = uint(%(b1)s); }
+    if (!areuse && agather) {
+        // The row of LDSM matrix lane / 8 whose address this lane holds, 16 bytes, to where A's register that holds that matrix lies (q: A0..A3, rows 8 (q & 1), words 4 (q >> 1))
+        const int m = int(uint(%(lane)s) >> 3), r = int(uint(%(lane)s) & 7);
+        const int q = int(%(ao0)s) == m ? 0 : int(%(ao1)s) == m ? 1 : int(%(ao2)s) == m ? 2 : 3;
+        threadgroup uint* src = %(shm_words)s + (uint(%(aaddr)s) >> 2); threadgroup uint* dst = s + (r + 8 * (q & 1)) * 8 + 4 * (q >> 1);
+        const uint w0 = src[0], w1 = src[1], w2 = src[2], w3 = src[3];
+        dst[0] = w0; dst[1] = w1; dst[2] = w2; dst[3] = w3;
+    } else if (!areuse && !adirect && !afromd) { s[g * 8 + t] = uint(%(a0)s); s[(g + 8) * 8 + t] = uint(%(a1)s); s[g * 8 + 4 + t] = uint(%(a2)s); s[(g + 8) * 8 + 4 + t] = uint(%(a3)s); }
+    if (!btake && bmovm) { s[128 + g * 8 + t] = uint(%(bx0)s); s[128 + g * 8 + 4 + t] = uint(%(bx1)s); }   // B = the matrices before MOVM.MT88 as they lie (loaded untransposed below)
+    else if (!btake) { s[128 + g * 8 + t] = uint(%(b0)s); s[128 + g * 8 + 4 + t] = uint(%(b1)s); }
     if (!cslot && !czero) { s[192 + g * 4 + t] = uint(%(acc0)s); s[192 + (g + 8) * 4 + t] = uint(%(acc1)s); }
-    if (!btake || (!areuse && !adirect) || (!cslot && !czero)) simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (!btake || (!areuse && !adirect && !afromd) || (!cslot && !czero)) simdgroup_barrier(mem_flags::mem_threadgroup);
     if (!areuse && adirect) {
         threadgroup half* x = %(shm_base)s + (int(simd_broadcast(uint(%(aaddr)s), ushort(0))) >> 1);
         const ulong st = ulong(uint(%(astr)s) >> 1); const bool tr = f & 32;
         simdgroup_load(am[0], x + (int(%(ao0)s) >> 1), st, ulong2(0, 0), tr); simdgroup_load(am[1], x + (int(%(ao2)s) >> 1), st, ulong2(0, 0), tr);
         simdgroup_load(am[2], x + (int(%(ao1)s) >> 1), st, ulong2(0, 0), tr); simdgroup_load(am[3], x + (int(%(ao3)s) >> 1), st, ulong2(0, 0), tr);
+    } else if (!areuse && afromd) {   // A's rows 0-15 at k 0-7 are call x's D, at k 8-15 call y's
+        am[0] = dk[xs]; am[2] = dk[xs + 1]; am[1] = dk[ys]; am[3] = dk[ys + 1];
+    } else if (!areuse && agather) {   // each 8 x 8 block holds an LDSM matrix as it lies in memory: transposed for .MT88
+        const bool tr = f & 32;
+        simdgroup_load(am[0], h, 16, ulong2(0, 0), tr); simdgroup_load(am[1], h + 8, 16, ulong2(0, 0), tr);
+        simdgroup_load(am[2], h + 128, 16, ulong2(0, 0), tr); simdgroup_load(am[3], h + 136, 16, ulong2(0, 0), tr);
     } else if (!areuse) {
         simdgroup_load(am[0], h, 16, ulong2(0, 0)); simdgroup_load(am[1], h, 16, ulong2(8, 0)); simdgroup_load(am[2], h, 16, ulong2(0, 8)); simdgroup_load(am[3], h, 16, ulong2(8, 8));
     }
@@ -313,15 +391,19 @@ HMMA_BODY = '''{
     simdgroup_half8x8 b0, b1, c0, c1;
     simdgroup_float8x8 f0, f1;
     if (btake) { b0 = bm[bk]; b1 = bm[bk + 1]; }
-    else { simdgroup_load(b0, h + 256, 16, ulong2(0, 0), true); simdgroup_load(b1, h + 256, 16, ulong2(8, 0), true); if (bfill) { bm[bk] = b0; bm[bk + 1] = b1; } }
+    else { simdgroup_load(b0, h + 256, 16, ulong2(0, 0), !bmovm); simdgroup_load(b1, h + 256, 16, ulong2(8, 0), !bmovm); if (bfill) { bm[bk] = b0; bm[bk + 1] = b1; } }
     if (czero) { c0 = make_filled_simdgroup_matrix<half, 8, 8>(0.0h); c1 = c0; }
     else if (cslot) { c0 = acc[k]; c1 = acc[k + 1]; }
     else { simdgroup_load(c0, h + 384, 8, ulong2(0, 0)); simdgroup_load(c1, h + 384, 8, ulong2(0, 8)); }
     simdgroup_multiply_accumulate(f0, am[0], b0, c0); simdgroup_multiply_accumulate(f1, am[2], b0, c1);
-    for (int i = 0; i < 2; i++) { c0.thread_elements()[i] = half(f0.thread_elements()[i]); c1.thread_elements()[i] = half(f1.thread_elements()[i]); }   // the first block's rounding
+    c0.thread_elements()[0] = half(f0.thread_elements()[0]); c1.thread_elements()[0] = half(f1.thread_elements()[0]);   // the first block's rounding (unrolled so compute_loops does not guard it)
+    c0.thread_elements()[1] = half(f0.thread_elements()[1]); c1.thread_elements()[1] = half(f1.thread_elements()[1]);
     simdgroup_multiply_accumulate(f0, am[1], b1, c0); simdgroup_multiply_accumulate(f1, am[3], b1, c1);
-    for (int i = 0; i < 2; i++) { c0.thread_elements()[i] = half(f0.thread_elements()[i]); c1.thread_elements()[i] = half(f1.thread_elements()[i]); }
+    c0.thread_elements()[0] = half(f0.thread_elements()[0]); c1.thread_elements()[0] = half(f1.thread_elements()[0]);
+    c0.thread_elements()[1] = half(f0.thread_elements()[1]); c1.thread_elements()[1] = half(f1.thread_elements()[1]);
     if (dslot) { acc[k] = c0; acc[k + 1] = c1; simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
+    if (dkeep) { dk[ks] = c0; dk[ks + 1] = c1; }   // a later call's A (FlagAFromD)
+    if (donly) { simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
     simdgroup_store(c0, h + 384, 8, ulong2(0, 0)); simdgroup_store(c1, h + 384, 8, ulong2(0, 8));
     simdgroup_barrier(mem_flags::mem_threadgroup);
     uint d0 = s[192 + g * 4 + t], d1 = s[192 + (g + 8) * 4 + t];
@@ -330,7 +412,7 @@ HMMA_BODY = '''{
     return as_type<%(rt)s>(d0);
 }'''
 
-HMMA_ARGS = ['lane', 'blk', 'a0', 'a1', 'a2', 'a3', 'b0', 'b1', 'acc0', 'acc1', 'fl', 'aaddr', 'ao0', 'ao1', 'ao2', 'ao3', 'astr', 'd1']
+HMMA_ARGS = ['lane', 'blk', 'a0', 'a1', 'a2', 'a3', 'b0', 'b1', 'acc0', 'acc1', 'fl', 'aaddr', 'ao0', 'ao1', 'ao2', 'ao3', 'astr', 'bx0', 'bx1', 'd1']
 
 HMMA_CALL = re.compile(r'\bdmsh_hmma16816_f16\(([^()]*)\)')
 
@@ -483,10 +565,16 @@ static inline __attribute__((always_inline)) bool dm_lg_cap(thread uint& n, devi
     }}
     return false;
 }}
+// Metal 32023.922 on the M6 can generate a quadratic slowdown when an inline atomic
+// load shares a loop with device writes, even before the first poll.
+static __attribute__((noinline)) uint dm_lg_read_abort(device atomic_uint* abort)
+{{
+    return atomic_load_explicit(abort, memory_order_relaxed);
+}}
 static inline __attribute__((always_inline)) bool dm_lg_go(thread uint& n, device dm_loop_state& s, uint site)
 {{
     if (!dm_lg_cap(n, s, site)) return false;
-    return (n & {LOOP_ABORT_EVERY - 1}u) != 0u || atomic_load_explicit(s.abort, memory_order_relaxed) == 0u;
+    return (n & {LOOP_ABORT_EVERY - 1}u) != 0u || dm_lg_read_abort(s.abort) == 0u;
 }}
 '''
     return msl[:head.end()] + helper + msl[head.end():], sites
@@ -580,80 +668,17 @@ def hmma_msl(msl):
     for open_at in callers:
         modes.update(hmma_bslots(msl, open_at, ends[open_at], [(c, split_params(c.group(1))) for c, o in calls if o == open_at], writers))
     nb = max([2] + [(v // 2 + 1) * 2 for v in modes.values()])
-    extra = (', thread simdgroup_half8x8 (&acc)[16], thread simdgroup_half8x8 (&am)[4], thread simdgroup_half8x8 (&bm)[%d], const int bmode' % nb
+    extra = (', thread simdgroup_half8x8 (&acc)[16], thread simdgroup_half8x8 (&am)[4], thread simdgroup_half8x8 (&bm)[%d], thread simdgroup_half8x8 (&dk)[48], const int bmode' % nb
              + (', threadgroup %s& dm_shm' % next(iter(shared))[0] if direct else ''))
-    v.update(adirect='(f & 16) != 0' if direct else 'false', shm_base='(threadgroup half*)&dm_shm[0]' if direct else '(threadgroup half*)nullptr')
+    v.update(adirect='(f & 16) != 0' if direct else 'false', agather='(f & 64) != 0' if direct else 'false',
+             shm_base='(threadgroup half*)&dm_shm[0]' if direct else '(threadgroup half*)nullptr', shm_words='(threadgroup uint*)&dm_shm[0]' if direct else '(threadgroup uint*)nullptr')
     # Edits of the original text, applied from its end: the helper itself, each call's added arguments (the caller's matrices and shared memory), each caller's matrices
     edits = [(m.start(), body_end + 1, '\n%s dmsh_hmma16816_f16(%s%s)\n%s' % (m.group(1), m.group(2), extra, HMMA_BODY % v))]   # spirv-cross has it inlined (always_inline, the line before)
-    edits += [(c.end() - 1, c.end() - 1, ', dm_acc, dm_am, dm_bm, %d' % modes.get(c.start(), -1) + (', ' + callers[open_at][1] if direct else '')) for c, open_at in calls]
-    edits += [(open_at + 2, open_at + 2, '    simdgroup_half8x8 dm_acc[16], dm_am[4], dm_bm[%d];\n' % nb) for open_at in callers]
+    edits += [(c.end() - 1, c.end() - 1, ', dm_acc, dm_am, dm_bm, dm_dk, %d' % modes.get(c.start(), -1) + (', ' + callers[open_at][1] if direct else '')) for c, open_at in calls]
+    edits += [(open_at + 2, open_at + 2, '    simdgroup_half8x8 dm_acc[16], dm_am[4], dm_bm[%d], dm_dk[48];\n' % nb) for open_at in callers]
     for a, b, text in sorted(edits, key=lambda e: e[0], reverse=True):
         msl = msl[:a] + text + msl[b:]
     return msl
-
-# A store only the very first invocation of a dispatch makes (a compute shader's preamble: `if (-local.x == workgroup.x << log2(local size)) buffer[k] = value`). Hoian_Proc in Splatoon Raiders resets its append counter
-# that way, with the other invocations adding to the counter at their end, hundreds of instructions later. On the Switch the first workgroup starts ahead of them. Apple's GPUs start workgroups in no order: a workgroup that had appended before
-# the reset lost its plants to the next one's, a different few each frame, and they flickered. So the store leaves the shader and the host makes it, in order, before the dispatch (the reflection's first_store, nvn_mtl.m). Only this exact
-# condition counts: it holds for one invocation of a dispatch with a flat local size. The stores may come one guarded block at a time, and a value may be a local set under the same guard, as in
-# Mario Kart World's scenery lists (2ce9071c2f22d74f, 5fea9b7ddb30e8a8: `int a = -local; if (first) a = 1; int b = a; if (first) x[0] = 0; if (first) x[2] = b; ...`): the race took a different
-# block of trees out of the list at each rebuild. A guarded store left over that is not understood leaves the whole shader as it is. Returns the shader and [(storage binding's MSL name, word, value)]
-FIRST_STORE = re.compile(r'float (\w+) = as_type<float>\(gl_WorkGroupID\.x\);\s*float (\w+) = as_type<float>\(gl_LocalInvocationID\.x\);\s*int (\w+) = as_type<int>\(\1\) << (\d+);\s*'
-                         r'int (\w+) = ~as_type<int>\(\2\);\s*int (\w+) = \5 \+ 1;\s*bool (\w+) = \6 != \3;\s*')
-
-# A local size with rows: the same test on y and x, and workgroup z zero (Mario Kart World's 0823b08c2027a38d, local size 8x8)
-FIRST_STORE_2D = re.compile(r'float (\w+) = as_type<float>\(gl_WorkGroupID\.y\);\s*float (\w+) = as_type<float>\(gl_LocalInvocationID\.y\);\s*float (\w+) = as_type<float>\(gl_LocalInvocationID\.x\);\s*'
-                            r'float (\w+) = as_type<float>\(gl_WorkGroupID\.x\);\s*float (\w+) = as_type<float>\(gl_WorkGroupID\.z\);\s*'
-                            r'int (\w+) = as_type<int>\(\1\) << (\d+);\s*int (\w+) = ~as_type<int>\(\2\);\s*int (\w+) = \8 \+ 1;\s*bool (\w+) = \9 != \6;\s*'
-                            r'int (\w+) = as_type<int>\(\4\) << (\d+);\s*int (\w+) = ~as_type<int>\(\3\);\s*int (\w+) = \13 \+ 1;\s*bool (\w+) = \14 == \11;\s*'
-                            r'bool (\w+) = !\10;\s*bool (\w+) = \15 && \16;\s*bool (\w+) = (?:as_type<int>\(\5\) == 0|0 == as_type<int>\(\5\));\s*bool (\w+) = \18 && \17;\s*(?:bool (\w+) = !\19;\s*)?')
-
-def first_store(msl, local):
-    if not local or local[2:] != [1]: return msl, []
-    m = FIRST_STORE.search(msl)
-    if m:
-        if local[1] != 1 or 1 << int(m.group(4)) != local[0]: return msl, []
-        guard = r'!' + re.escape(m.group(7))
-    else:
-        m = FIRST_STORE_2D.search(msl)
-        if not m or 1 << int(m.group(7)) != local[1] or 1 << int(m.group(12)) != local[0]: return msl, []
-        guard = r'!' + re.escape(m.group(20)) if m.group(20) else re.escape(m.group(19))
-    held = re.compile(r'int (\w+) = \w+;\s*if \(%s\)\s*\{\s*\1 = (\d+);\s*\}\s*int (\w+) = \1;\s*' % guard)   # a local that holds a constant in the first invocation
-    # A plain store, or one guarded by TranslationFlags.MetalStorageBounds (c[27] length table): both hoist to the host's pre-dispatch write.
-    # For constant word 1, SPIRV-Cross simplifies OpSelect(c, 1, 0) to int(c); tying c to the bounds-check bool guarantees int(c) == 1 inside if (c).
-    s_plain = r'\(\*\w+\.(?P<pn>\w+)\)\._m0\[(?P<pw>\d+)\] = (?P<pv>\d+u|uint\(\w+\));\s*'
-    s_bound = (r'bool (?P<c>\w+) = [^;{}]+ < \(\*\w+\.\w+\)\._m0\[\d+\]\.[xyzw];\s*'
-               r'if \((?P=c)\)\s*\{\s*\(\*\w+\.(?P<bn>\w+)\)\._m0\[(?:(?P=c) \? (?P<bw>\d+) : 0|(?P<bi>int\((?P=c)\))|(?P<bd>\d+))\] = (?P<bv>\d+u|uint\(\w+\));\s*\}\s*')
-    stmt = re.compile(f'(?:{s_plain}|{s_bound})')
-    block_head = re.compile(r'if \(%s\)\s*\{\s*' % guard)
-    block_tail = re.compile(r'\}\s*')
-    plain = re.compile(r'int \w+ = [^;{}]*;\s*')   # arithmetic the compiler left between them
-    at, out, stores, values = m.end(), msl[:m.end()], [], {}
-    while True:
-        h = held.match(msl, at)
-        if h: values[h.group(3)] = int(h.group(2)); out += msl[at:h.end()]; at = h.end(); continue
-        bh = block_head.match(msl, at)
-        if bh:
-            pos, bstores = bh.end(), []
-            while True:
-                sm = stmt.match(msl, pos)
-                if not sm: break
-                n = sm.group('pn') or sm.group('bn')
-                w = 1 if sm.group('bi') else int(sm.group('pw') or sm.group('bw') or sm.group('bd'))
-                v = sm.group('pv') or sm.group('bv')
-                if v.endswith('u'): bstores.append((n, w, int(v[:-1])))
-                elif v[5:-1] in values: bstores.append((n, w, values[v[5:-1]]))
-                else: return msl, []
-                pos = sm.end()
-            bt = block_tail.match(msl, pos)
-            if bstores and bt:
-                stores.extend(bstores); at = bt.end(); continue
-            return msl, []
-        p = plain.match(msl, at)
-        if not p or held.match(msl, p.start()): break
-        out += msl[at:p.end()]; at = p.end()
-    rest = msl[at:]
-    if not stores or len(stores) > 4 or re.search(r'if \(%s\)' % guard, rest): return msl, []
-    return out + rest, stores
 
 # Shared memory byte and half-word stores (STS.U8 / STS.U16, and the bytes a task or mesh shader writes to its stage memory: its primitive indices and count) reach the MSL as calls of
 # dmsh_shared_store8_<id> / dmsh_shared_store16_<id>(byte offset, value, the shared memory array) (HelperFunctionManager.GenerateSharedStore). The translator's body is upstream Ryujinx's
@@ -689,6 +714,66 @@ def shared_store_msl(msl):
         if u < 0: raise ValueError('dmsh_shared_store: no using namespace metal')
         u += len('using namespace metal;\n'); src = src[:u] + SHARED_ALIAS + src[u:]
     return src
+
+# A scalar global byte or half-word store lowered to a bounded storage buffer
+# becomes a read/modify/CAS on a word. Its word index is relative to the bound
+# pointer, which need only have the original store's alignment. Rebuild the
+# original byte address for both the direct binding and its sparse fallback.
+STORAGE_SUBWORD = re.compile(
+    r'(?m)^(?P<i> *)uint (?P<word>_\d+) = uint\(int\(uint\((?P<offset>\w+)\) >> uint\(2\)\)\);\n'
+    r'(?P=i)int (?P<lane>_\d+) = (?P=offset) & 3;\n'
+    r'(?P=i)int (?P<shift>_\d+) = (?P=lane) << 3;\n'
+    r'(?P=i)bool (?P<again>_\d+);\n(?P=i)do\n(?P=i)\{\n'
+    r'(?P=i)    int (?P<index>_\d+) = int\((?P=word)\);\n'
+    r'(?P=i)    bool (?P<valid>_\d+) = \(uint\((?P=index)\) (?P<lower>\+ [^;\n]+)\) < (?P<upper>[^;\n]+);\n'
+    r'(?P=i)    float (?P<old>_\d+) = as_type<float>\(dmsh_sparse_storage_load\((?P=valid), uint\((?P=index)\), '
+    r'(?P<meta>[^,\n]+), (?P=valid) \? (?P<buf>[^?\n]+?)\[(?P=valid) \? (?P=index) : 0\] : 0u\)\);\n'
+    r'(?P=i)    int (?P<new>_\d+) = int\(insert_bits\(as_type<uint>\((?P=old)\), uint\((?P<value>\w+)\), uint\((?P=shift)\), (?P<bits>8|16)u\)\);\n'
+    r'(?P=i)    int (?P<swapindex>_\d+) = int\((?P=word)\);\n'
+    r'(?P=i)    bool (?P<swapvalid>_\d+) = \(uint\((?P=swapindex)\) (?P=lower)\) < (?P=upper);\n'
+    r'(?P=i)    uint (?P<want>_\d+) = as_type<uint>\((?P=old)\);\n'
+    r'(?P=i)    uint (?P<replacement>_\d+) = uint\((?P=new)\);\n'
+    r'(?P=i)    uint (?P<result>_\d+);\n'
+    r'(?P=i)    if \((?P=swapvalid)\)\s*\{\s*'
+    r'uint (?P<seen>_\d+);\s*do\s*\{\s*(?P=seen) = (?P=want);\s*\} while \('
+    r'!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P=buf)\[(?P=swapvalid) \? (?P=swapindex) : 0\], '
+    r'&(?P=seen), (?P=replacement), memory_order_relaxed, memory_order_relaxed\) && (?P=seen) == (?P=want)\);\s*'
+    r'(?P=result) = (?P=seen);\s*\}\s*else\s*\{\s*'
+    r'ulong (?P<address>_\d+) = dmsh_sparse_storage_address\(uint\((?P=swapindex)\), (?P=meta)\);\s*'
+    r'uint (?P<fallback>_\d+);\s*if \((?P=address) != 0ul\)\s*\{\s*'
+    r'uint (?P<sparse_seen>_\d+);\s*do\s*\{\s*(?P=sparse_seen) = (?P=want);\s*\} while \('
+    r'!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)\(reinterpret_cast<device uint\*>\((?P=address)\)\), '
+    r'&(?P=sparse_seen), (?P=replacement), memory_order_relaxed, memory_order_relaxed\) && (?P=sparse_seen) == (?P=want)\);\s*'
+    r'(?P=fallback) = (?P=sparse_seen);\s*\}\s*else\s*\{\s*(?P=fallback) = 0u;\s*\}\s*(?P=result) = (?P=fallback);\s*\}\n'
+    r'(?P=i)    uint (?P<found>_\d+) = (?P=result);\n'
+    r'(?P=i)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=i)\} while \((?P=again)\);(?=\n\})')
+
+
+def storage_subword_msl(msl):
+    if 'dmsh_sparse_storage_load' not in msl or 'insert_bits' not in msl:
+        return msl
+
+    def native(m):
+        i, offset, word, address = m['i'], m['offset'], m['word'], m['address']
+        typ = 'uchar' if m['bits'] == '8' else 'dm_storage_ushort'
+        return (
+            f'{i}{{\n'
+            f'{i}    uint {word} = uint({offset}) >> 2u;\n'
+            f'{i}    ulong {address};\n'
+            f'{i}    if ({word} {m["lower"]} < {m["upper"]})\n'
+            f'{i}        {address} = reinterpret_cast<ulong>(&{m["buf"]}[0]) + uint({offset});\n'
+            f'{i}    else {{\n'
+            f'{i}        {address} = dmsh_sparse_storage_address({word}, {m["meta"]});\n'
+            f'{i}        if ({address}) {address} += uint({offset}) & 3u;\n'
+            f'{i}    }}\n'
+            f'{i}    if ({address}) *reinterpret_cast<device {typ}*>({address}) = {typ}({m["value"]});\n'
+            f'{i}}}')
+
+    out = STORAGE_SUBWORD.sub(native, msl)
+    if out != msl and 'dm_storage_ushort' in out:
+        out = out.replace('using namespace metal;\n',
+                          'using namespace metal;\ntypedef ushort __attribute__((may_alias)) dm_storage_ushort;\n', 1)
+    return out
 
 # A compute shader's local size as the kernel's [[max_total_threads_per_threadgroup]]. A Metal compute pipeline's maxTotalThreadsPerThreadgroup is not fixed at 1,024: on GPUs without
 # Dynamic Caching (the M1 and M2, applegpu_g13* / g14*, and the iPhone GPUs of their generation) it falls with the registers the kernel's code takes, 1,024 threads at up to 52 32-bit
@@ -789,16 +874,129 @@ def raw_noinline(msl, stage='cs'):
     attr = 'inline __attribute__((always_inline))' if stage == 'ms' else '__attribute__((noinline))'
     return RAW_FIND.sub(lambda m: '\nstatic ' + attr + '\n' + m.group(1), msl) if 'dmsh_raw_find' in msl else msl
 
-# Work around SIGBUS in Apple's mesh backend at the macOS 26.6 minimum (issue #2825).
-# Keep SPIRV-Cross helpers with subgroup inputs out of line. Ordinary inlining can still crash on these helpers.
-# SPIRV-Cross hands those inputs to helpers by reference (thread uint& gl_SubgroupInvocationID). Once out of line, Apple's backend (-O1 and up, 26.6 and 27.0 minimums)
-# reads gl_SubgroupInvocationID through that reference as one value for the whole SIMD group when one noinline helper passes it on to another: Ocarina of Time's
-# scan helpers then gave every lane the same exclusive prefix sum, its mesh shaders wrote out of their groups and the GPU hung or faulted after loading a save.
-# Pass them by value: they are SPIR-V Input builtins, never written, so a copy has the same meaning.
-MESH_SUBGROUP_HELPER = re.compile(r'(?m)^static inline __attribute__\(\(always_inline\)\)(?=\n\w+ \w+\([^\n]*\bgl_Subgroup\w*\b)')
-MESH_SUBGROUP_REF = re.compile(r'\bthread (\w+)& (gl_Subgroup\w+)\b')
-def mesh_subgroup_noinline(msl):
-    return MESH_SUBGROUP_REF.sub(r'\1 \2', MESH_SUBGROUP_HELPER.sub('static __attribute__((noinline))', msl))
+# Workaround for Apple's M1/M2 (G13/G14) Metal backend (#3524): a two-entry raw global memory helper that reads and writes its 10 or 12 caller-owned cache words
+# directly through thread uint& parameters renders wrong addresses once inlined on G13/G14 (Ocarina of Time's flat distant trees ac2f3feb11427426 / f85bb2e8d78b864c
+# and cream flower tips 4c7d6be5a7717c8d), regardless of Slot A/B declaration order (49406fa83 alone still failed on M2 Pro). Copying the cache references to local uints
+# on helper entry and writing them back before every return keeps the exact same semantics and 2-entry cache while changing LLVM SROA PHI promotion order so the helper-local
+# delta/skip PHIs precede the cache PHIs, which renders clean on M2 Pro. dmsh_raw_base (the coalescer, skipped on task/mesh stages) is left untouched.
+RAW_CACHE_HELPER = re.compile(
+    r'(?m)^(int|uint|float|void) (\w+)\(([^)\n]*\b(?:const )?device \w+& \w+(?:, (?:const )?device \w+& \w+)*(?:, thread uint& _\d+){10,12}[^)\n]*)\)\n\{\n'
+)
+def raw_cache_by_value(msl):
+    if 'dmsh_raw_find(' not in msl: return msl
+    out, pos = [], 0
+    for m in RAW_CACHE_HELPER.finditer(msl):
+        if m.group(2).startswith('dmsh_raw_base') or m.start() < pos: continue
+        end = msl.index('\n}\n', m.end()) + 1
+        body = msl[m.end():end]
+        if 'dmsh_raw_find(' not in body: continue
+        refs = re.findall(r'thread uint& (_\d+)', m.group(3))
+        if len(refs) not in (10, 12): continue
+        head = m.group(0)
+        for r in refs: head = re.sub(r'thread uint& ' + r + r'\b', 'thread uint& p' + r, head)
+        back = ' '.join(f'p{r} = {r};' for r in refs)
+        new_body = re.sub(r'(?m)^(\s+)return\b', rf'\1{back}\n\1return', body)
+        if m.group(1) == 'void':
+            tail_lines = [ln.strip() for ln in new_body.splitlines() if ln.strip()]
+            if not tail_lines or not tail_lines[-1].startswith('return'):
+                new_body = new_body + f'    {back}\n'
+        out.append(msl[pos:m.start()] + head + ''.join(f'    uint {r} = p{r};\n' for r in refs) + new_body)
+        pos = end
+    return ''.join(out) + msl[pos:]
+
+# Sized sparse storage helpers (Instructions.cs EmitSparseStorageHelpers): spirv-cross writes every SPIR-V function always_inline, ignoring SPIR-V's FunctionControlMask.
+# Forcing always_inline expands thousands of CFG diamonds into main0 on large loop-heavy shaders (Mario Kart World 1.8.0 a92b80b99ab276b9: 2,396 loads), hanging Apple's
+# Metal frontend (metalfe-32023.922.4) in LICMPass / MemorySSAUpdater::getPreviousDefRecursive (GitHub issue #3661). Dropping always_inline to plain static lets LLVM inline
+# the helper on normal shaders while keeping giant shaders outlined. Keep always_inline on mesh shaders to avoid Apple's M1/M2 MachineOperand::setReg crash (same as raw_noinline).
+# Gate the sparse page-table fallback behind dm_sparse_off (abi.SPARSE_OFF_FC): when the host specializes dm_sparse_off = true (every bounded storage binding fits in its direct
+# Metal buffer), each helper folds to a trivial return and LLVM eliminates every call and page-table branch (Witcher 3 Switch 2 9d12b8f75054a4a2: 244 calls, ~2.75x faster on M6).
+SPARSE_LIVE_FC = (f'constant bool dm_sparse_off [[function_constant({abi.SPARSE_OFF_FC})]];\n'
+                  'constant bool dm_sparse_live = !is_function_constant_defined(dm_sparse_off) || !dm_sparse_off;\n')
+SPARSE_STORAGE_HELPER = re.compile(
+    r'\nstatic(?: inline __attribute__\(\(always_inline\)\))?\n'
+    r'(\w+ dmsh_sparse_storage_(load|store|address)\(([^)]*)\)\n\{\n)'
+)
+def sparse_storage_inline(msl, stage='cs'):
+    if 'dmsh_sparse_storage_' not in msl: return msl
+    attr = ' inline __attribute__((always_inline))' if stage == 'ms' else ''
+    def sub(m):
+        head, kind, params = m.group(1), m.group(2), m.group(3)
+        end = m.end()
+        if msl[end:end + 28].lstrip().startswith('if (!dm_sparse_live)'):
+            return '\nstatic' + attr + '\n' + head
+        if kind == 'load':
+            parts = [p.strip() for p in params.split(',')]
+            ret = parts[-1].split()[-1] if len(parts) >= 4 else '0u'
+            guard = f'    if (!dm_sparse_live) return {ret};\n'
+        elif kind == 'store':
+            guard = '    if (!dm_sparse_live) return;\n'
+        else:
+            guard = '    if (!dm_sparse_live) return 0ul;\n'
+        return '\nstatic' + attr + '\n' + head + guard
+    out = SPARSE_STORAGE_HELPER.sub(sub, msl)
+    if 'dm_sparse_off' not in out:
+        k = out.index('\n', out.index('using namespace metal;')) + 1
+        out = out[:k] + SPARSE_LIVE_FC + out[k:]
+    return out
+
+# Workaround for Apple's M1/M2 (G13/G14) mesh compiler backend (Metal 32023.922, issues #2825, #2909, #3790):
+# passing a small-immediate constant (0, 1, 2, 0.0f, or the subnormal float bitcast of integer 2, 2.8025969e-45,
+# emitted by Instructions.cs GenerateShuffle as FP32) to simd_shuffle crashes applegpu-nt with SIGBUS in
+# llvm::MachineOperand::setReg (Ocarina of Time foliage meshes ac2f3feb11427426 at macOS 26.6 and 3953b535c839bc86,
+# a3c98f4d9ed1a8a4, f987b1d87956318b at macOS 26.6, 27.0 and 27.2). The earlier mesh_subgroup_noinline workaround
+# forced subgroup helpers out of line to perturb codegen, which Apple's M1/M2 mesh backend miscompiled at runtime
+# (Death Mountain Crater / Bolero of Fire GPU hangs and Hyrule Field flicker, issues #2909 and #3790).
+# For any compile-time scalar literal C, every active lane holds C and reading an inactive/out-of-range lane is
+# undefined in both SPIR-V and Metal, so spvSubgroupShuffle*(C, lane) / spvSubgroupBroadcast*(C[, lane]) simplifies
+# directly to C when the lane expression has no side effects.
+_SHFL_CALL = re.compile(r'\bspvSubgroup(?:Shuffle(?:Xor|Up|Down)?|Broadcast(?:First)?)\(')
+_SHFL_LITERAL = re.compile(
+    r'^(?:'
+    r'\(\s*-(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?(?:[eE][-+]?\d+)?[fhFH]?)(?:[uU][lL]?|[lL][uU]?)?\s*\)'
+    r'|-?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?[fhFH]?'
+    r'|-?\d+[eE][-+]?\d+[fhFH]?'
+    r'|-?0[xX](?:[0-9a-fA-F]+\.[0-9a-fA-F]*|\.[0-9a-fA-F]+|[0-9a-fA-F]+)[pP][-+]?\d+[fhFH]?'
+    r'|-?(?:0[xX][0-9a-fA-F]+|\d+)(?:[uU][lL]?|[lL][uU]?)?'
+    r'|true|false)$'
+)
+_SHFL_PURE_CALLS = frozenset({'int', 'uint', 'short', 'ushort', 'char', 'uchar', 'long', 'ulong', 'bool', 'as_type', 'static_cast'})
+
+
+def _pure_shuffle_arg(expr):
+    if re.search(r'(?<![=!<>])=(?!=)|\+\+|--', expr): return False
+    return all(m.group(1) in _SHFL_PURE_CALLS for m in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:<[A-Za-z0-9_ ,]+>)?\s*\(', expr))
+
+
+def const_subgroup_shuffle(msl):
+    """Fold spvSubgroupShuffle*(C, lane) and spvSubgroupBroadcast*(C[, lane]) to C for compile-time scalar literals C
+    and side-effect-free lane expressions. Returns msl unchanged when nothing folds."""
+    if 'spvSubgroup' not in msl: return msl
+    out, pos = [], 0
+    for m in _SHFL_CALL.finditer(msl):
+        if m.start() < pos: continue
+        depth, args, cur, i, n = 1, [], [], m.end(), len(msl)
+        while depth and i < n:
+            ch = msl[i]; i += 1
+            if ch == '(': depth += 1; cur.append(ch)
+            elif ch == ')':
+                depth -= 1
+                if depth == 0: args.append(''.join(cur).strip())
+                else: cur.append(ch)
+            elif ch == ',' and depth == 1:
+                args.append(''.join(cur).strip()); cur = []
+            else:
+                cur.append(ch)
+        if depth != 0: continue
+        unary = m.group(0).endswith('BroadcastFirst(')
+        if len(args) != (1 if unary else 2): continue
+        val = args[0]
+        if not _SHFL_LITERAL.match(val): continue
+        if not unary and not _pure_shuffle_arg(args[1]): continue
+        repl = f'({val})' if val.startswith('-') else val
+        out.append(msl[pos:m.start()]); out.append(repl); pos = i
+    if not out: return msl
+    out.append(msl[pos:])
+    return ''.join(out)
 
 GATHER4 = 'template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_gather4(T a, T b, T c, T d) { return vec<T, 4>(a, b, c, d); }\n'
 
@@ -994,15 +1192,411 @@ static inline __attribute__((always_inline)) float4 dm_rop(float4 c, uint m)
     float4 s = m == %du ? float4(255.0f) : (m == %du ? float4(65535.0f) : float4(1023.0f, 1023.0f, 1023.0f, 3.0f));
     return rint(precise::clamp(c, 0.0f, 1.0f) * s) / s;   // precise: NaN goes to 0, as both store it; the product is float32's, rint rounds it to nearest even
 }
-constant bool dm_blend_off [[function_constant(%d)]];   // abi.BLEND_OFF_FC: the pipeline's blend words are both 0 (nvn_mtl.m fn_off), so nothing to fix up
+constant uint dm_bz_fc [[function_constant(%d)]];   // abi.BLEND_ZERO_FC: per-pipeline zero-weight mask, or bit 31 set (abi.BLEND_FC_DYNAMIC) / undefined to read dm_s.zero
+constant uint dm_rop_fc [[function_constant(%d)]];   // abi.BLEND_ROUND_FC: per-pipeline ROP rounding mask, or bit 31 set (abi.BLEND_FC_DYNAMIC) / undefined to read dm_s.round
 static inline __attribute__((always_inline)) void dm_blend0(thread main0_out& dm_o, constant dm_blend_state& dm_s)
 {
-    if (is_function_constant_defined(dm_blend_off) && dm_blend_off) return;
-    uint m = dm_s.zero, r = dm_s.round;
+    uint m = (is_function_constant_defined(dm_bz_fc) && !(dm_bz_fc & %#xu)) ? dm_bz_fc : dm_s.zero;
+    uint r = (is_function_constant_defined(dm_rop_fc) && !(dm_rop_fc & %#xu)) ? dm_rop_fc : dm_s.round;
     if ((m | r) == 0u) return;
 %s}
 '''
 BLEND_ZERO_PARAM = f'constant dm_blend_state& dm_blend [[buffer({abi.BLEND_BUFFER})]]'
+
+
+# A discarded path writes no outputs. Maxwell's KIL marks a fragment discarded without ending the program; games follow it with a branch to the end (EXIT), and the translator
+# writes that as `if (c) { discard_fragment(); }` followed later by `if (c) { out.<member> = ...; return out; }` (or an unconditional `discard_fragment(); ... return out;`),
+# onto which blend_zero also inserts `dm_blend0(out, dm_blend);`. Nothing a discarded fragment returns is ever written, yet on an M2 Pro (applegpu_g14s, macOS 27.2) Mario + Rabbids
+# Sparks of Hope's wet-ground box decal (5a384a75f082fbf0, three such box tests) painted blocks of green and black around its box at -O1 (0/12 at -O0 and 0/12 once the discarded
+# returns drop their output writes and blend guard, while --force-zero-initialized-variables, safe math and dropping dm_blend0 alone still corrupted 7-9/12: docs/reference/shaders.md,
+# A discarded path that writes its outputs). We track lexical block dominance across main0's body with a scope stack: an immutable-bool `if (c) { discard_fragment(); }` marks `c`
+# discarded for the remainder of its enclosing block (and nested blocks, reset at switch case/default labels), and an unconditional `discard_fragment();` marks the remainder of its
+# block discarded. Immediately before `return out;` in any discarded block, contiguous preceding pure `out.<member> = ...;` assignments and `dm_blend0(out, dm_blend);` calls are
+# dropped in place. Control flow is untouched in MSL so convergent ops (derivatives, implicit-LOD samples) keep their helper lanes; metal -O1 can then drop dead phis/selects and
+# fold pure intervening code into direct exits where no convergent op sits between.
+_DISCARD_COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/', re.S)
+_DISCARD_COND = re.compile(r'^([ \t]*)if \((!?_\d+)\)$')
+_DISCARD_CASE = re.compile(r'^[ \t]*(?:case\b[^:]*:|default\s*:)')
+_OUT_WRITE = re.compile(r'^out\.\w+(?:\.[xyzw]{1,4})? = ([^;\n]+);$')
+_PURE_OUT_CALLS = frozenset({
+    'as_type', 'static_cast',
+    'float', 'float2', 'float3', 'float4', 'half', 'half2', 'half3', 'half4',
+    'int', 'int2', 'int3', 'int4', 'uint', 'uint2', 'uint3', 'uint4',
+    'short', 'short2', 'short3', 'short4', 'ushort', 'ushort2', 'ushort3', 'ushort4',
+    'bool', 'bool2', 'bool3', 'bool4',
+})
+_PURE_EXPR_CALLS = _PURE_OUT_CALLS | frozenset({'abs', 'fabs', 'isnan', 'isinf', 'sign'})
+_PURE_SCALAR_DECL = re.compile(r'^[ \t]*(?:bool|float|int|uint|half|short|ushort)\s+(_\d+)\s*=\s*([^;\n]+);$', re.M)
+_CONJ_PAIR = re.compile(r'^(!?_\d+)\s*&&\s*(!?_\d+)$')
+_UNIFY_UNSAFE = re.compile(
+    r'\b(?:for|while|do)\b|\.write\s*\(|\batomic_\w+|reinterpret_cast\s*<|'
+    r'\._m\d+\[[^\n;]*?(?<![=!<>])=(?!=)|'
+    r'\b(?:dmsh_raw_|dmsh_sparse_|dm_atomic_|dmsh_tg_fence|threadgroup_barrier|simdgroup_barrier)\w*'
+)
+
+
+def _pure_out_rhs(rhs):
+    """True when the RHS of an `out.<member> = rhs;` assignment has no side effects (no assignments, increments, or non-cast/constructor calls)."""
+    if re.search(r'(?<![=!<>])=(?!=)|\+\+|--', rhs): return False
+    return all(m.group(1) in _PURE_OUT_CALLS for m in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:<[A-Za-z0-9_ ,]+>)?\s*\(', rhs))
+
+
+def _is_dead_output_stmt(s):
+    if s == 'dm_blend0(out, dm_blend);': return True
+    m = _OUT_WRITE.match(s)
+    return bool(m and _pure_out_rhs(m.group(1)))
+
+
+def _ssa_writes_and_addr(masked_body):
+    writes = collections.Counter(re.findall(r'\b(_\d+)\s*(?:[+\-*/%&|^]?=(?!=)|\+\+|--)', masked_body))
+    addr = set(re.findall(r'(?<![&\w])&\s*(_\d+)\b', masked_body))
+    return writes, addr
+
+
+def _immutable_bools(masked_body, full_msl):
+    """Set of `_N` boolean temporaries in main0's body declared with an initializer, assigned exactly once, and never aliased by address or mutable reference."""
+    if re.search(r'\bthread\s+bool\s*[&*]', full_msl): return set()
+    decls = set(re.findall(r'\bbool\s+(_\d+)\s*=', masked_body))
+    if not decls: return set()
+    writes, addr = _ssa_writes_and_addr(masked_body)
+    return {v for v in decls if writes[v] == 1 and v not in addr}
+
+
+def _ssa_pure_defs(masked_body, full_msl):
+    """Map of single-assignment pure scalar temporaries `_N` → RHS expression, for matching recomputed SSA predicates (e.g. `if (a && !b)` vs `if (!b) { if (a') ... }`)."""
+    if re.search(r'\bthread\s+(?:bool|float|int|uint|half|short|ushort)\s*[&*]', full_msl): return {}
+    writes, addr = _ssa_writes_and_addr(masked_body)
+    defs = {}
+    for m in _PURE_SCALAR_DECL.finditer(masked_body):
+        v, rhs = m.group(1), m.group(2).strip()
+        if writes[v] != 1 or v in addr: continue
+        if re.search(r'(?<![=!<>])=(?!=)|\+\+|--', rhs): continue
+        if not all(c.group(1) in _PURE_EXPR_CALLS for c in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:<[A-Za-z0-9_ ,]+>)?\s*\(', rhs)): continue
+        if not all(writes[r] == 1 and r not in addr for r in re.findall(r'\b(_\d+)\b', rhs)): continue
+        defs[v] = rhs
+    return defs
+
+
+def _canon_expr(expr, defs, depth=0):
+    expr = expr.strip()
+    if depth >= 8: return expr
+    if re.fullmatch(r'_\d+', expr) and expr in defs:
+        return _canon_expr(defs[expr], defs, depth + 1)
+    if expr.startswith('!!'):
+        return _canon_expr(expr[2:], defs, depth + 1)
+    if re.fullmatch(r'!_\d+', expr) and expr[1:] in defs:
+        inner = defs[expr[1:]].strip()
+        if re.fullmatch(r'!_\d+', inner):
+            return _canon_expr(inner[1:], defs, depth + 1)
+        return '!(' + _canon_expr(inner, defs, depth + 1) + ')'
+    return re.sub(r'\b(_\d+)\b', lambda m: f'({_canon_expr(defs[m.group(1)], defs, depth + 1)})' if m.group(1) in defs else m.group(1), expr)
+
+
+def _bool_conjuncts(cond, defs, immut, depth=0):
+    """Frozenset of canonical conjuncts implied by immutable condition `cond` (`_N` or `!_N`), or None if `cond` is not immutable."""
+    if cond.lstrip('!') not in immut: return None
+    if depth < 8 and not cond.startswith('!') and cond in defs:
+        m = _CONJ_PAIR.match(defs[cond])
+        if m:
+            a = _bool_conjuncts(m.group(1), defs, immut, depth + 1)
+            b = _bool_conjuncts(m.group(2), defs, immut, depth + 1)
+            if a is not None and b is not None: return a | b
+    return frozenset((_canon_expr(cond, defs),))
+
+
+def _prev_nonempty_line(m_lines, idx):
+    for j in range(idx - 1, -1, -1):
+        s = m_lines[j].strip()
+        if s: return s
+    return '{'
+
+
+def _discard_outputs(body, full_msl):   # main0's body (with outer braces) → (rewritten body, count of cleaned returns)
+    masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
+    if re.search(r'\bgoto\b', masked): return body, 0
+    immut = _immutable_bools(masked, full_msl)
+    defs = _ssa_pure_defs(masked, full_msl)
+    raw_lines = body.splitlines(True)
+    m_lines = masked.splitlines()
+    # Each scope frame: [killed_all, killed_conds, killed_conj_sets, active_conjs, blk_indent, stmt_floor]
+    # stmt_floor is the earliest line index in this block that backward stripping before `return out;` may examine.
+    stack = [[False, set(), set(), frozenset(), None, 0]]
+    drop, k = set(), 0
+    prev_nonempty = '{'
+    i, n = 0, len(m_lines)
+    while i < n:
+        ml = m_lines[i]
+        mlr = ml.rstrip()
+        ms = mlr.strip()
+        # 4-line `if (c)\n{\n    discard_fragment();\n}`: marks immutable `c` discarded in the current block and its descendants
+        dm = _DISCARD_COND.match(mlr)
+        if dm and i + 3 < n:
+            ind, cond = dm.group(1), dm.group(2)
+            if (m_lines[i + 1].rstrip() == ind + '{' and
+                    m_lines[i + 2].rstrip() == ind + '    discard_fragment();' and
+                    m_lines[i + 3].rstrip() == ind + '}'):
+                if cond.lstrip('!') in immut:
+                    stack[-1][1].add(cond)
+                    cs = _bool_conjuncts(cond, defs, immut)
+                    if cs: stack[-1][2].add(cs)
+                stack[-1][5] = i + 4
+                prev_nonempty = '}'
+                i += 4
+                continue
+        # 2-line `if (c)\n{`: if `c` (or the conjunction of active enclosing `if`s) is already discarded in this scope, the entire `if` block is discarded
+        if dm and i + 1 < n:
+            ind, cond = dm.group(1), dm.group(2)
+            if m_lines[i + 1].rstrip() == ind + '{':
+                cs = _bool_conjuncts(cond, defs, immut)
+                active = stack[-1][3] | (cs or frozenset())
+                killed = stack[-1][0] or (cond in stack[-1][1]) or any(kc <= active for kc in stack[-1][2])
+                stack.append([killed, set(stack[-1][1]), set(stack[-1][2]), active, ind + '    ', i + 2])
+                prev_nonempty = '{'
+                i += 2
+                continue
+        # Switch case/default label can be entered without passing earlier cases: reset current block's kill state to its parent
+        if _DISCARD_CASE.match(mlr) and len(stack) >= 2:
+            parent = stack[-2]
+            stack[-1][0], stack[-1][1], stack[-1][2], stack[-1][3], stack[-1][4], stack[-1][5] = (
+                parent[0], set(parent[1]), set(parent[2]), parent[3], None, i + 1
+            )
+            prev_nonempty = ms
+            i += 1
+            continue
+        # Unconditional `discard_fragment();` directly in the current block (not under an unbraced if/else/loop)
+        if ms == 'discard_fragment();' and prev_nonempty[-1] in ';{}:':
+            cur_ind = ml[:len(ml) - len(ml.lstrip(' \t'))]
+            if stack[-1][4] is None or cur_ind == stack[-1][4]:
+                stack[-1][0] = True
+                stack[-1][5] = i + 1
+                prev_nonempty = ms
+                i += 1
+                continue
+        # `return out;` in a discarded block: drop immediately preceding pure `out.<member> = ...;` and `dm_blend0(out, dm_blend);` lines
+        if ms == 'return out;' and stack[-1][0] and prev_nonempty[-1] in ';{}:':
+            cur_ind = ml[:len(ml) - len(ml.lstrip(' \t'))]
+            if stack[-1][4] is None or cur_ind == stack[-1][4]:
+                j, stripped = i - 1, []
+                while j >= stack[-1][5]:
+                    jm = m_lines[j]
+                    js = jm.strip()
+                    if not js: break
+                    j_ind = jm[:len(jm) - len(jm.lstrip(' \t'))]
+                    if j_ind != cur_ind or '/*' in raw_lines[j] or '*/' in raw_lines[j] or not _is_dead_output_stmt(js): break
+                    if _prev_nonempty_line(m_lines, j)[-1] not in ';{}:': break   # never strip the single-statement body of an unbraced if/else/loop
+                    stripped.append(j)
+                    j -= 1
+                if stripped:
+                    drop.update(stripped)
+                    k += 1
+            stack[-1][5] = i + 1
+            prev_nonempty = ms
+            i += 1
+            continue
+        # Track all other braces on the line; fail closed on unbalanced braces
+        if '{' in ml or '}' in ml:
+            for ch in ml:
+                if ch == '{':
+                    blk_ind = (ml[:len(ml) - len(ml.lstrip(' \t'))] + '    ') if ms == '{' else None
+                    stack.append([stack[-1][0], set(stack[-1][1]), set(stack[-1][2]), stack[-1][3], blk_ind, i + 1])
+                elif ch == '}':
+                    if len(stack) == 1: return body, 0
+                    stack.pop()
+                    stack[-1][5] = i + 1
+        elif ms and stack[-1][4] is None:
+            stack[-1][4] = ml[:len(ml) - len(ml.lstrip(' \t'))]
+        if ms: prev_nonempty = ms
+        i += 1
+    if len(stack) != 1 or not k: return body, 0
+    return ''.join(ln for idx, ln in enumerate(raw_lines) if idx not in drop), k
+
+
+def discard_outputs(msl):
+    """→ (msl whose returns on already-discarded paths drop dead output writes and blend guards, the number of returns cleaned).
+    Tracks lexical block dominance across main0: `if (c) { discard_fragment(); }` (immutable bool `c`) marks `c` (and its pure SSA
+    conjuncts) discarded for the rest of its block (and nested blocks, reset at switch `case:`/`default:`), and an unconditional
+    `discard_fragment();` marks the rest of its block discarded. Contiguous pure `out.<member> = ...;` writes and `dm_blend0(out, dm_blend);`
+    calls directly before `return out;` in any discarded block are dropped in place without moving control flow. Unchanged (0) when main0
+    has no `discard_fragment();`, does not return `main0_out`, has its body shared already, uses `goto`, or has unbalanced braces."""
+    if 'discard_fragment();' not in msl or dmsh_side.body(msl): return msl, 0
+    try: e = dmsh_side.entry(msl, 'main0')
+    except ValueError: return msl, 0
+    if not e or e['ret'] != 'main0_out': return msl, 0
+    body, k = _discard_outputs(msl[e['head']:e['end']], msl)
+    return (msl[:e['head']] + body + msl[e['end']:], k) if k else (msl, 0)
+
+
+def _match_discarded_return_block(m_lines, raw_lines, start, immut, defs, killed_conj_sets):
+    """Match a top-level (indent 4) pure discarded early-return block starting at `start`:
+    one or more nested `if (c)\\n{\\n...}` whose body has only dead output writes / `dm_blend0` followed by `return out;`,
+    and whose accumulated conjuncts are a superset of an already-recorded discard condition.
+    Returns exclusive end line index, or None."""
+    n = len(m_lines)
+    i = start
+    ind = '    '
+    conjs = frozenset()
+    depth = 0
+    while i + 1 < n:
+        dm = _DISCARD_COND.match(m_lines[i].rstrip())
+        if not dm or dm.group(1) != ind or m_lines[i + 1].rstrip() != ind + '{': break
+        cs = _bool_conjuncts(dm.group(2), defs, immut)
+        if cs is None: return None
+        conjs = conjs | cs
+        depth += 1
+        ind += '    '
+        i += 2
+    if not depth or not any(kc <= conjs for kc in killed_conj_sets): return None
+    # Inner body: optional dead output writes / dm_blend0, then `return out;`
+    while i < n:
+        ms = m_lines[i].strip()
+        if not ms: return None
+        if ms == 'return out;':
+            if m_lines[i].rstrip() != ind + 'return out;': return None
+            i += 1
+            break
+        if m_lines[i][:len(m_lines[i]) - len(m_lines[i].lstrip(' \t'))] != ind: return None
+        if '/*' in raw_lines[i] or '*/' in raw_lines[i] or not _is_dead_output_stmt(ms): return None
+        i += 1
+    else:
+        return None
+    # Matching closing braces from inner depth back out to indent 4
+    for d in range(depth, 0, -1):
+        close_ind = '    ' * d
+        if i >= n or m_lines[i].rstrip() != close_ind + '}': return None
+        i += 1
+    # Must not be followed by an `else` clause at the same level
+    j = i
+    while j < n and not m_lines[j].strip(): j += 1
+    if j < n and re.match(r'^    else\b', m_lines[j]): return None
+    return i
+
+
+def _discard_unify(body, full_msl):
+    """Unify multiple top-level conditional `discard_fragment();` + discarded early returns in main0 into a single
+    non-short-circuit `bool dm_disc` accumulation and one structured exit branch. Returns (rewritten_body, unified_discards)."""
+    masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
+    if re.search(r'\bgoto\b|\bdm_disc\b', masked): return body, 0
+    raw_lines = body.splitlines(True)
+    m_lines = masked.splitlines()
+    n = len(m_lines)
+    out_decl = next((idx for idx, l in enumerate(m_lines) if l.rstrip() == '    main0_out out = {};'), None)
+    if out_decl is None: return body, 0
+    immut = _immutable_bools(masked, full_msl)
+    defs = _ssa_pure_defs(masked, full_msl)
+    # Scan main0 body tracking brace depth; every `discard_fragment();` must be a top-level (depth 1) 4-line `if (c) { discard_fragment(); }`
+    discards = []       # list of (start, end, cond)
+    disc_returns = []   # list of (start, end)
+    killed_conjs = set()
+    depth = 0
+    i = 0
+    while i < n:
+        ml = m_lines[i]
+        mlr = ml.rstrip()
+        ms = mlr.strip()
+        if depth == 1:
+            dm = _DISCARD_COND.match(mlr)
+            if dm and dm.group(1) == '    ' and i + 3 < n and (
+                m_lines[i + 1].rstrip() == '    {' and
+                m_lines[i + 2].rstrip() == '        discard_fragment();' and
+                m_lines[i + 3].rstrip() == '    }'
+            ):
+                # Must not be followed by `else`
+                j = i + 4
+                while j < n and not m_lines[j].strip(): j += 1
+                if j < n and re.match(r'^    else\b', m_lines[j]): return body, 0
+                cond = dm.group(2)
+                cs = _bool_conjuncts(cond, defs, immut)
+                if cs is None: return body, 0
+                discards.append((i, i + 4, cond))
+                killed_conjs.add(cs)
+                i += 4
+                continue
+            if killed_conjs:
+                end = _match_discarded_return_block(m_lines, raw_lines, i, immut, defs, killed_conjs)
+                if end is not None:
+                    disc_returns.append((i, end))
+                    i = end
+                    continue
+        if 'discard_fragment' in ms: return body, 0   # nested or non-standard discard: fail closed
+        for ch in ml:
+            if ch == '{': depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth < 0: return body, 0
+        i += 1
+    if depth != 0 or len(discards) < 2 or not disc_returns: return body, 0
+    first_disc = discards[0][0]
+    last_disc_end = discards[-1][1]
+    ret_lines = {idx for a, b in disc_returns for idx in range(a, b)}
+    insert_end_at = None
+    if disc_returns[-1][0] >= last_disc_end:
+        # Case 1: last discard has a matching discarded early-return block; replace it with the single structured exit
+        exit_kind = 'early'
+        check_end = disc_returns[-1][1]
+    else:
+        # Case 2: last discard has no early return of its own; place single discard before the final top-level `return out;`
+        exit_kind = 'end'
+        j = n - 1
+        while j >= 0 and m_lines[j].rstrip() != '}': j -= 1
+        j -= 1
+        while j >= 0 and not m_lines[j].strip(): j -= 1
+        if j < last_disc_end or m_lines[j].rstrip() != '    return out;': return body, 0
+        check_end = j
+        insert_end_at = j
+        if j > 0 and m_lines[j - 1].rstrip() == '    dm_blend0(out, dm_blend);':
+            insert_end_at = j - 1
+    # Soundness check across the collapsed region: no loops, no memory writes/atomics/raw pointers/barriers,
+    # no live `return`s, and no `out.` accesses before `last_disc_end` (or anywhere in Case 1) outside matched discarded returns
+    for idx in range(first_disc, check_end):
+        if idx in ret_lines: continue
+        line = m_lines[idx]
+        if _UNIFY_UNSAFE.search(line): return body, 0
+        if re.search(r'\breturn\b', line): return body, 0
+        if (exit_kind == 'early' or idx < last_disc_end) and re.search(r'\bout\.', line): return body, 0
+    # Build rewritten body
+    disc_by_start = {a: (b, cond) for a, b, cond in discards}
+    ret_by_start = {a: b for a, b in disc_returns}
+    last_ret_start = disc_returns[-1][0] if exit_kind == 'early' else -1
+    out_parts = []
+    i = 0
+    while i < n:
+        if i == out_decl:
+            out_parts.append(raw_lines[i])
+            out_parts.append('    bool dm_disc = false;\n')
+            i += 1
+        elif i in disc_by_start:
+            end, cond = disc_by_start[i]
+            out_parts.append(f'    dm_disc |= ({cond});\n')
+            i = end
+        elif i in ret_by_start:
+            end = ret_by_start[i]
+            if i == last_ret_start:
+                out_parts.append('    if (dm_disc)\n    {\n        discard_fragment();\n        return out;\n    }\n')
+            i = end
+        else:
+            if i == insert_end_at:
+                out_parts.append('    if (dm_disc)\n    {\n        discard_fragment();\n    }\n')
+            out_parts.append(raw_lines[i])
+            i += 1
+    return ''.join(out_parts), len(discards)
+
+
+# Workaround for Apple's Metal 4 GPU compiler defect (MTL4Compiler / AGXMetalG16* on Apple M4 Pro/Max, macOS 27.2–27.2.1, Metal 32023.922, GitHub issue #1723):
+# when optimizing (-O1/-O2, without optnone) a fragment shader with multiple conditional `discard_fragment();` / early-return branches (or a short-circuit `||`
+# multi-predecessor CFG diamond into `discard_fragment(); return out;`), MTL4Compiler miscompiles the execution mask on divergent 2x2 quads, leaking black
+# `out = 0` pixels into the G-buffer and wedging the M4 shader cores (`firmware-detected lockup` / `CDM Kill timeout`), while Metal 3 (MTLDevice) and -O0
+# produce exact results. Accumulating all top-level discard predicates with non-short-circuit bitwise `|=` into `bool dm_disc` and emitting a single
+# structured `if (dm_disc)` exit preserves quad derivatives for intervening implicit-LOD samples and compiles cleanly on both Metal 3 and Metal 4.
+def discard_unify(msl):
+    """→ (msl with multiple top-level conditional discards unified into one non-short-circuit branch, number of unified discards).
+    Unchanged (0) when main0 has fewer than 2 `discard_fragment();` calls, has no discarded early returns, does not return `main0_out`,
+    has its body shared already, contains non-top-level discards, loops, writes/atomics or live returns across the collapsed span."""
+    if msl.count('discard_fragment();') < 2 or dmsh_side.body(msl): return msl, 0
+    try: e = dmsh_side.entry(msl, 'main0')
+    except ValueError: return msl, 0
+    if not e or e['ret'] != 'main0_out': return msl, 0
+    body, k = _discard_unify(msl[e['head']:e['end']], msl)
+    return (msl[:e['head']] + body + msl[e['end']:], k) if k else (msl, 0)
 
 
 def blend_zero(msl):
@@ -1019,6 +1613,7 @@ def blend_zero(msl):
     body, k = re.subn(r'^([ \t]*)return out;$', lambda m: f'{m.group(1)}dm_blend0(out, dm_blend);\n{m.group(1)}return out;', body, flags=re.M)
     if not k or k != n: return msl, 0
     bits, rb = abi.BLEND_ZERO_BITS, abi.BLEND_ROUND_BITS
-    helper = BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_F16, abi.ROUND_8, abi.ROUND_16, abi.BLEND_OFF_FC,
+    helper = BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_F16, abi.ROUND_8, abi.ROUND_16,
+                           abi.BLEND_ZERO_FC, abi.BLEND_ROUND_FC, abi.BLEND_FC_DYNAMIC, abi.BLEND_FC_DYNAMIC,
                            ''.join(f'    dm_o.{nm} = dm_rop(dm_bz(dm_o.{nm}, m >> {bits * c}u), r >> {rb * c}u);\n' for nm, c in cols))
     return msl[:e['start']] + helper + '\n' + msl[e['start']:e['head'] - 1] + (', ' if e['params'] else '') + BLEND_ZERO_PARAM + ')' + body + msl[e['end']:], k

@@ -1,4 +1,4 @@
-// Offline UDP startup self-test and datagram semantics, without opening any host socket.
+// Offline UDP startup, datagram semantics, and SSL initialization.
 #include "../hle_net.c"
 __thread _Atomic int dm_host_work;
 #include <assert.h>
@@ -27,7 +27,24 @@ static void *delayed_sender(void *p) {
     assert(dm_sk_sendto(s, "ping", 4, 0, addr, 16) == 4); assert(h_sk_Close(s) == 0); return NULL;
 }
 
+static void ssl_lifecycle(void) {
+    assert(h_ssl_FinCpp() == 0xca7b);
+    assert(h_ssl_Initialize() == 0);
+    assert(h_ssl_InitCpp() == 0x1927b);
+    assert(h_ssl_InitializeLimit(2) == 0x1927b);
+    assert(h_ssl_InitLimitCpp(2) == 0x1927b);
+    assert(h_ssl_Finalize() == 0);
+    assert(h_ssl_FinCpp() == 0);
+    assert(h_ssl_FinCpp() == 0);
+    assert(h_ssl_Finalize() == 0);
+    assert(h_ssl_Finalize() == 0xca7b);
+    assert(h_ssl_InitCpp() == 0);
+    assert(h_ssl_FinCpp() == 0);
+    assert(h_ssl_FinCpp() == 0xca7b);
+}
+
 int main(void) {
+    ssl_lifecycle();
     uint8_t a[16], b[16], from[16]; char data[64] = {0}; unsigned n;
     int event = h_sk_EventFd(0, 6); assert(event == 0);
     int self = bound(0, a); assert(self == 1); unsigned port = port_of(a); address(a, 0x7f000001, port);
@@ -91,7 +108,30 @@ int main(void) {
     // Receive timeouts terminate a blocked wait; unsupported options are errors, not fictitious successful changes.
     int64_t timeout[2] = {0, 20000}; assert(h_nsk_SetSockOpt(reused, 0xffff, 0x1006, timeout, sizeof timeout) == 0);
     uint64_t start = guest_ns(); assert(h_sk_Recv(reused, data, sizeof data, 0) == -1 && h_sk_GetLastError() == SK_EAGAIN && guest_ns() - start >= 15000000);
-    int v = 1; assert(h_nsk_SetSockOpt(reused, 0xffff, 0x12345, &v, sizeof v) == -1);
+    // IPPROTO_IP options used by UE4 FUdpSocketBuilder (byte and int forms) round-trip cleanly, while invalid sizes/ranges and unknown options fail.
+    uint8_t bval = 9; n = 1; assert(h_nsk_GetSockOpt(reused, 0, 11, &bval, &n) == 0 && n == 1 && bval == 1);
+    bval = 0; assert(h_nsk_SetSockOpt(reused, 0, 11, &bval, 1) == 0);
+    bval = 9; n = 1; assert(h_nsk_GetSockOpt(reused, 0, 11, &bval, &n) == 0 && n == 1 && bval == 0);
+    bval = 3; assert(h_nsk_SetSockOpt(reused, 0, 10, &bval, 1) == 0);
+    bval = 0; n = 1; assert(h_nsk_GetSockOpt(reused, 0, 10, &bval, &n) == 0 && n == 1 && bval == 3);
+    int v = 1; n = sizeof v; assert(h_nsk_GetSockOpt(reused, 0, 4, &v, &n) == 0 && n == sizeof v && v == 64);
+    v = 32; assert(h_nsk_SetSockOpt(reused, 0, 4, &v, sizeof v) == 0);
+    v = 0; n = sizeof v; assert(h_nsk_GetSockOpt(reused, 0, 4, &v, &n) == 0 && v == 32);
+    v = 0x10; assert(h_nsk_SetSockOpt(reused, 0, 3, &v, sizeof v) == 0);
+    v = 0; n = sizeof v; assert(h_nsk_GetSockOpt(reused, 0, 3, &v, &n) == 0 && v == 0x10);
+    v = 256; assert(h_nsk_SetSockOpt(reused, 0, 4, &v, sizeof v) == -1 && h_sk_GetLastError() == SK_EINVAL);
+    assert(h_nsk_SetSockOpt(reused, 0, 10, &v, sizeof v) == -1 && h_sk_GetLastError() == SK_EINVAL);
+    uint16_t badsz = 1; assert(h_nsk_SetSockOpt(reused, 0, 11, &badsz, sizeof badsz) == -1 && h_sk_GetLastError() == SK_EINVAL);
+    v = 1; assert(h_nsk_SetSockOpt(reused, 0, 0x123, &v, sizeof v) == -1 && h_sk_GetLastError() == 42);
+    assert(h_nsk_SetSockOpt(reused, 0xffff, 0x12345, &v, sizeof v) == -1);
+    // SO_NO_OFFLOAD (0x4000) and SO_NO_DDP (0x8000): FreeBSD's offload hints, which any socket takes and reads back as the option's bit
+    { int got = -1; unsigned gl = sizeof got;
+      assert(h_nsk_GetSockOpt(reused, 0xffff, 0x4000, &got, &gl) == 0 && got == 0);
+      v = 1; assert(h_nsk_SetSockOpt(reused, 0xffff, 0x4000, &v, sizeof v) == 0 && h_nsk_SetSockOpt(reused, 0xffff, 0x8000, &v, sizeof v) == 0);
+      assert(h_nsk_GetSockOpt(reused, 0xffff, 0x4000, &got, &gl) == 0 && got == 0x4000 && h_nsk_GetSockOpt(reused, 0xffff, 0x8000, &got, &gl) == 0 && got == 0x8000);
+      v = 0; assert(h_nsk_SetSockOpt(reused, 0xffff, 0x4000, &v, sizeof v) == 0 && h_nsk_GetSockOpt(reused, 0xffff, 0x4000, &got, &gl) == 0 && got == 0);
+      assert(h_nsk_GetSockOpt(reused, 0xffff, 0x8000, &got, &gl) == 0 && got == 0x8000);
+      v = 1; }
     assert(h_sk_Close(reused) == 0 && h_sk_Close(self) == 0 && h_sk_Close(event) == 0);
 
     // SO_REUSEADDR permits a wildcard/specific-address overlap. Delivery chooses the more specific local binding, not whichever fd was allocated first.
@@ -103,5 +143,22 @@ int main(void) {
     assert(h_sk_Recv(wildcard, data, sizeof data, SK_MSG_DONTWAIT) == -1 && h_sk_GetLastError() == SK_EAGAIN);
     int clash = h_nsk_Socket(2, 2, 0); assert(clash >= 0 && h_nsk_Bind(clash, b, 16) == -1 && h_sk_GetLastError() == SK_EADDRINUSE);
     assert(h_sk_Close(clash) == 0 && h_sk_Close(specific) == 0 && h_sk_Close(wildcard) == 0);
+    // Uninitialized nonzero sin_len is ignored offline too, matching FreeBSD/Horizon's bsd service and network mode.
+    uint8_t junk_len[16]; address(junk_len, 0x7f000001, 0); junk_len[0] = 0x80;
+    int junk = h_nsk_Socket(2, 2, 0); assert(junk >= 0 && h_nsk_Bind(junk, junk_len, 16) == 0 && h_sk_Close(junk) == 0);
+    // SOCK_NONBLOCK and SOCK_CLOEXEC in the type (DOOM's lobby socket is SOCK_DGRAM | SOCK_NONBLOCK) set O_NONBLOCK and FD_CLOEXEC from creation; any other bit stays refused.
+    int immediate = h_sk_Socket(2, SK_SOCK_NONBLOCK | 2, 0); assert(immediate >= 0);
+    assert(h_sk_Fcntl(immediate, 1, 0) == 0 && h_sk_Fcntl(immediate, 3, 0) == SK_NONBLOCK && h_sk_Recv(immediate, data, sizeof data, 0) == -1 && h_sk_GetLastError() == SK_EAGAIN);
+    assert(h_sk_Fcntl(immediate, 4, 0) == 0 && h_sk_Fcntl(immediate, 3, 0) == 0);
+    int close_on_exec = h_sk_Socket(2, SK_SOCK_CLOEXEC | 2, 0); assert(close_on_exec >= 0 && h_sk_Fcntl(close_on_exec, 1, 0) == 1 && h_sk_Fcntl(close_on_exec, 3, 0) == 0);
+    int both = h_sk_Socket(2, SK_SOCK_CLOEXEC | SK_SOCK_NONBLOCK | 2, 17); assert(both >= 0 && h_sk_Fcntl(both, 1, 0) == 1 && h_sk_Fcntl(both, 3, 0) == SK_NONBLOCK);
+    assert(h_sk_Close(immediate) == 0 && h_sk_Close(close_on_exec) == 0 && h_sk_Close(both) == 0);
+    assert(h_sk_Socket(2, 0x40000002, 0) == -1 && h_sk_Socket(2, SK_SOCK_NONBLOCK | 1, 0) == -1);
+    // Offline name resolution and cancel handles keep EAI_FAIL / ENETDOWN (50) and create no resolver queue.
+    void *ai_res = (void *)1;
+    assert(h_sk_GetAddrInfo("127.0.0.1", "80", NULL, &ai_res) == 4 && ai_res == NULL);
+    dm_sk_set_errno(0); assert(h_sk_GetHostEnt21("127.0.0.1") == NULL && dm_sk_errno() == SK_ENETDOWN);
+    dm_sk_set_errno(0); assert(h_sk_RequestCancel() == 0 && dm_sk_errno() == SK_ENETDOWN);
+    dm_sk_set_errno(0); assert(h_sk_Cancel(0) == -1 && dm_sk_errno() == SK_ENETDOWN);
     puts("ok t_net_loopback"); return 0;
 }

@@ -6,8 +6,10 @@
 #include <string.h>
 
 static int device_available = 1, prepare_result, start_result, route_changed, render_failed;
-static unsigned prepares, starts, closes;
+static unsigned prepares, starts, closes, listens, input_device_changes;
 
+void dm_audio_input_platform_listen(void) { listens++; }
+void dm_audio_input_device_changed(void) { input_device_changes++; }
 int dm_audio_input_platform_device_available(void) { return device_available; }
 int dm_audio_input_platform_prepare(void) { prepares++; return device_available ? prepare_result : -1; }
 int dm_audio_input_platform_start(void) { starts++; return start_result; }
@@ -189,6 +191,95 @@ static void test_route_recovery(void) {
     assert(starts == before + 3);
 }
 
+static _Atomic int notify_calls;
+static void on_notify(void *ctx) {
+    assert(ctx == &notify_calls);
+    atomic_fetch_add_explicit(&notify_calls, 1, memory_order_relaxed);
+}
+
+static void test_notify_hook(void) {
+    atomic_store(&notify_calls, 0);
+    dm_audio_input_stream *s = dm_audio_input_open(DM_AUDIO_INPUT_PCM16, 1, 48000, 16);
+    assert(s && dm_audio_input_start(s) == 0);
+    dm_audio_input_set_notify(s, on_notify, &notify_calls);
+    float two[2] = {0.25f, -0.25f};
+    feed(two, 2, 48000.0);
+    assert(atomic_load(&notify_calls) == 1);
+    dm_audio_input_set_notify(s, NULL, NULL);
+    feed(two, 2, 48000.0);
+    assert(atomic_load(&notify_calls) == 1);
+    dm_audio_input_close(s);
+}
+
+static void test_watch_and_device_notifications(void) {
+    unsigned l0 = listens, c0 = input_device_changes;
+    dm_audio_input_watch();
+    assert(listens == l0 + 1);
+    assert(setenv("DM_MIC", "1", 1) == 0);
+    dm_audio_input_route_changed();
+    assert(input_device_changes == c0 + 1);
+    assert(setenv("DM_MIC", "0", 1) == 0);
+    dm_audio_input_route_changed();
+    assert(input_device_changes == c0 + 1);
+    assert(unsetenv("DM_MIC") == 0);
+    dm_audio_input_route_changed();
+    assert(input_device_changes == c0 + 1);
+    assert(setenv("DM_MIC", "1", 1) == 0);
+}
+
+static void test_muted_stream(void) {
+    assert(setenv("DM_MIC", "0", 1) == 0);
+    device_available = 0;
+    render_failed = 1;
+    unsigned p0 = prepares, s0 = starts, c0 = closes;
+
+    assert(!dm_audio_input_open_muted(0, 1, 48000, 16));
+    assert(!dm_audio_input_open_muted(DM_AUDIO_INPUT_PCM16, 2, 48000, 16));
+    assert(!dm_audio_input_open_muted(DM_AUDIO_INPUT_PCM16, 1, 44100, 16));
+    assert(!dm_audio_input_open_muted(DM_AUDIO_INPUT_PCM16, 1, 48000, 0));
+
+    dm_audio_input_stream *m = dm_audio_input_open_muted(DM_AUDIO_INPUT_PCM16, 1, 48000, 16);
+    assert(m && m->samples == NULL);
+    assert(dm_audio_input_state(m) == INPUT_STOPPED && dm_audio_input_capacity(m) == 16);
+    assert(dm_audio_input_start(m) == 0 && dm_audio_input_state(m) == INPUT_STARTED);
+    assert(prepares == p0 && starts == s0 && closes == c0);   // never touches platform capture
+    dm_audio_input_set_gain(m, 2.5f);
+    assert(dm_audio_input_gain(m) == 2.5f);
+
+    float two[2] = {0.25f, -0.25f};
+    feed(two, 2, 48000.0);
+    int16_t out[4] = {123, 123, 123, 123};
+    assert(dm_audio_input_filled(m) == 0 && dm_audio_input_free(m) == 16);
+    assert(dm_audio_input_read(m, out, 4) == 0 && out[0] == 0 && out[3] == 0);
+    assert(atomic_load(&m->underruns) == 0 && atomic_load(&m->read_requests) == 0);
+    dm_audio_input_purge(m);
+    dm_audio_input_stop(m);
+    assert(dm_audio_input_state(m) == INPUT_STOPPED && closes == c0);
+
+    // Coexistence with a live capture stream: muted stream never takes a capture slot, never fills, and never closes live capture.
+    assert(setenv("DM_MIC", "1", 1) == 0);
+    device_available = 1;
+    render_failed = 0;
+    dm_audio_input_stream *extra[INPUT_MAX + 2];
+    for (int i = 0; i < INPUT_MAX + 2; i++) {
+        extra[i] = dm_audio_input_open_muted(DM_AUDIO_INPUT_PCM16, 1, 48000, 8);
+        assert(extra[i]);
+    }
+    dm_audio_input_stream *live = dm_audio_input_open(DM_AUDIO_INPUT_PCM16, 1, 48000, 16);
+    assert(live && dm_audio_input_start(live) == 0 && starts == s0 + 1);
+    assert(dm_audio_input_start(m) == 0 && starts == s0 + 1);
+    atomic_store(&notify_calls, 0);
+    dm_audio_input_set_notify(m, on_notify, &notify_calls);
+    feed(two, 2, 48000.0);
+    assert(dm_audio_input_filled(live) == 2 && dm_audio_input_filled(m) == 0 && atomic_load(&notify_calls) == 0);
+    unsigned c_before = closes;
+    dm_audio_input_close(m);
+    assert(closes == c_before && dm_audio_input_state(live) == INPUT_STARTED);
+    dm_audio_input_close(live);
+    assert(closes == c_before + 1);
+    for (int i = 0; i < INPUT_MAX + 2; i++) dm_audio_input_close(extra[i]);
+}
+
 int main(void) {
     assert(setenv("DM_MIC", "1", 1) == 0);
     assert(unsetenv("DM_MIC_GAIN") == 0);
@@ -198,6 +289,9 @@ int main(void) {
     test_rollover();
     test_opt_in_and_start_failure();
     test_route_recovery();
-    puts("audio input queues, rollover, conversion, opt-in and route recovery: PASS");
+    test_notify_hook();
+    test_watch_and_device_notifications();
+    test_muted_stream();
+    puts("audio input queues, rollover, conversion, opt-in, notify, muted and route recovery: PASS");
     return 0;
 }

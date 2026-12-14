@@ -204,6 +204,36 @@ static void test_ownership_and_timeouts(void) {
     }
 }
 
+// Guest pthreads have no enclosing @autoreleasepool; vkMapMemory calls MTLBuffer.contents (NS_RETURNS_INNER_POINTER -> objc_retainAutorelease),
+// which without an internal @autoreleasepool in h_vkMapMemory keeps every mapped transient VkDeviceMemory buffer alive until thread exit.
+static int g_map_still_alive;
+static void *map_memory_lifetime_thread(void *arg) {
+    (void)arg;
+    for (int i = 0; i < 16; i++) {
+        VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = 65536, .memoryTypeIndex = 1};
+        VkDeviceMemory m = NULL;
+        VkResult r = h_vkAllocateMemory(&g_device, &ai, NULL, &m);
+        CHECK(r == VK_SUCCESS && m, "vkAllocateMemory failed: %d", r);
+        if (r != VK_SUCCESS || !m) break;
+        void *p = NULL;
+        r = h_vkMapMemory(&g_device, m, 0, VK_WHOLE_SIZE, 0, &p);
+        CHECK(r == VK_SUCCESS && p, "vkMapMemory failed: %d", r);
+        __weak id<MTLBuffer> weak_buf = m->buf;
+        h_vkUnmapMemory(&g_device, m);
+        h_vkFreeMemory(&g_device, m, NULL);
+        if (weak_buf != nil) g_map_still_alive++;
+    }
+    return NULL;
+}
+
+static void test_map_memory_lifetime(void) {
+    g_map_still_alive = 0;
+    pthread_t th;
+    CHECK(!pthread_create(&th, NULL, map_memory_lifetime_thread, NULL), "spawn map memory lifetime thread");
+    pthread_join(th, NULL);
+    CHECK(g_map_still_alive == 0, "%d of 16 mapped VkDeviceMemory buffers stayed alive after vkFreeMemory on a guest pthread", g_map_still_alive);
+}
+
 int main(void) {
     static __weak id<MTLTexture> weak[CYCLES][4];
     @autoreleasepool {
@@ -212,6 +242,7 @@ int main(void) {
         g_test_layer.framebufferOnly = NO; g_test_layer.drawableSize = CGSizeMake(64, 32);
     }
     test_ownership_and_timeouts();
+    test_map_memory_lifetime();
     int ticks_before = atomic_load(&g_vk_frame_ticks);
     for (int c = 0; c < CYCLES; c++) one_cycle(weak[c]);
     CHECK(atomic_load(&g_vk_frame_ticks) == ticks_before + CYCLES * FRAMES,

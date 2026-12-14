@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import warnings
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -88,6 +89,155 @@ class UcfbShaders(unittest.TestCase):
             (root / 'd.lvl').write_bytes(chunk(b'ucfb', chunk(b'tex_', shader(b'VS__', vertex))))
             self.assertEqual(sorted(Path(p).name for p in vs.spirv_files(str(root))), ['a.lvl', 'b.lvl'])
             self.assertEqual({data for _, _, data in vs.spirv_sources([str(root)])}, {vertex, fragment})
+
+    def test_spirv_sources_normalizes_windows_separators(self):
+        shader = spirv_with_bindings([(1, 0, 0)])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'sub').mkdir()
+            (root / 'sub/a.spv').write_bytes(shader)
+            real_os = vs.os
+            class _WinPath:
+                @staticmethod
+                def relpath(p, start_dir): return real_os.path.relpath(p, start_dir).replace('/', '\\')
+                def __getattr__(self, name): return getattr(real_os.path, name)
+            class _WinOS:
+                sep = '\\'
+                path = _WinPath()
+                def __getattr__(self, name): return getattr(real_os, name)
+
+            with patch.object(vs, 'os', _WinOS()):
+                got = list(vs.spirv_sources([str(root)]))
+            self.assertEqual(got, [(hashlib.sha256(shader).hexdigest()[:16], '/sub/a.spv', shader)])
+
+
+@unittest.skipUnless(shutil.which('xcrun'), 'GRO shader decoding uses the Xcode C++ compiler')
+class GroShaders(unittest.TestCase):
+    def test_cache_members_decode_in_romfs_image_and_deduplicate(self):
+        import romfs_image
+
+        def record(bound, footer):
+            # SMOL-V v0 encoding of OpCapability Shader, followed by the engine footer.
+            return struct.pack('<4s5I', b'LOMS', 0x10000, 0, bound, 0, 28) + b'\x91\x02\x01' + bytes([footer, 0, 0, 0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'RomFS'; root.mkdir()
+            cache = root / 'shaders.gro'
+            with zipfile.ZipFile(cache, 'w', zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr('ShaderCache/VLK-SPV/first.shc', record(1, 1))
+                archive.writestr('ShaderCache/VLK-SPV/same.shc', record(1, 2))
+                archive.writestr('ShaderCache/VLK-SPV/second.shc', record(2, 3))
+                archive.writestr('ShaderCache/VLK-SPV/ignored.shc', b'ZIPO' + bytes(30))
+                archive.writestr('assets/ignored.shc', record(3, 4))
+            with zipfile.ZipFile(root / 'pipelines.gro', 'w') as archive:
+                archive.writestr('ShaderCache/VLK-SPV/pc.shc', b'ZIPO' + bytes(30))
+            image = Path(tmp) / 'RomFS.img'
+            romfs_image.pack(root, image)
+
+            self.assertEqual([Path(path).name for path in vs.spirv_files(str(image))], ['shaders.gro'])
+            expected = []
+            for name, bound in (('first', 1), ('second', 2)):
+                data = struct.pack('<7I', vs.MAGIC, 0x10000, 0, bound, 0, 0x20011, 1)
+                expected.append((hashlib.sha256(data).hexdigest()[:16], f'/shaders.gro!ShaderCache/VLK-SPV/{name}.shc', data))
+            self.assertEqual(list(vs.spirv_sources([str(image)])), expected)
+
+            with zipfile.ZipFile(cache, 'a') as archive:
+                archive.writestr('ShaderCache/VLK-SPV/bad.shc', b'LOMS' + bytes(30))
+            with self.assertRaisesRegex(ValueError, r'bad\.shc: SMOL-V decoder rejected the shader'):
+                list(vs.spirv_sources([str(root)]))
+
+
+class FslShaders(unittest.TestCase):
+    @staticmethod
+    def pack_fsl(modules, *, header_size=36, gap=0):
+        header = bytearray(header_size)
+        header[:4] = b'@FSL'
+        struct.pack_into('<I', header, 4, len(modules))
+        offset = header_size + 24 * len(modules) + gap
+        table = bytearray()
+        body = bytearray(gap)
+        for index, module in enumerate(modules):
+            table += struct.pack('<QQQ', index, offset, len(module))
+            body += module
+            offset += len(module)
+        return bytes(header + table + body)
+
+    def test_extracts_single_and_multi_derivative_containers_across_header_versions(self):
+        first = spirv_with_bindings([(1, 0, 0)])
+        second = spirv_with_bindings([(1, 0, 1)])
+        self.assertEqual(list(vs.fsl_modules(self.pack_fsl([first]))), [(60, first)])
+        self.assertEqual(
+            list(vs.fsl_modules(self.pack_fsl([first, second]))),
+            [(84, first), (84 + len(first), second)],
+        )
+        self.assertEqual(list(vs.fsl_modules(self.pack_fsl([first], gap=4))), [(64, first)])
+        self.assertEqual(list(vs.fsl_modules(self.pack_fsl([first], header_size=12))), [(36, first)])
+        self.assertEqual(
+            list(vs.fsl_modules(self.pack_fsl([first, second], header_size=12))),
+            [(60, first), (60 + len(first), second)],
+        )
+
+    def test_rejects_malformed_and_non_spirv_containers(self):
+        valid = spirv_with_bindings([(1, 0, 0)])
+        second = spirv_with_bindings([(1, 0, 1)])
+        one = self.pack_fsl([valid])
+        two = self.pack_fsl([valid, second])
+
+        high_offset = bytearray(one)
+        struct.pack_into('<Q', high_offset, 44, (1 << 32) | 60)
+        high_size = bytearray(one)
+        struct.pack_into('<Q', high_size, 52, (1 << 32) | len(valid))
+        low_offset = bytearray(one)
+        struct.pack_into('<Q', low_offset, 44, 20)
+        overlap = bytearray(two)
+        struct.pack_into('<Q', overlap, 68, 84)
+        unaligned = bytearray(one)
+        struct.pack_into('<Q', unaligned, 52, len(valid) - 1)
+        huge_count = bytearray(one)
+        struct.pack_into('<I', huge_count, 4, 0xffffffff)
+
+        bad_cases = [
+            b'XXXX' + one[4:],
+            b'@FSL',
+            self.pack_fsl([]),
+            bytes(huge_count),
+            bytes(high_offset),
+            bytes(high_size),
+            bytes(low_offset),
+            bytes(overlap),
+            one[:-4],
+            bytes(unaligned),
+            self.pack_fsl([valid + b'\0\0\0\0']),
+            self.pack_fsl([b'DXBC' + bytes(40)]),
+        ]
+        for data in bad_cases:
+            self.assertEqual(list(vs.fsl_modules(data)), [])
+
+    def test_discovers_deduplicates_and_reads_romfs_image(self):
+        import romfs_image
+
+        first = spirv_with_bindings([(1, 0, 0)])
+        second = spirv_with_bindings([(1, 0, 1)])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'RomFS'; root.mkdir()
+            (root / 'one.frag').write_bytes(self.pack_fsl([first, second]))
+            (root / 'two.vert').write_bytes(self.pack_fsl([first], header_size=12))
+            (root / 'bad.frag').write_bytes(self.pack_fsl([b'DXBC' + bytes(40)]))
+            (root / 'plain.spv').write_bytes(first)
+            image = Path(tmp) / 'RomFS.img'
+            romfs_image.pack(root, image)
+
+            for source in (str(root), str(image)):
+                inputs = sorted((Path(path).name, kind) for path, kind in vs.spirv_inputs(source))
+                self.assertEqual(inputs, [('one.frag', 'fsl'), ('plain.spv', 'spirv'), ('two.vert', 'fsl')])
+                found = list(vs.spirv_sources([source]))
+                self.assertEqual(
+                    found,
+                    [
+                        (hashlib.sha256(first).hexdigest()[:16], f'/one.frag@{84:#x}', first),
+                        (hashlib.sha256(second).hexdigest()[:16], f'/one.frag@{84 + len(first):#x}', second),
+                    ],
+                )
 
 
 def translate_file(path, tmp):
@@ -427,6 +577,16 @@ OpFunctionEnd
 
 
 class ShaderTable(unittest.TestCase):
+    def test_tessellation_interface_checks_locations_and_metal_alignment(self):
+        producer = 'struct hull {\n    float2 uv;\n    spvUnsafeArray<float4, 2> lighting;\n};'
+        consumer = 'struct domain {\n    float2 texcoord;\n    spvUnsafeArray<float4, 2> inputs;\n};'
+        out = vs.tess_layout(producer, 'hull', [{'name': 'uv', 'location': 0}, {'name': 'lighting', 'location': 1}])
+        assert out is not None
+        self.assertEqual(out[0], 48)
+        self.assertEqual(out, vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}, {'name': 'inputs', 'location': 1}]))
+        self.assertNotEqual(out, vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}, {'name': 'inputs', 'location': 2}]))
+        self.assertIsNone(vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}]))
+
     # T20: losing array kinds or offset rows breaks bindless lookup; a wrong stage or local size breaks compute dispatch.
     def test_argument_arrays_dynamic_offsets_and_discrete_sets(self):
         reflection = {

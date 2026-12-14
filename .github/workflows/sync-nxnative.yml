@@ -22,7 +22,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: main
+          ref: ${{ github.ref }}
           persist-credentials: false
       - name: Import upstream and apply local controller policy
         id: sync
@@ -61,6 +61,7 @@ jobs:
 
   publish:
     needs: [candidate, verify]
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

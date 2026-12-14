@@ -23,7 +23,7 @@ struct ContentView: View {
                 VStack(alignment:.leading,spacing:6) {
                     Label(store.executionBusy ? L("任务进行中") : L("本地运行"),systemImage:store.executionBusy ? "circle.dotted" : "checkmark.shield")
                     Text(L("游戏与密钥由玩家自行导入")).font(.caption).foregroundStyle(.secondary)
-                    Text("LumaNX · " + (Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "0.2.7")).font(.caption2).foregroundStyle(.tertiary)
+                    AppUpdateFooter(updater:store.appUpdater)
                 }.font(.caption).padding(12).frame(maxWidth:.infinity,alignment:.leading).glassSurface(16).padding(.bottom,16)
             }.padding(.horizontal,12).navigationSplitViewColumnWidth(min:205,ideal:225,max:270)
         } detail: {
@@ -52,6 +52,9 @@ struct ContentView: View {
         }
         .frame(minWidth:1100,minHeight:720)
         .onAppear {store.checkEnvironmentAtStartup()}
+        .sheet(item:$store.importReview,onDismiss:store.applicationSheetDismissed) { review in
+            ImportReviewView(review:review,prepare:store.prepareAfterImport).environmentObject(store)
+        }
         .sheet(isPresented:$store.showOnboarding,onDismiss:store.onboardingDismissed) { OnboardingView().environmentObject(store) }
         .sheet(isPresented:$store.editingInput,onDismiss:store.applicationSheetDismissed) { InputEditor(game:store.inputGame, initial:store.input(for:store.inputGame)).environmentObject(store) }
         .alert(L("操作未完成"),isPresented:Binding(get:{!store.showOnboarding && store.error != nil},set:{if !$0 && !store.showOnboarding {store.error=nil}})) {
@@ -94,18 +97,35 @@ struct ContentView: View {
                     }.frame(maxWidth:.infinity,maxHeight:.infinity)
                 } else {
                     List(selection:$store.selectedGame) {
-                        ForEach(store.games.filter {search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.id.contains(search)}) { game in
+                        ForEach(store.games.filter {search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || ($0.titleId ?? $0.id).localizedCaseInsensitiveContains(search)}) { game in
                             HStack(spacing:16) {
                                 GameCover(game:game).frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:12)).accessibilityHidden(true)
                                 VStack(alignment:.leading,spacing:8) {
                                     Text(game.name).font(.headline).lineLimit(2)
-                                    Text(game.display.isEmpty ? L("版本待识别") : game.display).font(.caption).foregroundStyle(.secondary)
+                                    if game.titleId != nil {
+                                        Text(L("独立安装")).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    let runtime = game.runtimeVersionLabel
+                                    Text(runtime.map { String(format:L("运行版本 %@"),$0) } ?? (game.display.isEmpty ? L("版本待识别") : game.display))
+                                        .font(.caption).foregroundStyle(.secondary)
+                                    if let retail = game.importedRetailVersion {
+                                        let format = retail.isUpdate ? L("已导入更新 %@") : L("已导入本体 %@")
+                                        let label = String(format:format,retail.value) + " · " + retail.internalVersion
+                                        Text(retail.fromFilename ? label + " · " + L("来自文件名") : label)
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
                                 }
                                 Spacer()
+                                if game.offlineEngineStatus?.change == .update {
+                                    Image(systemName:"arrow.up.circle")
+                                        .foregroundStyle(.orange)
+                                        .accessibilityLabel(L("nxnative 引擎可更新"))
+                                        .help(L("nxnative 引擎可更新"))
+                                }
                                 Image(systemName:game.ready == true ? "checkmark.circle.fill" : "arrow.down.circle").foregroundStyle(game.ready == true ? .teal : .secondary)
                             }.padding(12).padding(.vertical,3).tag(game.id).listRowSeparator(.hidden)
                         }
-                        if !search.isEmpty && !store.games.contains(where:{ $0.name.localizedCaseInsensitiveContains(search) || $0.id.contains(search) }) {
+                        if !search.isEmpty && !store.games.contains(where:{ $0.name.localizedCaseInsensitiveContains(search) || ($0.titleId ?? $0.id).localizedCaseInsensitiveContains(search) }) {
                             ContentUnavailableView.search(text:search)
                         }
                     }.id(Localization.language).listStyle(.inset).scrollContentBackground(.hidden)
@@ -133,6 +153,22 @@ struct GameDetail: View {
     @State private var confirmClean=false
     @State private var managementExpanded=false
     @State private var detailsExpanded=true
+    private func packageSize(_ bytes:Int64) -> String {
+        // Keep small differences between large base/update packages visible.
+        if bytes>=1_000_000_000 {
+            return (Double(bytes)/1_000_000_000).formatted(.number.precision(.fractionLength(3))) + " GB"
+        }
+        return ByteCountFormatter.string(fromByteCount:bytes,countStyle:.file)
+    }
+    private func exactSize(_ bytes:Int64) -> String {bytes.formatted() + " " + L("字节")}
+    private func storageField(_ title:String,bytes:Int64?) -> some View {
+        HStack {
+            Text(L(title))
+            Spacer()
+            Text(bytes.map {ByteCountFormatter.string(fromByteCount:$0,countStyle:.file)} ?? L("无法读取"))
+                .monospacedDigit()
+        }.font(.caption)
+    }
     var body:some View {
         ScrollView {
         GlassEffectContainer(spacing:12) {
@@ -148,6 +184,10 @@ struct GameDetail: View {
                 Label(L("有更新待准备"),systemImage:"arrow.triangle.2.circlepath").font(.caption).foregroundStyle(.secondary)
                     .help(L("新增内容或引擎更新尚未准备；启动将使用上次成功版本。"))
             }
+            if game.offlineEngineStatus?.change == .update {
+                Label(L("nxnative 引擎可更新"),systemImage:"arrow.up.circle").font(.caption).foregroundStyle(.orange)
+                    .help(L("重新准备游戏即可使用新版 nxnative。当前版本仍可启动。"))
+            }
             if game.sourceKind=="dump" {
                 Label(L("已解包游戏 · 仅 Mac · 实验性"),systemImage:"desktopcomputer").font(.caption).foregroundStyle(.secondary)
             }
@@ -156,6 +196,12 @@ struct GameDetail: View {
             }
             if game.ready==true {
                 Button {store.launch(game)} label:{Label(L("启动游戏"),systemImage:"play.fill").frame(maxWidth:.infinity)}.buttonStyle(.glassProminent).controlSize(.large).disabled(store.executionBusy || !store.queue.isEmpty)
+            } else if game.archived==true {
+                Label(L("已归档到 NAS，恢复到本地后可启动。"),systemImage:"externaldrive").font(.caption).foregroundStyle(.secondary)
+                if let archiveSize=game.archiveSize,let restoreSize=game.restoreSize {
+                    Text(L("NAS 归档：")+ByteCountFormatter.string(fromByteCount:archiveSize,countStyle:.file)+L("；恢复后本地：")+ByteCountFormatter.string(fromByteCount:restoreSize,countStyle:.file)).font(.caption).foregroundStyle(.secondary)
+                }
+                Button {store.restoreGame(game)} label:{Label(L("恢复到本地"),systemImage:"arrow.down.to.line").frame(maxWidth:.infinity)}.buttonStyle(.glassProminent).controlSize(.large).disabled(store.executionBusy || !store.queue.isEmpty)
             } else {
                 Button {store.enqueue(game)} label:{Label(L("准备运行文件"),systemImage:"hammer").frame(maxWidth:.infinity)}.buttonStyle(.glassProminent).controlSize(.large).disabled(!game.buildable)
                 if !(game.missing ?? []).isEmpty {
@@ -165,14 +211,36 @@ struct GameDetail: View {
             }
             DisclosureGroup(isExpanded:$detailsExpanded) {
                 VStack(alignment:.leading,spacing:10) {
-                    HStack(alignment:.top,spacing:16) {
-                        GameDetailField(title:"Title ID",value:game.id,monospaced:true)
-                        if game.ready==true {GameDetailField(title:"当前运行版本",value:displayedVersion)}
+                    Grid(alignment:.leadingFirstTextBaseline,horizontalSpacing:12,verticalSpacing:8) {
+                        detailsRow("Title ID",game.titleId ?? game.id,monospaced:true)
+                        detailsRow("源文件",sourceSummary,help:sourceNames.joined(separator:"\n"))
+                        let engine = game.offlineEngineStatus
+                        let revisions = [engine?.builtRevision,engine?.updateRevision].compactMap { $0 }
+                        detailsRow("引擎",engine.map { "nxnative " + $0.revisionSummary } ?? "—",
+                                   help:revisions.joined(separator:" → "))
+                        if game.ready == true {
+                            detailsRow("当前运行版本",displayedVersion)
+                        }
+                    }
+                    if let engine = game.offlineEngineStatus {
+                        if engine.change == .update, let highlight = engine.highlight {
+                            Text(highlight).font(.caption).foregroundStyle(.secondary)
+                        }
+                        if let comparison = engine.comparisonURL {
+                            Link(L("比较 nxnative 修订版本"), destination:comparison).font(.caption)
+                        }
                     }
                     if !(game.missing ?? []).isEmpty {
                         Label(L("准备条件未满足"),systemImage:"exclamationmark.triangle").font(.subheadline).foregroundStyle(.orange)
                         ForEach(game.missing ?? [],id:\.self){Text(L($0)).font(.caption)}
                         Text(L("当前 nxnative 配置要求指定版本及着色器素材；这与 DLC 或本体是否完整无关。")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if (game.ready==true || game.archived==true),game.packages.isEmpty {
+                        Text(L("已编译游戏无需源文件即可游玩。添加更新或 DLC 前需重新导入源文件。")).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if (game.ready==true || game.archived==true),!game.packages.isEmpty,!(game.buildMissing ?? []).isEmpty {
+                        Label(L("重新构建所需内容"),systemImage:"hammer").font(.caption).foregroundStyle(.secondary)
+                        ForEach(game.buildMissing ?? [],id:\.self){Text(L($0)).font(.caption).foregroundStyle(.secondary)}
                     }
                     if !game.packages.isEmpty {
                         Divider()
@@ -186,14 +254,36 @@ struct GameDetail: View {
                                             Spacer(minLength:8)
                                             Text(package.display.isEmpty ? "v\(package.version)" : package.display).monospacedDigit()
                                         }.font(.callout.weight(.medium))
-                                        HStack(alignment:.firstTextBaseline,spacing:8){
-                                            Text(package.titleId).monospaced().textSelection(.enabled)
-                                            Spacer(minLength:8)
-                                            Text(ByteCountFormatter.string(fromByteCount:package.size,countStyle:.file)).fixedSize()
-                                        }.font(.caption).foregroundStyle(.secondary)
+                                        Text(package.titleId).monospaced().textSelection(.enabled).font(.caption).foregroundStyle(.secondary)
+                                        if let size=package.contentSize {
+                                            Text(L(package.contentSizeKind=="archives" ? "内容归档" : "展开内容") + " · " + packageSize(size)).font(.caption).foregroundStyle(.secondary).help(exactSize(size))
+                                        } else {
+                                            Text(L("内容大小未知")).font(.caption).foregroundStyle(.secondary)
+                                        }
+                                        if let stored=package.storedSize {
+                                            Text(L("容器内数据") + " · " + packageSize(stored)).font(.caption).foregroundStyle(.secondary).help(exactSize(stored))
+                                        }
+                                        if let filename = package.sourceFilename, !filename.isEmpty {
+                                            Text(filename)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .textSelection(.enabled)
+                                        }
                                     }.frame(maxWidth:.infinity,alignment:.leading)
                                 }
                             }
+                        }
+                    }
+                    if let storage=game.storage {
+                        Divider()
+                        Text(L("存储空间")).font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                        storageField("托管源文件",bytes:storage.managedSources)
+                        storageField("构建缓存",bytes:storage.buildCache)
+                        storageField("游戏运行文件",bytes:storage.gameFiles)
+                        storageField("本地文件总计",bytes:storage.total)
+                        Text(L("源文件按容器计数一次。游戏运行文件包含已准备的资源、运行版本和着色器数据。大小按文件字节计算；APFS 克隆、压缩和共享数据可能使实际磁盘占用不同。")).font(.caption).foregroundStyle(.secondary)
+                        if game.sourceKind=="nup" {
+                            Text(L("展开内容是每个包的未压缩文件大小；容器内数据是其压缩后的数据大小。共享数据可能属于多个包，因此不能相加作为磁盘占用。")).font(.caption).foregroundStyle(.secondary)
                         }
                     }
                 }.padding(.horizontal,12).padding(.bottom,12).frame(maxWidth:.infinity,alignment:.leading)
@@ -212,8 +302,31 @@ struct GameDetail: View {
             Button(L("确认清理"),role:.destructive){store.clean(game,kind:cleanKind)}
         } message:{Text(L("仅处理托管副本；原始文件、存档和上次成功的运行版本保留。其他游戏仍在引用的共享文件会保留。"))}
     }
+    private var sourceNames: [String] {
+        var seen = Set<String>()
+        return game.packages.compactMap { package in
+            guard !package.path.isEmpty, seen.insert(package.path).inserted else { return nil }
+            if let name = package.sourceFilename, !name.isEmpty { return name }
+            return URL(fileURLWithPath:package.path).lastPathComponent
+        }
+    }
+
+    private var sourceSummary: String {
+        if game.sourcesOnNAS == true { return L("源文件位于 NAS") }
+        guard let first = sourceNames.first else { return "—" }
+        return sourceNames.count == 1 ? first : String(format:L("%d 个源文件"),sourceNames.count)
+    }
+
+    private func detailsRow(_ title: String, _ value: String, monospaced: Bool = false, help: String = "") -> some View {
+        GridRow {
+            Text(L(title)).foregroundStyle(.secondary)
+            Text(value).font(monospaced ? .callout.monospaced() : .callout)
+                .textSelection(.enabled).help(help)
+        }.font(.callout)
+    }
+
     private var displayedVersion:String {
-        if game.ready==true,let version=game.runtimeVersion,!version.isEmpty {return version}
+        if (game.ready==true || game.archived==true),let version=game.runtimeVersionLabel {return version}
         return game.display.isEmpty ? L("版本待识别") : game.display
     }
     private var gameTools:some View {
@@ -251,6 +364,69 @@ struct GameDetail: View {
                         .disabled(store.executionBusy)
                     toolDivider
                 }
+                if game.ready==true {
+                    GameToolCheckbox(title:"压缩游戏资源（Zstandard）",symbol:"archivebox",isOn:Binding(
+                        get:{game.assetCompressionRequested ?? false},
+                        set:{store.confirmAssetCompression(game,enabled:$0)}
+                    ),locked:store.executionBusy || !store.queue.isEmpty || game.playingFromNAS == true)
+                    .help(L("可选。游戏运行时按需解压资源，存档单独保存。"))
+                    toolDivider
+                    DisclosureGroup {
+                        let settingsLocked = store.executionBusy || !store.queue.isEmpty
+                        VStack(alignment:.leading,spacing:0) {
+                            GameToolCheckbox(title:"性能叠加层（帧率、GPU 时间、内存）",symbol:"gauge",isOn:Binding(
+                                get:{store.preferences.performanceHUD ?? false},
+                                set:{store.preferences.performanceHUD=$0;store.savePreferences()}
+                            ),locked:settingsLocked)
+                            .help(L("下次启动时生效。"))
+                            GameToolCheckbox(title:"记录性能测试",symbol:"record.circle",isOn:Binding(
+                                get:{store.preferences.recordPerformance ?? false},
+                                set:{store.preferences.recordPerformance=$0;store.savePreferences()}
+                            ),locked:settingsLocked)
+                            .help(L("下次启动时生效。记录会保存逐帧计时和报告；比较时请保持相同设置。"))
+                            TextField(L("测试标签（例如：本地压缩）"),text:Binding(
+                                get:{store.preferences.benchmarkLabel ?? ""},
+                                set:{store.preferences.benchmarkLabel=String($0.prefix(80));store.savePreferences()}
+                            ))
+                            .textFieldStyle(.roundedBorder)
+                            .padding(.leading,36).padding(.trailing,12).padding(.vertical,6)
+                            .disabled(settingsLocked)
+                            Button {store.showPerformancePanel(game)} label:{
+                                GameToolLabel(title:"计时面板…",symbol:"timer")
+                            }
+                            Button {store.openPerformanceReports(game)} label:{
+                                GameToolLabel(title:"性能报告…",symbol:"chart.bar.xaxis")
+                            }
+                        }.padding(.leading,6).background(.primary.opacity(0.025))
+                    } label: {
+                        GameToolLabel(title:"性能诊断（所有游戏）",symbol:"gauge.with.dots.needle.67percent")
+                    }.disclosureGroupStyle(GameToolDisclosureStyle())
+                    toolDivider
+                }
+                if game.ready == true || game.archived == true {
+                    DisclosureGroup {
+                        VStack(alignment:.leading,spacing:4) {
+                            if game.playingFromNAS == true {
+                                Label(L("直接从 NAS 游玩"),systemImage:"externaldrive.connected.to.line.below")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                if game.canMoveManagedSources == true {
+                                    Button {store.publishManagedSources(game)} label:{GameToolLabel(title:"将托管源文件移至 NAS",symbol:"externaldrive.badge.plus")}
+                                }
+                                Button {store.moveNASGameBackToMac(game)} label:{GameToolLabel(title:"移回此 Mac",symbol:"arrow.down.to.line")}
+                                    .help(L("校验并启用本地副本，保留 NAS 副本。"))
+                            } else if game.archived == true {
+                                Button {store.restoreGame(game)} label:{GameToolLabel(title:"恢复到本地",symbol:"arrow.down.to.line")}
+                            } else {
+                                Button {store.publishPlayableGame(game)} label:{GameToolLabel(title:"移至 NAS 并直接游玩",symbol:"externaldrive.connected.to.line.below")}
+                                Button {store.archiveGame(game)} label:{GameToolLabel(title:"归档到 NAS…",symbol:"externaldrive.badge.plus")}
+                            }
+                        }.padding(6).background(.primary.opacity(0.025))
+                            .disabled(store.executionBusy || !store.queue.isEmpty)
+                    } label: {
+                        GameToolLabel(title:"NAS 存储",symbol:"externaldrive")
+                    }.disclosureGroupStyle(GameToolDisclosureStyle())
+                    toolDivider
+                }
                 DisclosureGroup {
                     VStack(alignment:.leading,spacing:4) {
                         Button {store.remove(game)} label:{GameToolLabel(title:"移出游戏库（保留文件与存档）",symbol:"minus.circle")}
@@ -267,22 +443,29 @@ struct GameDetail: View {
     }
     private var toolDivider:some View {Divider().padding(.leading,44)}
 }
-private struct GameDetailField:View {
-    let title:String
-    let value:String
-    var monospaced=false
-    var body:some View {
-        VStack(alignment:.leading,spacing:4) {
-            Text(L(title)).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-            Text(value).font(monospaced ? .callout.monospaced().weight(.medium) : .callout.weight(.medium)).textSelection(.enabled)
-        }.frame(maxWidth:.infinity,alignment:.leading)
-    }
-}
 private struct GameToolCardStyle:ViewModifier {
     func body(content:Content)->some View {
         content.clipShape(RoundedRectangle(cornerRadius:14)).glassSurface(14)
     }
 }
+private struct GameToolCheckbox: View {
+    let title: String
+    let symbol: String
+    @Binding var isOn: Bool
+    let locked: Bool
+
+    var body: some View {
+        HStack(spacing:0) {
+            GameToolLabel(title:title,symbol:symbol).accessibilityHidden(true)
+            Toggle(L(title),isOn:$isOn)
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+                .padding(.trailing,12)
+                .disabled(locked)
+        }.contentShape(Rectangle())
+    }
+}
+
 private struct GameToolLabel:View {
     let title:String
     let symbol:String
@@ -391,6 +574,11 @@ struct TaskCard: View {
                 }
                 StatusPill(title:task.stateName,symbol:task.active ? "circle.dotted" : "circle.fill",color:task.hasWarnings || task.state=="failed" ? .orange : .secondary)
                 if task.active {
+                    if store.canPause(task) {
+                        Button(task.state == "paused" ? L("继续任务") : L("暂停任务")) {store.togglePause(task)}
+                            .controlSize(.small)
+                            .help(L("暂停保留当前进程；退出应用仍会取消任务。"))
+                    }
                     Button(task.operation=="launch" ? L("结束游戏") : L("取消任务")) {store.cancel(task)}.disabled(task.state=="cancelling").controlSize(.small)
                 } else if ["failed","interrupted","cancelled"].contains(task.state),task.gameId != nil || task.conversion != nil || task.importPaths != nil {
                     Button(L("重试")) {store.retry(task)}.disabled(store.executionBusy).controlSize(.small)
@@ -480,8 +668,16 @@ struct SettingsView: View {
                     }
                     Divider()
                     Toggle(L("导入后自动准备支持的游戏"),isOn:Binding(get:{store.prepareAfterImport},set:{store.prepareAfterImport=$0})).toggleStyle(.switch).controlSize(.small)
+                    Toggle(L("自动下载缺失的封面"),isOn:Binding(get:{store.downloadCovers},set:{store.downloadCovers=$0}))
+                        .toggleStyle(.switch).controlSize(.small)
+                        .help(L("从公开标题索引和 Nintendo CDN 获取缺失的封面。"))
+                    Toggle(L("重新准备成功后删除旧构建"),
+                           isOn:Binding(get:{store.removeOldBuildsAfterRebuild},set:{store.removeOldBuildsAfterRebuild=$0}))
+                        .toggleStyle(.switch).controlSize(.small)
+                        .help(L("仅删除被本次重新准备替换的运行版本。若要保留旧版本以便回退，请关闭此选项。"))
                 }
             }
+            StorageSettingsPanel().id([store.preferences.libraryId, store.preferences.library])
             GlassPanel {
                 HStack {
                     Label(L("运行与构建环境"),systemImage:"cpu").font(.headline)
@@ -790,15 +986,16 @@ struct GameLanguagePicker: View {
     private var selection: Binding<String> {
         Binding(get:{
             if let gameId { return store.gameLanguageOverride(for:gameId)?.rawValue ?? "" }
-            return store.defaultGameLanguage.rawValue
+            return store.defaultGameLanguageOverride?.rawValue ?? ""
         },set:{ value in
             if let gameId { store.setGameLanguage(GameLanguage(rawValue:value),for:gameId) }
-            else if let language=GameLanguage(rawValue:value) { store.defaultGameLanguage=language }
+            else { store.defaultGameLanguageOverride = GameLanguage(rawValue:value) }
         })
     }
     private var picker: some View {
         Picker(L(gameId == nil ? "默认游戏语言" : "启动语言"),selection:selection) {
             if gameId != nil { Text(L("跟随默认（\(store.defaultGameLanguage.name)）")).tag("") }
+            else { Text(L("跟随系统（\(GameLanguage.systemDefault().name)）")).tag("") }
             ForEach(GameLanguage.allCases) { language in Text(language.name).tag(language.rawValue) }
         }.pickerStyle(.menu).id("game-language-"+(gameId ?? "default")+"-"+Localization.language)
     }

@@ -1235,6 +1235,14 @@ class Function:
 
     def flag_edge(self, st, cond, taken):
         kind, v, imm, w, n = st.flags
+        if kind == 'ccmp':
+            # When the compare is skipped, NZCV is literal. Only the edge that
+            # literal cannot take proves the comparison. HI means C && !Z.
+            imm, nzcv = imm
+            if cond not in ('hi', 'ls'): return True
+            fallback_hi = (nzcv & 0b0110) == 0b0010
+            fallback_taken = fallback_hi if cond == 'hi' else not fallback_hi
+            if taken == fallback_taken: return True
         if kind == 'tst':
             if cond not in ('eq', 'ne'): return True
             zero = (cond == 'eq') == taken
@@ -1289,7 +1297,15 @@ class Function:
                             self.put(st, k, d1, v1 if v1 is not None else self.fresh(st, k, d1[0], d1[1]))
                             self.put(st, k, d2, v2 if v2 is not None else self.fresh(st, k, d2[0], d2[1]))
                             reloaded = True
-            if not reloaded: self.unknown(st, k)
+            if not reloaded:
+                if m in ('ldrb', 'ldrh') and dst not in (None, 'zr') and not p.writeback:
+                    # An ordinary byte or halfword load zero-extends just like a table load.
+                    size, _ = TABLE_LOADS[m]
+                    value = self.fresh(st, k, dst[0], dst[1])
+                    st.cons[value[1]] = _mk(0, (1 << 8 * size) - 1, FULL)
+                    self.put(st, k, dst, value)
+                else:
+                    self.unknown(st, k)
             if post_imm and base_is_sp: self._sp_shift(st, k, _imm(ops[-1]))
             if p.update_flags: st.flags = None
             return
@@ -1353,6 +1369,11 @@ class Function:
             if sets: st.flags = None
             return
         dst = _reg(p, ops[0])
+        if m == 'ccmp':
+            st.flags = None
+            if dst not in (None, 'zr') and len(ops) == 3 and ops[1].type == ops[2].type == ARM64_OP_IMM:
+                st.flags = ('ccmp', self.val(st, dst), (ops[1].imm, ops[2].imm), dst[1], dst[0])
+            return
         if m in ('cmp', 'cmn', 'tst', 'subs', 'adds', 'ands'):
             if m in ('subs', 'adds', 'ands') and self._reads_sp(st, p): self._escape(st, k)
             flags = None

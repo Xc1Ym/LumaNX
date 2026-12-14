@@ -58,8 +58,8 @@ def lz4_chunks(b, stored=()):
     return out
 
 
-def pacx403(blocks, types=b'VertexShader\0PixelShader\0', deps=0):
-    """A PACx 403 archive: blocks are (name, PACx 402 bytes); with none, the root holds the resources (the types string stands in for its trees). deps: a dependency table's length"""
+def pacx4(blocks, types=b'VertexShader\0PixelShader\0', deps=0, version=403):
+    """An LZ4 PACx archive. Blocks are (name or None, decoded bytes). With no blocks, the root holds the resources after its type tree."""
     data, entries = bytearray(), []
     for name, b in blocks:
         ch = lz4_chunks(b, stored={1})
@@ -67,7 +67,8 @@ def pacx403(blocks, types=b'VertexShader\0PixelShader\0', deps=0):
         data += b''.join(c for c, _, _ in ch)
     trees = bytearray(b'type tree\0' + types)
     trees += bytes(-len(trees) % 8)
-    root = bytearray(b'PACx402L' + bytes(0x28)) + trees
+    root_magic = b'PACx402L' if version in (402, 403) else b'\0' * 4 + b'405L'
+    root = bytearray(root_magic + bytes(0x28)) + trees
     info_at = len(root)
     info = 0x10 + sum(0x20 + 8 * len(ch) for *_, ch in entries) if entries else 0
     tab = info_at + 0x10
@@ -76,20 +77,28 @@ def pacx403(blocks, types=b'VertexShader\0PixelShader\0', deps=0):
     if entries: root += struct.pack('<QQ', len(entries), tab)
     off, k, nm = 0, cks, names
     for name, stored, ln, ch in entries:
-        root += struct.pack('<QIIIIQ', nm, stored, ln, 0, len(ch), k)   # offset filled below
-        k += 8 * len(ch); nm += len(name) + 1
+        root += struct.pack('<QIIIIQ', nm if name is not None else 0, stored, ln, 0, len(ch), k)   # offset filled below
+        k += 8 * len(ch)
+        if name is not None: nm += len(name) + 1
     for *_, ch in entries:
         for _, c, u in ch: root += struct.pack('<II', c, u)
-    for name, *_ in entries: root += name + b'\0'
+    for name, *_ in entries:
+        if name is not None: root += name + b'\0'
     struct.pack_into('<II', root, 0x10, len(trees), info)
     ctab = (4 + 8 * -(-len(root) // 0x10000) + 7) & ~7   # the root's chunk count follows from its length
-    head = bytearray(0x30 + deps + ctab)
+    head = bytearray((0x24 + 8 * -(-len(root) // 0x10000) + 0xf) & ~0xf if version == 402 else 0x30 + deps + ctab)
     at = len(head)
     for i, (_, stored, *_) in enumerate(entries):   # the blocks follow the header, the root comes last
         struct.pack_into('<I', root, tab + 0x20 * i + 0x10, at); at += stored
     rch = lz4_chunks(bytes(root))
-    head[:8] = b'PACx403L'
+    head[:8] = f'PACx{version}L'.encode()
     struct.pack_into('<III', head, 0x10, at, sum(c for _, c, _ in rch), len(root))
+    if version == 402:   # OLYMPIC GAMES TOKYO 2020: no dependency table, the root's chunk count at +0x20 and its pairs after it, the file's length at +0x0c
+        struct.pack_into('<I', head, 0x20, len(rch))
+        for i, (_, c, u) in enumerate(rch): struct.pack_into('<II', head, 0x24 + 8 * i, c, u)
+        out = bytearray(head + data + b''.join(c for c, _, _ in rch))
+        struct.pack_into('<I', out, 0x0c, len(out))
+        return bytes(out)
     struct.pack_into('<II', head, 0x20, deps, ctab)
     struct.pack_into('<I', head, 0x30 + deps, len(rch))
     for i, (_, c, u) in enumerate(rch): struct.pack_into('<II', head, 0x34 + deps + 8 * i, c, u)
@@ -120,26 +129,26 @@ class NeedleTests(unittest.TestCase):
         for deps in (0, 0x18):   # a dependency table moves the root's chunk table
             with self.subTest(deps=deps):
                 found = []
-                split.scan_blob(pacx403([(b'shaders.000', a), (b'shaders.001', b)], deps=deps), '/raw/x.pac', found)
+                split.scan_blob(pacx4([(b'shaders.000', a), (b'shaders.001', b)], deps=deps), '/raw/x.pac', found)
                 self.assertEqual([s for _, s, _, _ in found], ['vs', 'ps', 'cs'])
                 self.assertTrue(all(label.startswith('/raw/x.pac/shaders.001#NEEDLE@') for label, *_ in found))
 
     def test_pacx403_resources_in_the_root(self):
         found = []
-        split.scan_blob(pacx403([], types=b'ComputeShader\0' + container('cs', record=shader2)), '/raw/y.pac', found)
+        split.scan_blob(pacx4([], types=b'ComputeShader\0' + container('cs', record=shader2)), '/raw/y.pac', found)
         self.assertEqual([(label.split('#')[0], s) for label, s, _, _ in found], [('/raw/y.pac/root', 'cs')])
 
     def test_pacx403_without_shader_types_is_not_opened(self):
-        d = pacx403([(b'stage.000', b'PACx402L' + bytes(0x28) + container('vs', record=shader2))], types=b'Texture\0Model\0')
+        d = pacx4([(b'stage.000', b'PACx402L' + bytes(0x28) + container('vs', record=shader2))], types=b'Texture\0Model\0')
         self.assertEqual(split.pacx4_parts(d, 'stage.pac'), [])
 
     def test_pacx403_cut_short(self):
-        d = pacx403([(b'shaders.000', b'PACx402L' + bytes(0x28))])
+        d = pacx4([(b'shaders.000', b'PACx402L' + bytes(0x28))])
         with self.assertRaisesRegex(SystemExit, 'lie outside'):
             split.pacx4_parts(d[:-1], 'cut.pac')   # the root's last chunk cut short
 
     def test_pacx403_invalid_lz4_chunk(self):
-        d = bytearray(pacx403([]))
+        d = bytearray(pacx4([]))
         root, stored = struct.unpack_from('<II', d, 0x10)
         d[root:root + stored] = bytes(stored)
         with self.assertRaisesRegex(SystemExit, r'^\[RED\] corrupt\.pac: PACx 403 root: invalid LZ4 chunk'):
@@ -147,7 +156,7 @@ class NeedleTests(unittest.TestCase):
 
     def test_pacx403_truncated_header_and_root_chunk_table(self):
         deps = 0x18
-        d = pacx403([], deps=deps)
+        d = pacx4([], deps=deps)
         for length, section in ((0x24, 'header'), (0x30 + deps + 3, 'root chunk table'), (0x34 + deps + 7, 'root chunk table')):
             with self.subTest(length=length), self.assertRaisesRegex(SystemExit, f'PACx 403 {section}: .*lie outside'):
                 split.scan_blob(d[:length], 'cut.pac', [])
@@ -160,6 +169,36 @@ class NeedleTests(unittest.TestCase):
         struct.pack_into('<III', d, 0x30, 1, len(root), len(root))
         with self.assertRaisesRegex(SystemExit, 'PACx 402 root header: .*lie outside'):
             split.scan_blob(d + root, 'cut.pac', [])
+
+    def test_pacx402_with_a_chunked_root(self):
+        # a PACx 402 file whose root is LZ4-chunked at its end, as a 403 archive's is but with no dependency table; a Needle magic among the compressed literals is not read as a container
+        a = b'PACx402L' + bytes(0x28) + bytes(0x18000)
+        b = b'PACx402L' + bytes(0x28) + container('vs', 'ps', 'cs', record=shader2) + bytes(0x12000)
+        data = pacx4([(b'NeedleShader.pac.000', a), (b'NeedleShader.pac.001', b)], version=402)
+        self.assertIsNotNone(split.pacx402_outer(data))
+        found = []
+        split.scan_blob(data, '/disk/musashi_0.cpk/NeedleShader.pac', found)
+        self.assertEqual([s for _, s, _, _ in found], ['vs', 'ps', 'cs'])
+        self.assertTrue(all(label.startswith('/disk/musashi_0.cpk/NeedleShader.pac/NeedleShader.pac.001#NEEDLE@') for label, *_ in found))
+
+    def test_plain_pacx402_is_not_a_chunked_file(self):
+        # a decoded 402 root or block (+0x10 its tree length) fails the outer checks and is scanned as it is
+        plain = b'PACx402L' + bytes(0x28) + container('vs', record=shader2)
+        self.assertIsNone(split.pacx402_outer(plain))
+        found = []
+        split.scan_blob(plain, 'block', found)
+        self.assertEqual([s for _, s, _, _ in found], ['vs'])
+        cut = bytearray(pacx4([(b'shaders.000', plain)], version=402))
+        struct.pack_into('<I', cut, 0x0c, len(cut) + 1)   # a file length that is not the file's
+        self.assertIsNone(split.pacx402_outer(bytes(cut)))
+
+    def test_pacx405_unnamed_blocks(self):
+        header = b'\0' * 4 + b'405L' + bytes(0x28)
+        data = pacx4([(None, header + container('vs')), (None, header + container('ps'))], deps=0x18, version=405)
+        found = []
+        split.scan_blob(data, '/raw/shaders.pac', found)
+        self.assertEqual([(label.split('#')[0], stage) for label, stage, _, _ in found],
+                         [('/raw/shaders.pac/0', 'vs'), ('/raw/shaders.pac/1', 'ps')])
 
     def test_embedded_variants_and_headerless_compute(self):
         data = b'prefix\0' + container('vs', 'ps', 'cs') + b'suffix'

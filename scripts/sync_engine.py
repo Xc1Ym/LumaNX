@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Import a pinned public nxnative tree and reapply controller and SDK compatibility patches."""
+"""Import a pinned public nxnative tree and reapply LumaNX patches."""
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -45,6 +46,14 @@ def patch_controller(root):
         if old in text or 'dm_pad_face(g)' in text or text.count('luma_face_buttons(g)') != 1:
             raise RuntimeError('Controller patch did not apply cleanly: '+name)
         path.write_text(text)
+    # Zero the entire Steam Controller state without a missing-field warning
+    # from the input harness's -Werror build.
+    hid = root/'dm/host/pad_hid_mac.h'
+    if hid.is_file():
+        text = hid.read_text()
+        fixed = text.replace('(pad_steam){{0}}', '(pad_steam){0}')
+        if fixed != text:
+            hid.write_text(fixed)
 
 
 def patch_sdk_compatibility(root):
@@ -124,10 +133,13 @@ def patch_dyld_tests(tests):
 def patch_metalfx_compatibility(root):
     path = root/'dm/gfx/nvn/nvn_mtl.m'
     if not path.exists(): return
-    text = path.read_text()
-    if 'colorContentOffsetX' not in text: return
     guard = '#if (defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 270000) || (defined(__IPHONE_OS_VERSION_MAX_ALLOWED) && __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000)'
     availability = 'if (@available(macOS 27.0, iOS 27.0, *))'
+    original = path.read_text()
+    text = guard_metalfx_output_motion(original, path, guard, availability)
+    if 'colorContentOffsetX' not in text:
+        if text != original: path.write_text(text)
+        return
     available = availability+' {'
     warning = 'if (c->base[DLSS_COLOR][0]'
     # Keep the nonzero-origin warning on older SDKs as well as older systems.
@@ -146,7 +158,7 @@ def patch_metalfx_compatibility(root):
         raise RuntimeError('Upstream MetalFX offset interface changed: '+str(path))
     block = blocks[0]
     assignments = ''.join(block['body'].split())
-    def expected_assignments(base):
+    def expected_assignments(base, staged_output=False):
         result = ''.join(f'sc.{prop}=(NSUInteger){base}[{kind}][{axis}];'
                          for (kind, prefix) in (('DLSS_COLOR', 'colorContentOffset'), ('DLSS_DEPTH', 'depthContentOffset'),
                                                 ('DLSS_MOTION', 'motionContentOffset'))
@@ -154,9 +166,20 @@ def patch_metalfx_compatibility(root):
         if reactive_counts == [1, 1]:
             result += ('if(bias){sc.reactiveMaskContentOffsetX=(NSUInteger)'+base+'[DLSS_BIAS][0];'
                        'sc.reactiveMaskContentOffsetY=(NSUInteger)'+base+'[DLSS_BIAS][1];}')
-        return result + ''.join(f'sc.{prop}=(NSUInteger){base}[DLSS_OUTPUT][{axis}];'
+        output = 'stage_out?0:' if staged_output else ''
+        return result + ''.join(f'sc.{prop}={output}(NSUInteger){base}[DLSS_OUTPUT][{axis}];'
                                 for axis, prop in enumerate(('outputOffsetX', 'outputOffsetY')))
     expected = [expected_assignments(base) for base in ('c->base', 'a.base')]
+    if 'stage_out' in assignments:
+        expected = [expected_assignments('a.base', staged_output=True)]
+        # A build without the offset properties must take the same staged
+        # output path as an older OS, even when it runs on macOS/iOS 27.
+        native_subout = ('    if (!g_dlss_no_native_subout) {\n'
+                         f'        {availability} native_subout = 1;\n'
+                         '    }')
+        guarded_subout = f'{guard}\n{native_subout}\n#endif'
+        if text.count(native_subout) != 2 or text.count(guarded_subout) not in (0, 2):
+            raise RuntimeError('Upstream MetalFX staged output interface changed: '+str(path))
     tail = text[block.end():]
     legacy = tail.startswith(' else '+warning)
     deferred_warnings = [
@@ -179,6 +202,8 @@ def patch_metalfx_compatibility(root):
             # An SDK 26 build cannot set offsets even on OS 27, so keep warning there.
             text = text.replace(deferred[0], guard+'\n    '+available+'} else\n#endif\n    '+
                                 deferred[0].split(' else ', 1)[1])
+    if 'stage_out' in assignments and guarded_subout not in text:
+        text = text.replace(native_subout, guarded_subout)
 
     # The reactive-mask usage spelling is also new in SDK 27. Preserve the
     # deprecated SDK 26 spelling as the compile-time fallback at each call site.
@@ -202,6 +227,73 @@ def patch_metalfx_compatibility(root):
     if any(text.count('sc.'+prop) != guarded_usages for prop in ('reactiveMaskTextureUsage', 'reactiveTextureUsage')):
         raise RuntimeError('Upstream MetalFX reactive-mask interface changed: '+str(path))
     path.write_text(text)
+
+
+def guard_metalfx_output_motion(text, path, guard, availability):
+    if 'd.outputResolutionMotionVectorsEnabled' not in text:
+        return text
+    # SDK 26 builds must keep native_out_mv at zero even when run on OS 27,
+    # so the scaler uses the existing downscale path and matching cache key.
+    blocks = (
+        ('    if (out_mv && !g_dlss_no_native_out_mv) {\n'
+         f'        {availability} native_out_mv = 1;\n'
+         '    }'),
+        (f'    {availability} {{\n'
+         '        if (native_out_mv) d.outputResolutionMotionVectorsEnabled = YES;\n'
+         '    }'),
+        f'        {availability} d.outputResolutionMotionVectorsEnabled = NO;',
+    )
+    if (text.count('d.outputResolutionMotionVectorsEnabled') != 2
+            or any(text.count(block) != 1 for block in blocks)):
+        raise RuntimeError('Upstream MetalFX output motion interface changed: '+str(path))
+    for block in blocks:
+        guarded = f'{guard}\n{block}\n#endif'
+        if guarded not in text:
+            text = text.replace(block, guarded)
+
+    # The graphics test includes nvn_mtl.m and checks which path allocated a
+    # downscale texture. Its expectation must agree with the build SDK too.
+    test = path.parent.parent/'tests/t_dlss_mfx.m'
+    if test.is_file():
+        test_text = test.read_text()
+        native_check = (
+            f'    {availability} {{\n'
+            '        CHECK(sc22 && sc22->out_mv && !sc22->mv_in, "macOS / iOS 27+ uses MetalFX outputResolutionMotionVectorsEnabled with no downscale texture");\n'
+            '    }'
+        )
+        sdk_check = (
+            f'{guard}\n{native_check} else\n#endif\n'
+            '    {\n'
+            '        CHECK(sc22 && !sc22->out_mv && sc22->mv_in, "without native output-size motion vectors, MetalFX uses the downscale texture");\n'
+            '    }'
+        )
+        if sdk_check not in test_text:
+            if test_text.count(native_check) != 1:
+                raise RuntimeError('Upstream MetalFX output motion test changed: '+str(test))
+            test.write_text(test_text.replace(native_check, sdk_check))
+    return text
+
+
+def asset_compression_patches(root):
+    patches = ROOT/'scripts/patches'
+    legacy = str(patches/'asset_compression.patch')
+    fs = 'dm/host/hle_fs.c'
+    if '\nstatic Result read_at(int fd, ' in (root/fs).read_text():
+        return [
+            [f'--exclude={fs}', legacy],
+            [str(patches/'asset_compression_read_at.patch')],
+        ]
+    return [[legacy]]
+
+
+def patch_asset_compression(root):
+    # Apply against the staged tree, even when it is nested inside LumaNX.
+    env = dict(os.environ, GIT_CEILING_DIRECTORIES=str(root.parent))
+    for args in asset_compression_patches(root):
+        result = subprocess.run(['git', 'apply', *args], cwd=root, env=env,
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError('Upstream asset compression interface changed: '+result.stderr.strip())
 
 
 def sync(checkout, target):
@@ -229,6 +321,7 @@ def sync(checkout, target):
         patch_controller(stage)
         patch_sdk_compatibility(stage)
         patch_ci_compatibility(stage)
+        patch_asset_compression(stage)
         record = dict(schema=1, repository=UPSTREAM, revision=sha,
                       controllerPatch=hashlib.sha256((ROOT/'scripts/patches/controller_native.h').read_bytes()).hexdigest(), files=inventory(stage))
         (stage/'manifest.json').write_text(json.dumps(record, indent=2, sort_keys=True)+'\n')

@@ -10,6 +10,7 @@ import AppKit
     @StateObject var store = Store()
     var body: some Scene {
         WindowGroup(L("璃游 LumaNX")) {ContentView().environmentObject(store).environment(\.locale,Localization.locale).onAppear{delegate.store=store;store.applyAppearance()
+            AppUpdateInstaller.acknowledgeStartup()
             if CommandLine.arguments.contains("--layout-check") {
                 for delay in [0.5,2.0,5.0] { DispatchQueue.main.asyncAfter(deadline:.now()+delay) {
                     let rows=NSApp.windows.map {w in ["title":w.title,"frame":NSStringFromRect(w.frame),"content":NSStringFromRect(w.contentView?.bounds ?? .zero)]}

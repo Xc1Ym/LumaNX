@@ -28,13 +28,17 @@
 // channel (0x3F, 0x21 and output 0x01), so a pad that lacks full mode or does not answer device info can still show its player. Until full mode, and for good when it does not answer
 // (HIDPAD_NIN_TRIES asks) or stays in its simple report 0x3F, it is read from that report's elements (pad_hid.h's numbering and raw sticks). One that falls back to report 0x3F
 // later (a wake) is read from it again and asked again.
+// Valve's first Steam Controller (pad_steam.h), which GameController does not support, is read from its vendor interface in gamepad mode, unless Steam holds it (the
+// Steam Controller section below).
 #pragma once
 #import <IOKit/hid/IOHIDManager.h>
 #import <IOKit/hidsystem/IOHIDLib.h>   // IOHIDCheckAccess
 #import <GameController/GameController.h>
 #import <GameController/GCSyntheticDeviceKeys.h>
 #include <os/lock.h>
+#include <unistd.h>
 #include "pad_hid.h"
+#include "pad_steam.h"
 #include "pad_pro.h"
 #include "pad_jc1.h"
 #include "motion_pro.h"
@@ -44,6 +48,8 @@
 
 typedef struct hid_pad {
     IOHIDDeviceRef hid; pad_hid st; char name[64]; int vid, pid, gc_hint; struct hid_pad *next;
+    int virtual_auto, virtual_hid, observing, check_pending;   // observe a non-composite virtual HID pad while GC owns it; virtual_hid: switched here after its unique GC profile stayed silent
+    CFTypeRef silent_profile;  // retained while virtual_hid owns the pad: the silent GCController replaced by this HID device
     int opened;            // hidpad_open opened and scheduled it on the main run loop: unscheduled and closed when dropped
     int twin, twin_want;   // twin: read here although GameController lists its model; twin_want: hidpad_twins_eval's choice for it
     uint64_t heard; int streams, shown;   // heard: its last input report; streams: it sends a Pro Controller's 0x30 (hidpad_live); shown: 1 / 2 logged as not counted / counted
@@ -54,14 +60,20 @@ typedef struct hid_pad {
     int asks, answered;    // device info asks so far, and the last one answered
     uint64_t asked;        // when the last handshake began
     int lights, rumble_off, sink;   // lights: the pattern last sent (-1 none); rumble_off: silent reports still to send after a buzz; sink: 1 + the player its rumble goes to
+    int steam, sc_live, sc_owned, sc_logged;   // a Steam Controller's interface (pad_steam.h); a controller behind it; put in gamepad mode here (lizard mode back at exit); Bluetooth reports logged
+    pad_steam sc;          // its joystick, from its state reports into pro_m / pro_s
     uint8_t report[512];   // its report buffer
 } hid_pad;
 static IOHIDManagerRef g_hidpad_manager;
 static hid_pad *g_hidpads, *g_hidpads_waiting;   // waiting: GameController says it lists the device (gc_hint); read as HID if it has not after HIDPAD_GC_WAIT
 static hid_pad *g_hidpads_gc;                    // GameController reads them: kept, unread, to count identical pads
+static hid_pad *g_hidpads_steam_idle;            // Steam Controller wireless receiver interfaces with no controller connected yet
 #define HIDPAD_GC_WAIT 2.0
 #define HIDPAD_TWIN_WAIT 3.0
 static int g_hidpad_log, g_hidpad_motion = 1, g_twins_off, g_twins_due, g_twins_waiting;
+static NSHashTable<GCController *> *g_virtual_gc_events;   // weak: a profile that has delivered input never switches to HID
+static int hidpad_can_compare(GCController *c);   // front_mac.m: is its handler installed with the app focused and reading input?
+static void hidpad_compare_virtual(hid_pad *d);
 static void hidpad_attach(hid_pad *d);
 static void hidpad_detach(hid_pad *d);
 static void hidpad_read(hid_pad *d);
@@ -70,8 +82,9 @@ static void hidpad_models_changed(void);   // the pads of a model changed: front
 static int hidpad_player(const hid_pad *d);   // front_mac.m: its player, -1 before it joins
 
 static int hidpad_is_pro(const hid_pad *d) { return d->vid == 0x057e && d->pid == 0x2009; }
-// Whether its buttons and sticks come from report 0x30 (pro_m, pro_s) rather than its elements (st): a twin Pro Controller, or a pad of Nintendo's protocol in full mode
-static int hidpad_full(const hid_pad *d) { return (d->twin && hidpad_is_pro(d)) || d->full; }
+// Whether its buttons and sticks come from its reports (pro_m, pro_s) rather than its elements (st): a twin Pro Controller, a pad of Nintendo's protocol in full mode
+// (report 0x30), or a Steam Controller (its state reports)
+static int hidpad_full(const hid_pad *d) { return (d->twin && hidpad_is_pro(d)) || d->full || d->steam; }
 enum { HIDPAD_COL_PAD = 1, HIDPAD_COL_OTHER = 2, HIDPAD_COL_CONSUMER = 4 };
 // Ancestor collections of an element: GamePad / Joystick / MultiAxisController vs Mouse / Keyboard / Keypad vs Consumer Control.
 // Physical Pointer collections are not marked OTHER because standard HID gamepad descriptors group absolute sticks under Usage (Pointer).
@@ -99,6 +112,7 @@ static void hidpad_value(void *ctx, IOReturn result, void *sender, IOHIDValueRef
     if (page == kHIDPage_Button && usage >= 1 && usage <= 32) {
         uint32_t bit = 1u << (usage - 1), was = d->st.buttons & bit;
         d->st.buttons = x ? d->st.buttons | bit : d->st.buttons & ~bit;
+        if (d->observing && x && !was) hidpad_compare_virtual(d);
         if (g_hidpad_log && x && !was) LOG("[hid] %s: button usage %u", d->name, usage);
     } else if (page == kHIDPage_Consumer && usage == kHIDUsage_Csmr_ACBack && hidpad_accept_consumer(col)) {
         uint8_t was = d->st.ac_back;
@@ -113,7 +127,7 @@ static void hidpad_value(void *ctx, IOReturn result, void *sender, IOHIDValueRef
         float n = pad_hid_norm_bits(x, min, max, IOHIDElementGetReportSize(e));
         d->st.axis[a] = d->st.layout == PAD_HID_NINTENDO ? pad_hid_raw_axis(&d->st, a, n) : n;
     }
-    hidpad_read(d);
+    if (!d->observing) hidpad_read(d);
 }
 static long hidpad_location(const hid_pad *d) { return [(__bridge NSNumber *)IOHIDDeviceGetProperty(d->hid, CFSTR(kIOHIDLocationIDKey)) longValue]; }
 // Whether a pad is behind the entry, so that it counts as one of its model (hidpad_model_count)
@@ -181,15 +195,21 @@ static void dm_hidpad_rumble(const dm_haptic_state *st) {
     if (!st || st->player < 0 || st->player >= DM_PLAYERS) return;
     os_unfair_lock_lock(&g_hidpad_rv_lock); jc1_rumble_set(&g_hidpad_rv[st->player], st->motor); os_unfair_lock_unlock(&g_hidpad_rv_lock);
 }
+static void hidpad_rumble_clear_all(void) {
+    os_unfair_lock_lock(&g_hidpad_rv_lock); memset(g_hidpad_rv, 0, sizeof g_hidpad_rv); os_unfair_lock_unlock(&g_hidpad_rv_lock);
+}
 static void hidpad_rumble_tick(void) {
     dm_vibration m[DM_PLAYERS][2]; uint32_t taken = 0;
     for (hid_pad *d = g_hidpads; d; d = d->next) {
-        int p = hidpad_player(d); if (p < 0 || p >= DM_PLAYERS || !hidpad_rumbles(d) || d->steps) continue;   // a handshake in progress: its subcommands first
-        if (!(taken >> p & 1)) { taken |= 1u << p; os_unfair_lock_lock(&g_hidpad_rv_lock); jc1_rumble_take(&g_hidpad_rv[p], m[p]); os_unfair_lock_unlock(&g_hidpad_rv_lock); }
-        if (jc1_vibration_on(&m[p][0]) || jc1_vibration_on(&m[p][1])) d->rumble_off = 3;
+        if (!hidpad_rumbles(d) || d->steps) continue;   // a handshake in progress: its subcommands first
+        int p = hidpad_player(d), active = p >= 0 && p < DM_PLAYERS;
+        if (active && !(taken >> p & 1)) { taken |= 1u << p; os_unfair_lock_lock(&g_hidpad_rv_lock); jc1_rumble_take(&g_hidpad_rv[p], m[p]); os_unfair_lock_unlock(&g_hidpad_rv_lock); }
+        dm_vibration v[2] = {{0}, {0}};
+        if (active) { v[0] = m[p][0]; v[1] = m[p][1]; }
+        if (jc1_vibration_on(&v[0]) || jc1_vibration_on(&v[1])) d->rumble_off = 3;
         else if (d->rumble_off > 0) d->rumble_off--;
         else continue;
-        uint8_t l[4], r[4], out[JC1_REPORT_LEN] = {0}; jc1_rumble_encode(&m[p][0], l); jc1_rumble_encode(&m[p][1], r); jc1_rumble_report(out, d->pro_counter++, l, r);
+        uint8_t l[4], r[4], out[JC1_REPORT_LEN] = {0}; jc1_rumble_encode(&v[0], l); jc1_rumble_encode(&v[1], r); jc1_rumble_report(out, d->pro_counter++, l, r);
         hidpad_write(d, out, sizeof out);   // padded to the output report's 49 bytes, as for a Joy-Con
     }
 }
@@ -295,7 +315,7 @@ static int hidpad_gc_listed(const char *name) { for (GCController *c in GCContro
 // The vendors whose pads GameController supports itself (Xbox, PlayStation, Switch controllers). The name match cannot vouch for them: a DualShock 4's HID product string is
 // "Wireless Controller", and combined Joy-Cons are one GCController for two HID devices, so each would also be read as HID after the wait and take a player of its own
 static int hidpad_gc_native(int vid) { return vid == 0x045e || vid == 0x054c || vid == 0x057e; }
-static int hidpad_twin_able(const hid_pad *d) { return hidpad_is_pro(d) || !hidpad_gc_native(d->vid); }
+static int hidpad_twin_able(const hid_pad *d) { return !d->steam && (hidpad_is_pro(d) || !hidpad_gc_native(d->vid)); }
 // Its reading stops: no callback is left with it
 static void hidpad_stop(hid_pad *d) {
     IOHIDDeviceRegisterInputValueCallback(d->hid, NULL, NULL);
@@ -318,9 +338,10 @@ static int hidpad_open(hid_pad *d) {
     IOHIDAccessType a = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent);
     LOG("[RED] controller '%s' (HID, %04x:%04x): not read: macOS requires Input Monitoring for this device (%s; it may also declare a keyboard or mouse). "
         "Other controllers still work; to use this device, allow this game in System Settings > Privacy & Security > Input Monitoring and start it again "
-        "(if it is already allowed there, remove it with (-), start it and allow it again)",
+        "(if it is already allowed there, remove it with (-), start it and allow it again)%s",
         d->name, d->vid, d->pid,
-        a == kIOHIDAccessTypeGranted ? "on for this game, yet refused" : a == kIOHIDAccessTypeDenied ? "off for this game" : "macOS asks for it now");
+        a == kIOHIDAccessTypeGranted ? "on for this game, yet refused" : a == kIOHIDAccessTypeDenied ? "off for this game" : "macOS asks for it now",
+        pad_steam_is(d->vid, d->pid) ? ". By its cable or its wireless receiver the controller needs no permission" : "");
     return 0;
 }
 // Its reports stamp heard while it may still be counted as one of its model: always for a Pro Controller (its 0x30 says it is there), another model until its first
@@ -329,6 +350,7 @@ static void hidpad_listen(hid_pad *d) {
     if (!hidpad_open(d)) return;
     IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, hidpad_report, d);
 }
+static void hidpad_observe_virtual(hid_pad *d);
 static void hidpad_drop(hid_pad *d) {
     if (d->opened) {
         hidpad_stop(d);
@@ -337,11 +359,15 @@ static void hidpad_drop(hid_pad *d) {
         IOHIDDeviceClose(d->hid, kIOHIDOptionsTypeNone);
         d->opened = 0;
     }
+    if (d->silent_profile) CFRelease(d->silent_profile);
     CFRelease(d->hid); free(d);
 }
 static void hidpad_keep_gc(hid_pad *d) {
     if (d->opened) hidpad_stop(d);
+    if (d->silent_profile) { CFRelease(d->silent_profile); d->silent_profile = NULL; }
+    d->virtual_hid = d->observing = d->check_pending = 0;
     d->twin = d->twin_want = 0; d->proto = d->talks = d->full = d->steps = 0; d->next = g_hidpads_gc; g_hidpads_gc = d; hidpad_listen(d);
+    hidpad_observe_virtual(d);
     hidpad_rumble_sync();
 }
 static void hidpad_use(hid_pad *d) {
@@ -368,6 +394,199 @@ static void hidpad_use(hid_pad *d) {
     else if (d->vid != PAD_HID_DEFAULT_VENDOR && !getenv("DM_HID_MAP"))
         LOG("controller '%s' (HID, %04x:%04x): buttons use 8BitDo's numbering; if they are in the wrong places, DM_HID_LOG=1 logs each button's number for a DM_HID_MAP", d->name, d->vid, d->pid);
 }
+// A virtual HID event and the corresponding GC callback can arrive in either order. Only compare a real button press,
+// with exactly one matching device and one profile. Idle reports, focus loss and duplicate product names prove nothing.
+static GCController *hidpad_unique_profile(hid_pad *d) {
+    for (int pass = 0; pass < 3; pass++)
+        for (hid_pad *o = pass == 0 ? g_hidpads_gc : pass == 1 ? g_hidpads : g_hidpads_waiting; o; o = o->next)
+            if (o != d && !strcmp(o->name, d->name)) return nil;
+    GCController *match = nil;
+    for (GCController *c in GCController.controllers) if (c.extendedGamepad && c.vendorName && !strcmp(c.vendorName.UTF8String, d->name)) {
+        if (match) return nil;
+        match = c;
+    }
+    return match;
+}
+static void hidpad_unobserve(hid_pad *d) {
+    if (!d->observing) return;
+    d->observing = 0;
+    d->check_pending = 0;
+    IOHIDDeviceRegisterInputValueCallback(d->hid, NULL, NULL);
+    // Keep the device open if hidpad_listen is watching its reports for twin counting.
+    if (d->opened && (g_twins_off || !hidpad_twin_able(d) || (!hidpad_is_pro(d) && d->heard))) {
+        IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, NULL, NULL);
+        if (g_hidpad_out) dispatch_sync(g_hidpad_out, ^{});   // drain any queued output reports before closing
+        IOHIDDeviceUnscheduleFromRunLoop(d->hid, CFRunLoopGetMain(), kCFRunLoopCommonModes);
+        IOHIDDeviceClose(d->hid, kIOHIDOptionsTypeNone);
+        d->opened = 0;
+    }
+}
+static void hidpad_observe_virtual(hid_pad *d) {
+    if (!d->virtual_auto || d->observing) return;
+    GCController *c = hidpad_unique_profile(d);
+    if (c && g_virtual_gc_events && [g_virtual_gc_events containsObject:c]) return;
+    if (!hidpad_open(d)) return;
+    d->observing = 1;
+    IOHIDDeviceRegisterInputValueCallback(d->hid, hidpad_value, d);
+}
+static void hidpad_gc_event(GCController *c) {
+    if (!c) return;
+    if (!g_virtual_gc_events) g_virtual_gc_events = [NSHashTable weakObjectsHashTable];
+    if ([g_virtual_gc_events containsObject:c]) return;
+    [g_virtual_gc_events addObject:c];
+    for (hid_pad *d = g_hidpads_gc; d; d = d->next)
+        if (d->observing && hidpad_unique_profile(d) == c) hidpad_unobserve(d);
+}
+static void hidpad_gc_disconnected(GCController *c) {
+    if (c && g_virtual_gc_events) [g_virtual_gc_events removeObject:c];
+}
+static void hidpad_compare_virtual(hid_pad *d) {
+    if (d->check_pending) return;
+    GCController *c = hidpad_unique_profile(d);
+    if (!c) return;
+    if (g_virtual_gc_events && [g_virtual_gc_events containsObject:c]) { hidpad_unobserve(d); return; }
+    if (!hidpad_can_compare(c)) return;
+    d->check_pending = 1;
+    id device = (__bridge id)d->hid;   // retain the device and look it up again after a possible disconnect
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        hid_pad *w = g_hidpads_gc;
+        while (w && w->hid != (__bridge IOHIDDeviceRef)device) w = w->next;
+        if (!w || !w->check_pending) return;
+        w->check_pending = 0;
+        if (hidpad_unique_profile(w) != c || !hidpad_can_compare(c)) return;
+        if (g_virtual_gc_events && [g_virtual_gc_events containsObject:c]) { hidpad_unobserve(w); return; }
+        w->silent_profile = CFBridgingRetain(c);
+        w->observing = 0;
+        w->virtual_hid = 1;
+        LOG("[hid] '%s': button input on virtual HID while GameController was silent; switching readers", w->name);
+        hidpad_models_changed();   // release the GC player slot before HID takes it and publishes the current state
+        hidpad_unlink(&g_hidpads_gc, w->hid);
+        hidpad_use(w);
+    });
+}
+// ---- Valve's first Steam Controller (pad_steam.h) ----
+// Read from its vendor interface (usage page 0xFF00; a wireless receiver has one per controller it pairs; over Bluetooth LE the vendor collection of its one device, whose
+// reports and commands are segments, pad_steam_ble_*) in gamepad mode: the firmware's keys and mouse are off while the
+// game runs and back on at exit (atexit: a quit, ⌘Q or the window closed; not after SIGTERM or a crash, after which it stays a gamepad until it is turned off or plugged in
+// again). A receiver's interface counts as a controller from its connect event (asked for with PAD_STEAM_CMD_WIRELESS_STATE) or its first state report until its
+// disconnect event. Like any raw HID pad it becomes a player at its first button press.
+// Left alone while Steam holds it: Steam (steam_osx) opens every Steam Controller while it runs and drives it itself. A game started in Steam with Steam Input gets it as
+// Steam's virtual pad (GamePad-N, 045e:028e, hidpad_found's virtual path), and Steam lists the controller in SDL_GAMECONTROLLER_IGNORE_DEVICES; in a game started on its
+// own, Steam's desktop configuration turns it into keys and a mouse (by default the joystick types the arrow keys, A Return, B Space: the d-pad, + and a shake here), which
+// reading it here as well would only add to. So the log says to start the game from Steam or quit Steam first. DM_STEAM_PAD=0 leaves the controller alone.
+static int g_steam_pad = 1, g_steam_exit_registered;
+#ifndef HIDPAD_STEAM_HELD
+#define HIDPAD_STEAM_HELD hidpad_steam_held
+#endif
+// Whether Steam holds the device: one of its user clients was opened by steam_osx (IOUserClientCreator "pid N, steam_osx")
+static int hidpad_steam_held(IOHIDDeviceRef hid) {
+    io_iterator_t it; int held = 0;
+    if (IORegistryEntryGetChildIterator(IOHIDDeviceGetService(hid), kIOServicePlane, &it) != KERN_SUCCESS) return 0;
+    for (io_object_t c; !held && (c = IOIteratorNext(it)); IOObjectRelease(c)) {
+        CFTypeRef who = IORegistryEntryCreateCFProperty(c, CFSTR("IOUserClientCreator"), kCFAllocatorDefault, 0); char s[128];
+        if (who && CFGetTypeID(who) == CFStringGetTypeID() && CFStringGetCString(who, s, sizeof s, kCFStringEncodingUTF8)) held = pad_steam_creator(s);
+        if (who) CFRelease(who);
+    }
+    IOObjectRelease(it);
+    return held;
+}
+// A command, in order with the other output on the output queue, tried again for a while (Linux's hid-steam: a receiver's controller can refuse one at first); at once
+// without the queue (the tests) or when now is set (exit). Over USB one feature report, report ID 0; over Bluetooth its segments, feature report 3
+typedef struct { uint8_t b[PAD_STEAM_LEN]; } hidpad_steam_cmd;   // by value into the block
+static int hidpad_steam_gone(IOReturn e) { return e == kIOReturnNotAttached || e == kIOReturnNoDevice || e == MACH_SEND_INVALID_DEST; }
+static IOReturn hidpad_steam_set(IOHIDDeviceRef hid, int ble, const uint8_t *cmd) {
+    if (!ble) return IOHIDDeviceSetReport(hid, kIOHIDReportTypeFeature, 0, cmd, PAD_STEAM_LEN);
+    uint8_t seg[4][PAD_STEAM_BLE_LEN]; int n = pad_steam_ble_cmd(cmd, seg); IOReturn e = kIOReturnSuccess;
+    for (int i = 0; i < n && e == kIOReturnSuccess; i++) e = IOHIDDeviceSetReport(hid, kIOHIDReportTypeFeature, PAD_STEAM_BLE_REPORT, seg[i], PAD_STEAM_BLE_LEN);
+    return e;
+}
+static void hidpad_steam_send(const hid_pad *d, const uint8_t *cmd, int now) {
+    hidpad_steam_cmd c; memcpy(c.b, cmd, sizeof c.b);
+    IOHIDDeviceRef hid = d->hid; int ble = d->pid == PAD_STEAM_PID_BLE;
+    if (now || !g_hidpad_out) { IOReturn e = hidpad_steam_set(hid, ble, c.b); if (e != kIOReturnSuccess) LOG("[RED] Steam Controller: command 0x%02x failed (0x%x)", c.b[0], e); return; }
+    CFRetain(hid);
+    dispatch_async(g_hidpad_out, ^{
+        IOReturn e = kIOReturnError;
+        for (int i = 0; i < 10 && (e = hidpad_steam_set(hid, ble, c.b)) != kIOReturnSuccess && !hidpad_steam_gone(e); i++) usleep(20000);
+        if (e != kIOReturnSuccess && !hidpad_steam_gone(e)) LOG("[RED] Steam Controller: command 0x%02x failed (0x%x)", c.b[0], e);
+        CFRelease(hid);
+    });
+}
+// Lizard mode back for every controller put in gamepad mode here, after the commands still queued (atexit, registered only once a controller enters gamepad mode)
+static void hidpad_steam_exit(void) {
+    void (^restore)(void) = ^{
+        for (hid_pad *d = g_hidpads; d; d = d->next) if (d->steam && d->sc_owned) {
+            uint8_t cmd[PAD_STEAM_LEN];
+            pad_steam_cmd(cmd, PAD_STEAM_CMD_DEFAULT_MAPPINGS); hidpad_steam_send(d, cmd, 1);
+            pad_steam_cmd(cmd, PAD_STEAM_CMD_DEFAULT_SETTINGS); hidpad_steam_send(d, cmd, 1);
+            pad_steam_lizard_settings(cmd); hidpad_steam_send(d, cmd, 1);
+            d->sc_owned = 0;
+        }
+    };
+    if (g_hidpad_out) dispatch_sync(g_hidpad_out, restore); else restore();
+}
+static void hidpad_steam_gamepad(hid_pad *d) {   // its firmware's keys and mouse off
+    if (!g_steam_exit_registered) { g_steam_exit_registered = 1; atexit(hidpad_steam_exit); }
+    uint8_t cmd[PAD_STEAM_LEN];
+    pad_steam_cmd(cmd, PAD_STEAM_CMD_CLEAR_MAPPINGS); hidpad_steam_send(d, cmd, 0);
+    pad_steam_gamepad_settings(cmd); hidpad_steam_send(d, cmd, 0);
+    d->sc_owned = 1;
+}
+// A controller came (moved onto g_hidpads, gamepad mode, then a player at its first press) or went (released, moved off g_hidpads before hidpad_detach, its player freed)
+static void hidpad_steam_live(hid_pad *d, int live) {
+    if (live == d->sc_live) return;
+    d->sc_live = live;
+    if (live) {
+        hidpad_unlink(&g_hidpads_steam_idle, d->hid);
+        d->next = g_hidpads; g_hidpads = d;
+        hidpad_steam_gamepad(d);
+        LOG("controller '%s' (HID, %04x:%04x): read from its own reports, in gamepad mode (its keys and mouse are back when the game quits)", d->name, d->vid, d->pid);
+        hidpad_attach(d);
+        return;
+    }
+    d->sc_owned = 0; d->sc = (pad_steam){0}; d->pro_m = 0; memset(d->pro_s, 0, sizeof d->pro_s);
+    hidpad_read(d);   // nothing stays pressed even when merged beside another controller
+    hidpad_unlink(&g_hidpads, d->hid);
+    d->next = g_hidpads_steam_idle; g_hidpads_steam_idle = d;
+    hidpad_detach(d);
+}
+static void hidpad_steam_report(void *ctx, IOReturn result, void *sender, IOHIDReportType type, uint32_t report_id, uint8_t *r, CFIndex len) {
+    (void)sender; (void)report_id;
+    hid_pad *d = ctx;
+    if (result != kIOReturnSuccess || type != kIOHIDReportTypeInput || len < 1) return;
+    int ble = d->pid == PAD_STEAM_PID_BLE, ev = ble ? 0 : pad_steam_wireless(r, (size_t)len);
+    if (ev) { hidpad_steam_live(d, ev > 0); return; }
+    if (g_hidpad_log && ble && len >= PAD_STEAM_BLE_LEN && r[0] == PAD_STEAM_BLE_REPORT && d->sc_logged < 16 && !(!(r[1] & 7) && (r[2] & 0x0F) == PAD_STEAM_BLE_STATUS)) {
+        char hex[3 * PAD_STEAM_BLE_LEN + 1]; for (int i = 0; i < PAD_STEAM_BLE_LEN; i++) snprintf(hex + 3 * i, 4, " %02x", r[i]);   // DM_HID_LOG: its first segments but the status
+        LOG("[hid] %s: Bluetooth report%s", d->name, hex); d->sc_logged++;
+    }
+    uint32_t was = d->sc.bits;
+    // the battery, once a second; over Bluetooth also a segment of a longer packet, and its mouse and keyboard reports (report IDs 1 and 2) while lizard mode lasts
+    if (!(ble ? pad_steam_ble_state : pad_steam_state)(&d->sc, r, (size_t)len, &d->pro_m, d->pro_s)) return;
+    if (g_hidpad_log && d->sc.bits != was)   // DM_HID_LOG: each change of its button bits (PAD_STEAM_*) and the Switch buttons they press (DM_BTN_*)
+        LOG("[hid] %s: button bits 0x%06x, left pad at (%d, %d): Switch buttons 0x%llx", d->name, d->sc.bits, d->sc.lpad[0], d->sc.lpad[1], (unsigned long long)d->pro_m);
+    if (!d->sc_live) hidpad_steam_live(d, 1);   // a receiver's controller that sends before its connect event arrives
+    hidpad_read(d);
+}
+static void hidpad_steam_found(hid_pad *d) {
+    d->steam = 1; snprintf(d->name, sizeof d->name, "Steam Controller");
+    if (pad_steam_listed(getenv("SDL_GAMECONTROLLER_IGNORE_DEVICES"), d->vid, d->pid)) {
+        LOG("controller '%s' (HID, %04x:%04x): Steam started this game with Steam Input, which sends this controller as Steam's virtual pad (SDL_GAMECONTROLLER_IGNORE_DEVICES): "
+            "read through that pad, not here", d->name, d->vid, d->pid);
+        hidpad_drop(d); return;
+    }
+    if (HIDPAD_STEAM_HELD(d->hid)) {
+        LOG("controller '%s' (HID, %04x:%04x): Steam is running and reads it itself, so it is not read here. Start the game from Steam (Steam Input sends it as Steam's "
+            "virtual pad), or quit Steam before starting the game", d->name, d->vid, d->pid);
+        hidpad_drop(d); return;
+    }
+    if (!hidpad_open(d)) { hidpad_drop(d); return; }   // after the checks above: one left to Steam is not opened, so over Bluetooth it needs no Input Monitoring
+    d->next = g_hidpads_steam_idle; g_hidpads_steam_idle = d;
+    IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, hidpad_steam_report, d);
+    if (d->pid != PAD_STEAM_PID_RECEIVER) { hidpad_steam_live(d, 1); return; }
+    uint8_t cmd[PAD_STEAM_LEN]; pad_steam_cmd(cmd, PAD_STEAM_CMD_WIRELESS_STATE); hidpad_steam_send(d, cmd, 0);   // answered with a connect or disconnect event
+}
+
 // The device's I/O Registry entry: IOHIDManager hands one device over once per matching dictionary it meets (a Pro Controller meets both the GamePad usage
 // and its vendor / product one), each time as a new IOHIDDeviceRef, so a pad is known by its entry, not by its reference
 static uint64_t hidpad_entry(IOHIDDeviceRef hid) { uint64_t id = 0; IORegistryEntryGetRegistryEntryID(IOHIDDeviceGetService(hid), &id); return id; }
@@ -379,17 +598,23 @@ static void hidpad_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
     (void)ctx; (void)sender;
     if (result != kIOReturnSuccess || IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDGCSyntheticDeviceKey)) == kCFBooleanTrue) return;
     uint64_t entry = hidpad_entry(hid);
-    if (hidpad_known(g_hidpads, hid, entry) || hidpad_known(g_hidpads_waiting, hid, entry) || hidpad_known(g_hidpads_gc, hid, entry)) return;
+    if (hidpad_known(g_hidpads, hid, entry) || hidpad_known(g_hidpads_waiting, hid, entry) || hidpad_known(g_hidpads_gc, hid, entry) || hidpad_known(g_hidpads_steam_idle, hid, entry)) return;
     hid_pad *d = calloc(1, sizeof *d); if (!d) { LOG("[RED] HID gamepad: cannot allocate device state"); return; }
     NSString *name = (__bridge NSString *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDProductKey));
     snprintf(d->name, sizeof d->name, "%s", name.UTF8String ?: "HID gamepad");
     d->vid = [(__bridge NSNumber *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDVendorIDKey)) intValue];
     d->pid = [(__bridge NSNumber *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDProductIDKey)) intValue];
+    if (pad_steam_is(d->vid, d->pid)) {   // its vendor interface: hidpad_start matches only that one
+        if (!g_steam_pad) { free(d); return; }
+        d->hid = (IOHIDDeviceRef)CFRetain(hid); hidpad_steam_found(d); return;
+    }
     NSArray *els = CFBridgingRelease(IOHIDDeviceCopyMatchingElements(hid, NULL, kIOHIDOptionsTypeNone));
     uint8_t has[PH_AXES] = {0};
+    int has_other_col = 0;
     for (id o in els) {
         IOHIDElementRef e = (__bridge IOHIDElementRef)o;
-        if (hidpad_skip_collection(hidpad_collection_flags(e))) continue;
+        int col = hidpad_collection_flags(e);
+        if (hidpad_skip_collection(col)) { has_other_col = 1; continue; }
         uint32_t page = IOHIDElementGetUsagePage(e);
         if (!IOHIDElementIsRelative(e)) {
             int a = pad_hid_axis_of(page, IOHIDElementGetUsage(e)); if (a >= 0) has[a] = 1;
@@ -400,9 +625,13 @@ static void hidpad_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
     pad_hid_init(&d->st, getenv("DM_HID_MAP"), layout);
     for (int a = 0; a < PH_AXES; a++) if (has[a]) d->st.has[pad_hid_axis_for(layout, a)] = 1;
     d->hid = (IOHIDDeviceRef)CFRetain(hid);
+    // A virtual HID gamepad can also have an extendedGamepad that connects but delivers no input (e.g. Steam Remote Play).
+    // Observe non-composite virtual pads while GameController owns them so silent profiles fall back to HID automatically
+    // without prompting Input Monitoring for devices that also declare keyboard or mouse collections.
+    NSNumber *virt = (__bridge NSNumber *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDVirtualHIDevice));
+    d->virtual_auto = virt.boolValue && !has_other_col;
     d->gc_hint = [GCController supportsHIDDevice:hid];   // once per device: the call is not cheap
     if (!d->gc_hint) { hidpad_use(d); return; }
-    NSNumber *virt = (__bridge NSNumber *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDVirtualHIDevice));
     if ((!virt.intValue && hidpad_gc_native(d->vid)) || hidpad_gc_listed(d->name)) { hidpad_keep_gc(d); hidpad_models_changed(); return; }   // front_mac.m reads it through its GCController
     d->next = g_hidpads_waiting; g_hidpads_waiting = d;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(HIDPAD_GC_WAIT * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -415,8 +644,9 @@ static void hidpad_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
 }
 static void hidpad_removed(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef hid) {
     (void)ctx; (void)result; (void)sender;
-    hid_pad *d = hidpad_unlink(&g_hidpads, hid); int counted = d && d->twin;
+    hid_pad *d = hidpad_unlink(&g_hidpads, hid); int counted = d && (d->twin || d->virtual_hid);
     if (d) hidpad_detach(d); else d = hidpad_unlink(&g_hidpads_waiting, hid);
+    if (!d) d = hidpad_unlink(&g_hidpads_steam_idle, hid);
     if (!d && (d = hidpad_unlink(&g_hidpads_gc, hid))) counted = 1;
     if (d) { hidpad_drop(d); hidpad_rumble_sync(); }
     if (counted) hidpad_models_changed();   // one pad fewer of its model
@@ -428,9 +658,13 @@ static void hidpad_gc_connected(GCController *c) {
     if (!c.extendedGamepad) return;   // front_mac.m cannot read this controller yet
     const char *name = c.vendorName.UTF8String; if (!name) return;
     for (hid_pad **link = &g_hidpads; *link;) {
-        hid_pad *d = *link; if (!d->gc_hint || d->twin || strcmp(d->name, name)) { link = &d->next; continue; }
+        hid_pad *d = *link;
+        if (d->virtual_hid && d->silent_profile && [GCController.controllers containsObject:(__bridge id)d->silent_profile]) { link = &d->next; continue; }
+        if (!d->gc_hint || d->twin || strcmp(d->name, name)) { link = &d->next; continue; }
         *link = d->next; LOG("controller '%s' (HID) is now a GameController controller: read through it", d->name); hidpad_detach(d); hidpad_keep_gc(d);
     }
+    for (hid_pad *d = g_hidpads_gc; d; d = d->next)
+        if (d->virtual_auto && !strcmp(d->name, name)) hidpad_observe_virtual(d);
 }
 
 // Identical pads (twins), from front_mac.m's pads_changed: hidpad_twins_eval, then hidpad_twins_release before GameController's controllers take their slots (leaving out
@@ -481,8 +715,14 @@ static void hidpad_twins_eval(GCController *gone) {
     }
     if (wait) hidpad_twins_wait();
 }
-// Whether front_mac.m leaves a GameController controller unread, the pads of its model being read here
+// Whether front_mac.m leaves a GameController controller unread, the pads of its model (or its silent virtual peer) being read here
+static int hidpad_virtual_gc(GCController *c) {
+    for (int pass = 0; c && pass < 2; pass++) for (hid_pad *d = pass ? g_hidpads_gc : g_hidpads; d; d = d->next)
+        if (d->virtual_hid && d->silent_profile == (__bridge CFTypeRef)c) return 1;
+    return 0;
+}
 static int hidpad_gc_unread(GCController *c) {
+    if (hidpad_virtual_gc(c)) return 1;
     for (int pass = 0; pass < 2; pass++) for (hid_pad *d = pass ? g_hidpads : g_hidpads_gc; d; d = d->next)
         if (d->twin_want && (!pass || d->twin) && hidpad_gc_is_model(c, d)) return 1;
     return 0;
@@ -525,9 +765,11 @@ static void hidpad_twins_take(GCController *gone) {
         int pro = hidpad_is_pro(d);
         LOG("[hid] '%s' (%04x:%04x) at USB location 0x%lx, %s, registry entry 0x%llx: GameController lists %d of %d pads of this model: read here, from its %s", d->name, d->vid, d->pid, loc,
             hidpad_transport(d), (unsigned long long)hidpad_entry(d->hid), hidpad_gc_count(d, gone), n + 1, pro ? "report 0x30" : "HID elements");
+        d->observing = d->check_pending = 0;
         d->twin = 1; d->next = g_hidpads; g_hidpads = d;
         if (pro) {
             d->pro = (pad_pro){0}; d->pro_m = 0; memset(d->pro_s, 0, sizeof d->pro_s); d->motion = (pro_motion){0}; d->pro_logged = 0;
+            IOHIDDeviceRegisterInputValueCallback(d->hid, NULL, NULL);
             IOHIDDeviceRegisterInputReportCallback(d->hid, d->report, sizeof d->report, hidpad_report, d);
         } else {
             uint8_t has[PH_AXES]; memcpy(has, d->st.has, sizeof has);   // the axes hidpad_found saw
@@ -543,15 +785,22 @@ static void hidpad_start(void) {
     e = getenv("DM_HID_LOG"); g_hidpad_log = e && atoi(e);
     e = getenv("DM_PAD_IDENTICAL"); g_twins_off = e && !atoi(e);
     e = getenv("DM_MOTION"); const char *h = getenv("DM_MOTION_HID"); g_hidpad_motion = !(e && !atoi(e)) && !(h && !atoi(h));   // a twin's gyro is HID motion, as motion_pro_mac.h's
+    e = getenv("DM_STEAM_PAD"); g_steam_pad = !(e && !atoi(e));
     g_hidpad_manager = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDManagerOptionIndependentDevices); if (!g_hidpad_manager) return;
     g_hidpad_out = dispatch_queue_create("dm.hidpad.out", DISPATCH_QUEUE_SERIAL);   // Nintendo's protocol's output reports, in order
     g_hidpad_rumble_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());   // resumed while a pad rumbles (hidpad_rumble_sync)
     dispatch_source_set_timer(g_hidpad_rumble_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)HIDPAD_RUMBLE_TICK_NS), HIDPAD_RUMBLE_TICK_NS, 1000000);
     dispatch_source_set_event_handler(g_hidpad_rumble_timer, ^{ hidpad_rumble_tick(); });
+    // Exclude synthetic duplicates from broad gamepad/joystick discovery: AppleSyntheticGameController's plug-in can stall in IOServiceOpen before hidpad_found runs.
     IOHIDManagerSetDeviceMatchingMultiple(g_hidpad_manager, (__bridge CFArrayRef)@[
-        @{@kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_GamePad)},
-        @{@kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Joystick)},
-        @{@kIOHIDVendorIDKey: @0x057E, @kIOHIDProductIDKey: @0x2009}]);   // the Pro Controller, whatever usage it declares, so that identical ones are counted
+        @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_GamePad)},
+        @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Joystick)},
+        @{@kIOHIDVendorIDKey: @0x057E, @kIOHIDProductIDKey: @0x2009},   // the Pro Controller, whatever usage it declares, so that identical ones are counted
+        // a Steam Controller's vendor interface: over USB not its keyboard and mouse interfaces, which would need Input Monitoring; over Bluetooth LE they are one
+        // device, which does (hidpad_open)
+        @{@kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_WIRED, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE},
+        @{@kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_RECEIVER, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE},
+        @{@kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_BLE, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE}]);
     IOHIDManagerRegisterDeviceMatchingCallback(g_hidpad_manager, hidpad_found, NULL);
     IOHIDManagerRegisterDeviceRemovalCallback(g_hidpad_manager, hidpad_removed, NULL);
     IOHIDManagerScheduleWithRunLoop(g_hidpad_manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);   // independent devices: hidpad_open opens and schedules each device on its own

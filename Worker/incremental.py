@@ -15,9 +15,10 @@ from core import atomic, contained, digest, read
 SCHEMA = 1
 WORKER = Path(__file__).parent
 GENERATED_TABLES = {'shader_map.tsv','shader_facts.tsv','shader_pairs.tsv',
-    'shader_map.tsv.conflicts.tsv','c1_full.tsv','cb_extent.tsv','dmsh_chain.h'}
+    'shader_map.tsv.conflicts.tsv','c1_full.tsv','cb_extent.tsv','dmsh_chain.h','pso_pairs.tsv','geo_pairs.tsv'}
 HOST_KEYS = {'name','ipa','app_category','pad_layout','op_mode','romfs_marker','zip_store',
-    'mem_used','mem_reserve','mem_alias','mem_stack','app_pool','sys_resource','render_cond'}
+    'mem_used','mem_reserve','mem_alias','mem_stack','app_pool','sys_resource','render_cond',
+    'stdalloc_cap','depth_mode'}
 
 
 def hash_value(value):
@@ -38,7 +39,7 @@ def checkpoints(path):
 
 
 def pipeline_version(target='macos'):
-    names=('incremental.py','build.py','core.py','derived.py','dump.py','nup.py')+(('ipa.py',) if target=='ios' else ())
+    names=('incremental.py','build.py','core.py','derived.py','dump.py','nup.py','runtime_payload.py','compressed_assets.py','asset_storage.py')+(('ipa.py',) if target=='ios' else ())
     return hash_value({name:digest(WORKER/name) for name in names})
 
 
@@ -87,7 +88,7 @@ def worker_recipe(kind):
         coordinator[name]=[ast.dump(n) for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in functions]
     entries={
         'unpack':{'build.py':('container_runner',),'dump.py':('extract',),'nup.py':('extract',)},
-        'dlc':{'build.py':('container_runner',),'dump.py':('extract_dlc',),'nup.py':('extract_dlc',)},
+        'dlc':{'build.py':('container_runner',),'dump.py':('extract_dlc',),'nup.py':('extract_registered_dlc',)},
         'profile':{'derived.py':('prepare_profile',)},
         'rewrite':{},
         'capture':{},
@@ -96,8 +97,15 @@ def worker_recipe(kind):
         'shaders':{'build.py':('ShaderProgress',),'derived.py':('validate_tables',)},
         'host':{'build.py':('compile_host',)},
     }
-    return dict(common=common,coordinator=hash_value(coordinator),functions={name:python_recipe(WORKER/name,functions)
+    recipe=dict(common=common,coordinator=hash_value(coordinator),functions={name:python_recipe(WORKER/name,functions)
         for name,functions in entries.get(kind,{}).items()})
+    # This signed, exact-recipe mapping covers the reviewed telemetry-only
+    # update. No game inputs, commands or output formats changed. Any further
+    # producer edit changes the recipe and therefore cannot use this mapping.
+    compatibility=cache_object(WORKER/'telemetry_recipe_compatibility.json').get(f'{sys.version_info.major}.{sys.version_info.minor}',{}).get(kind,{})
+    if recipe==compatibility.get('telemetry') and isinstance(compatibility.get('producer'),dict):
+        return compatibility['producer']
+    return recipe
 
 
 def kind_of(name):
@@ -122,6 +130,7 @@ class Graph:
         self.source=Path(source);self.root=Path(root);self.game=game;self.tools=tools
         self.strategy=strategy;self.target=target;self.profile=None;self.decoder=False
         self.groups={k:{} for k in ('reader','rewrite','shader','host','execution','profile','other')}
+        title_id = game.get('titleId',game['id'])
         for path in sorted(self.source.rglob('*')):
             if not path.is_file(): continue
             rel=path.relative_to(self.source).as_posix();parts=Path(rel).parts
@@ -137,7 +146,7 @@ class Graph:
                 groups=['host','execution']
                 if path.name=='controller_native.h': groups=['host']
                 if path.name=='dmsh_abi.h': groups.append('shader')
-            elif rel.startswith(f'dm/games/{game["id"]}/'): groups=['profile']
+            elif rel.startswith(f'dm/games/{title_id}/'): groups=['profile']
             elif rel.startswith('dm/games/'):
                 groups=['profile'] if len(parts)==3 else []  # shared profile reader/guesser, not other games
             elif rel.startswith('dm/third_party/'): groups=['host','execution','shader']
@@ -148,11 +157,11 @@ class Graph:
             elif rel.startswith('dm/ios/'): groups=[]
             else: groups=['other']
             for group in groups: self.groups[group][rel]=digest(path)
-        profile=self.source/'dm/games'/game['id']
+        profile=self.source/'dm/games'/title_id
         self.registered_rows=self.rows(profile/'game.tsv')
         # game.tsv is projected by stage. Generated shader tables are outputs,
         # never source dependencies of their own producer.
-        self.groups['profile'].pop(f'dm/games/{game["id"]}/game.tsv',None)
+        self.groups['profile'].pop(f'dm/games/{title_id}/game.tsv',None)
         for rel in list(self.groups['profile']):
             if Path(rel).name in ('c1_full.tsv','cb_extent.tsv','dmsh_chain.h'): del self.groups['profile'][rel]
         self.profile_keys={

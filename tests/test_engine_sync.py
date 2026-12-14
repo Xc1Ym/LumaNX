@@ -1,5 +1,6 @@
 """Daily engine synchronization uses committed sources and preserves good data on failure."""
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -9,7 +10,15 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/'Worker'),str(ROOT/'scripts')]
 from bundled_engine import inventory, verify_bundle
 from engine_fixture import make_engine
-from sync_engine import sync, patch_ci_compatibility, patch_sdk_compatibility
+from sync_engine import asset_compression_patches, patch_ci_compatibility, patch_sdk_compatibility, sync
+
+
+COMPRESSION_FILES = (
+    'dm/host/compressed_asset_image.h',
+    'dm/host/hle_fs.c',
+    'dm/host/romfs_image.h',
+    'dm/tools/romfs.py',
+)
 
 
 class EngineSyncTests(unittest.TestCase):
@@ -21,7 +30,15 @@ class EngineSyncTests(unittest.TestCase):
         self.front.write_text('#include "haptics_apple.h"\nK(g.buttonB, DM_BTN_A); K(g.buttonA, DM_BTN_B); K(g.buttonY, DM_BTN_X); K(g.buttonX, DM_BTN_Y);   // by position: right A, bottom B, top X, left Y\n')
         ios=self.source/'dm/ios/Sources/DmGamepad.m';ios.parent.mkdir(parents=True)
         ios.write_text('#include "haptics_apple.h"\nK(g.buttonB, B_A); K(g.buttonA, B_B); K(g.buttonY, B_X); K(g.buttonX, B_Y);   // by position: right A, bottom B, top X, left Y\n')
-        self.git('init','-q');self.commit()
+        self.git('init','-q')
+        # Recover the pre-patch files from the bundled snapshot for the upstream fixture.
+        for name in COMPRESSION_FILES:
+            dest = self.source/name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT/'Engine/nxnative'/name, dest)
+        for args in reversed(asset_compression_patches(self.source)):
+            self.git('apply', '--reverse', *args)
+        self.commit()
 
     def git(self,*args):
         return subprocess.check_output(['git','-C',str(self.source),*args],text=True,stderr=subprocess.STDOUT)
@@ -40,6 +57,24 @@ class EngineSyncTests(unittest.TestCase):
         for name in ('dm/host/front_mac.m','dm/ios/Sources/DmGamepad.m'):
             self.assertIn('luma_face_buttons(g)',(self.target/name).read_text())
         self.assertFalse((self.target/'untracked.keys').exists())
+
+    def test_asset_compression_is_reapplied_to_the_synchronized_tree(self):
+        sync(self.source, self.target)
+        for name in COMPRESSION_FILES:
+            self.assertEqual((self.target/name).read_bytes(), (ROOT/'Engine/nxnative'/name).read_bytes())
+        self.assertFalse((self.source/COMPRESSION_FILES[0]).exists())
+        verify_bundle(self.target)
+
+    def test_asset_compression_drift_preserves_previous_snapshot(self):
+        sync(self.source, self.target)
+        before = inventory(self.target)
+        romfs = self.source/'dm/tools/romfs.py'
+        romfs.write_text(romfs.read_text().replace('def __init__(self, path):', 'def __init__(self, path, extra):'))
+        self.commit()
+        with self.assertRaisesRegex(RuntimeError, 'asset compression interface changed'):
+            sync(self.source, self.target)
+        self.assertEqual(inventory(self.target), before)
+        verify_bundle(self.target)
 
     def test_interface_drift_preserves_previous_snapshot(self):
         sync(self.source,self.target);before=inventory(self.target)
@@ -173,7 +208,7 @@ class EngineSyncTests(unittest.TestCase):
                     input=source,text=True,capture_output=True)
                 self.assertEqual(result.returncode,0,result.stderr)
 
-    def metalfx_source(self, deferred=False, reactive=False, staged=False):
+    def metalfx_source(self, deferred=False, reactive=False, staged=False, suboutput=False):
         base='a.base' if deferred else 'c->base'
         indent='        ' if deferred else '    '
         assignments='\n'.join(f'{indent}    sc.{name} = (NSUInteger){base}[{kind}][{axis}];'
@@ -181,7 +216,8 @@ class EngineSyncTests(unittest.TestCase):
             for axis,name in enumerate([prefix+'X',prefix+'Y']))
         if reactive:
             assignments+=f'\n{indent}    if (bias) {{ sc.reactiveMaskContentOffsetX = (NSUInteger){base}[DLSS_BIAS][0]; sc.reactiveMaskContentOffsetY = (NSUInteger){base}[DLSS_BIAS][1]; }}'
-        assignments+='\n'+'\n'.join(f'{indent}    sc.{name} = (NSUInteger){base}[DLSS_OUTPUT][{axis}];'
+        output='stage_out ? 0 : ' if suboutput else ''
+        assignments+='\n'+'\n'.join(f'{indent}    sc.{name} = {output}(NSUInteger){base}[DLSS_OUTPUT][{axis}];'
             for axis,name in enumerate(['outputOffsetX','outputOffsetY']))
         path=self.source/'dm/gfx/nvn/nvn_mtl.m';path.parent.mkdir(parents=True,exist_ok=True)
         available='if (@available(macOS 27.0, iOS 27.0, *)) {'
@@ -194,6 +230,10 @@ class EngineSyncTests(unittest.TestCase):
                '        else u = sc.reactiveTextureUsage;\n#pragma clang diagnostic pop\n    }\n') if reactive else ''
         if staged:
             usage += usage.replace('MTLTextureUsage u;', 'MTLTextureUsage mask_usage = 0;').replace(' u =', ' mask_usage =')
+        if suboutput:
+            native = ('{\n    int native_subout = 0;\n    if (!g_dlss_no_native_subout) {\n'
+                      f'        {availability} native_subout = 1;\n    }}\n}}\n')
+            usage += '    int g_dlss_no_native_subout = 0, stage_out = 0;\n'+native*2
         if deferred:
             capture='    const struct C a = *c;\n'
             probe='    '+available+'} else '+warning
@@ -209,9 +249,10 @@ class EngineSyncTests(unittest.TestCase):
         self.check_metalfx_compilation(deferred=True,reactive=False)
         self.check_metalfx_compilation(deferred=True,reactive=True)
         self.check_metalfx_compilation(deferred=True,reactive=True,staged=True)
+        self.check_metalfx_compilation(deferred=True,reactive=True,staged=True,suboutput=True)
 
-    def check_metalfx_compilation(self, deferred, reactive, staged=False):
-        path=self.metalfx_source(deferred,reactive,staged);original=path.read_text();patch_sdk_compatibility(self.source)
+    def check_metalfx_compilation(self, deferred, reactive, staged=False, suboutput=False):
+        path=self.metalfx_source(deferred,reactive,staged,suboutput);original=path.read_text();patch_sdk_compatibility(self.source)
         guarded=path.read_text();patch_sdk_compatibility(self.source)
         self.assertEqual(path.read_text(),guarded)
         warning_base='a.base' if staged else 'c->base'
@@ -231,6 +272,10 @@ class EngineSyncTests(unittest.TestCase):
                     command=['xcrun','clang','-target',target,'-x','objective-c','-fblocks','-fsyntax-only','-']
                     result=subprocess.run(command,input=prefix+guarded+'}\n',text=True,capture_output=True)
                     self.assertEqual(result.returncode,0,result.stderr)
+                    if suboutput:
+                        preprocessed = subprocess.run(command[:-2]+['-E', '-P', '-'],
+                                                      input=prefix+guarded+'}\n', text=True, capture_output=True, check=True)
+                        self.assertEqual(preprocessed.stdout.count('native_subout = 1;'), 2 if sdk >= 270000 else 0)
                     if sdk<270000:
                         broken=subprocess.run(command,input=prefix+original+'}\n',text=True,capture_output=True)
                         self.assertNotEqual(broken.returncode,0)
@@ -244,6 +289,50 @@ class EngineSyncTests(unittest.TestCase):
         patch_sdk_compatibility(self.target)
         self.assertEqual(imported.read_text(),before)
         verify_bundle(self.target)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'SDK compilation needs Apple clang')
+    def test_metalfx_output_motion_compiles_on_old_and_new_mac_and_ios_sdks(self):
+        path = self.source/'dm/gfx/nvn/nvn_mtl.m'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        original = '''int motion(id<Descriptor> d, int out_mv, int g_dlss_no_native_out_mv) {
+    int native_out_mv = 0;
+    if (out_mv && !g_dlss_no_native_out_mv) {
+        if (@available(macOS 27.0, iOS 27.0, *)) native_out_mv = 1;
+    }
+    if (@available(macOS 27.0, iOS 27.0, *)) {
+        if (native_out_mv) d.outputResolutionMotionVectorsEnabled = YES;
+    }
+    if (native_out_mv && !make_scaler()) {
+        if (@available(macOS 27.0, iOS 27.0, *)) d.outputResolutionMotionVectorsEnabled = NO;
+        native_out_mv = 0;
+    }
+    return native_out_mv;
+}
+'''
+        path.write_text(original)
+        patch_sdk_compatibility(self.source)
+        patched = path.read_text()
+        patch_sdk_compatibility(self.source)
+        self.assertEqual(path.read_text(), patched)
+
+        for platform, macro in [('macos', '__MAC_OS_X_VERSION_MAX_ALLOWED'), ('ios', '__IPHONE_OS_VERSION_MAX_ALLOWED')]:
+            command = ['xcrun', 'clang', '-target', f'arm64-apple-{platform}26.0',
+                       '-x', 'objective-c', '-Werror=unguarded-availability', '-fsyntax-only', '-']
+            for sdk in (260600, 270000):
+                with self.subTest(platform=platform, sdk=sdk):
+                    property_decl = '@property int outputResolutionMotionVectorsEnabled;\n' if sdk >= 270000 else ''
+                    preamble = (f'#define {macro} {sdk}\n#define YES 1\n#define NO 0\n'
+                                f'int make_scaler(void);\n@protocol Descriptor\n{property_decl}@end\n')
+                    result = subprocess.run(command, input=preamble+patched, text=True, capture_output=True)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    preprocessed = subprocess.run(command[:-2]+['-E', '-P', '-'],
+                                                  input=preamble+patched, text=True, capture_output=True)
+                    self.assertEqual(preprocessed.returncode, 0, preprocessed.stderr)
+                    self.assertEqual('native_out_mv = 1;' in preprocessed.stdout, sdk >= 270000)
+                    if sdk < 270000:
+                        broken = subprocess.run(command, input=preamble+original, text=True, capture_output=True)
+                        self.assertNotEqual(broken.returncode, 0)
+                        self.assertIn('outputResolutionMotionVectorsEnabled', broken.stderr)
 
     def test_metalfx_interface_drift_preserves_previous_snapshot(self):
         for deferred in (False,True):

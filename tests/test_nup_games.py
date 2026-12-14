@@ -6,6 +6,7 @@ import contextlib
 from collections import Counter
 import hashlib
 import io
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -30,7 +31,7 @@ class NupGameTests(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory(prefix="nup-中文's-");self.root=Path(self.tmp.name)
         self.engine=self.root/'engine'
-        for rel in ('scripts/pack_nup.py','dm/tools/romfs_image.py','dm/tools/nacp.py'):
+        for rel in ('scripts/pack_nup.py','dm/tools/romfs_image.py','dm/tools/nacp.py','dm/tools/npdm.py','dm/tools/decomp.py'):
             dest=self.engine/rel;dest.parent.mkdir(parents=True,exist_ok=True);shutil.copy2(ROOT/'Engine/nxnative'/rel,dest)
         folder=self.engine/'dm/games'/TITLE;folder.mkdir(parents=True)
         (folder/'game.tsv').write_text(f'name\tSynthetic Switch 2\npackage\tv{VERSION}\nshader_versions\tv{VERSION}\n'
@@ -57,8 +58,41 @@ class NupGameTests(unittest.TestCase):
     def imported(self): return self.quiet(library.import_games,self.c)
     def game(self): return self.c.catalog()['games'][0]
 
+    def test_package_sizes_are_contents_not_container_and_legacy_catalogue_is_repaired(self):
+        self.imported();game=self.game()
+        expected=[sum(len(data) for folder in self.tree(base).values() for data in folder.values()) for base in (True,False)]
+        self.assertEqual([p['contentSize'] for p in game['packages']],expected+[len(b'synthetic DLC')])
+        self.assertTrue(all(p['contentSizeKind']=='expanded' for p in game['packages']))
+        self.assertLess(game['packages'][0]['storedSize'],expected[0])
+        import storage
+        for p in game['packages']:
+            p.pop('contentSize');p.pop('storedSize');p.pop('contentSizeKind')
+        # Reading old sizes must not decompress payloads or reimport the game.
+        with nup.opened(self.c,self.c.library/game['packages'][0]['path']) as (parser,container):
+            with patch.object(container,'copy',side_effect=AssertionError('payload read')):
+                nup.apply_package_sizes(self.c,parser,container,game['packages'])
+        self.assertEqual([p['contentSize'] for p in game['packages']],expected+[len(b'synthetic DLC')])
+        for p in game['packages']: p.pop('contentSize')
+        storage.package_contents(self.c,game)
+        self.assertEqual([p['contentSize'] for p in game['packages']],expected+[len(b'synthetic DLC')])
+
+    def test_base_record_version_is_normalized_for_package_sizes(self):
+        # Some producers put a nonzero version on the base record; LumaNX
+        # represents all base packages as v0, as does the runtime packer.
+        packages=[(0,int(TITLE,16),65536,self.tree(True),b''),
+                  (1,int(TITLE,16)+0x800,VERSION,self.tree(),self.meta)]
+        write_nup(self.source,packages)
+        self.imported();base=self.game()['packages'][0]
+        self.assertEqual(base['version'],0)
+        self.assertEqual(base['contentSize'],sum(len(data) for folder in self.tree(True).values() for data in folder.values()))
+
     def test_keyless_preflight_import_metadata_single_managed_copy_and_duplicate(self):
-        self.assertEqual(self.quiet(library.scan_import,self.c),dict(requiresKeys=False,containers=1,dumps=0))
+        preview = self.quiet(library.scan_import, self.c)
+        entries = preview.pop('entries')
+        self.assertEqual(preview, dict(requiresKeys=False, containers=1, dumps=0))
+        self.assertEqual([entry['format'] for entry in entries], ['NUP'])
+        self.assertTrue(any(package['type'] == 'base' for package in entries[0]['packages']))
+        self.assertEqual(self.c.catalog()['games'], [])
         with patch.object(self.c,'nx',side_effect=AssertionError('must not decrypt')): self.imported()
         game=self.game();self.assertEqual(game['sourceKind'],'nup');self.assertEqual(game['missing'],[])
         self.assertEqual(game['name'],'Synthetic Name');self.assertEqual(game['display'],'1.2')
@@ -117,6 +151,49 @@ class NupGameTests(unittest.TestCase):
         self.imported();out2=self.root/'fallback'
         self.quiet(nup.extract,self.c,self.c.library/self.game()['packages'][0]['path'],VERSION,out2)
         self.assertIsNotNone(rfs.Image(out2/'RomFS.img').find('removed'))
+
+    def test_captured_nro_is_revalidated_on_each_resume(self):
+        from types import SimpleNamespace
+        patched = self.root / 'patched_v1'
+        folder = self.root / 'nro_v1'
+        folder.mkdir()
+        nro = folder / 'nro0.nro'
+        content = b'captured image'
+        nro.write_bytes(content)
+        sha = hashlib.sha256(content).hexdigest()
+        (folder / 'nro.tsv').write_text(f'nro0\t{sha}\t{len(content)}\tgame.nrr\tcapture\n')
+        upstream = SimpleNamespace(captured_nros=lambda _: folder)
+        self.assertEqual(build.verified_captured_nros(self.c, upstream, patched), folder)
+        nro.write_bytes(b'x' * len(content))
+        with self.assertRaisesRegex(Failure, 'Captured NRO data failed validation'):
+            build.verified_captured_nros(self.c, upstream, patched)
+
+    def test_partial_import_copies_only_selected_extents_and_merges_later_update(self):
+        source = self.source.resolve()
+        base_key = f'base:0:{TITLE}'
+        update_key = f'update:{VERSION}:{int(TITLE, 16) + 0x800:016X}'
+        preview = self.quiet(library.scan_import, self.c)['entries'][0]
+        estimates = {p['type']: p['standaloneBytes'] for p in preview['packages']}
+        self.c.r['nupSelections'] = {str(source): [base_key]}
+        self.imported()
+        base = self.game()['packages'][0]
+        self.assertEqual(base['type'], 'base')
+        self.assertLess(base['size'], source.stat().st_size)
+        self.assertEqual(base['size'], estimates['base'])
+        with nup.opened(self.c, self.c.library / base['path']) as (parser, container):
+            _, _, updates, dlc = parser.scan(container)
+            self.assertEqual((updates, dlc), ({}, {}))
+        self.c.r['nupSelections'] = {str(source): [update_key]}
+        self.imported()
+        base_after, update = self.game()['packages']
+        self.assertEqual(base_after, base)
+        self.assertNotEqual(update['path'], base['path'])
+        self.assertEqual(update['size'], estimates['update'])
+        with nup.opened(self.c, self.c.library / update['path']) as (parser, container):
+            _, original_base, updates, dlc = parser.scan(container)
+            self.assertIsNone(original_base)
+            self.assertEqual((list(updates), dlc), ([VERSION], {}))
+        self.pipeline(expect_dlc=False)
 
     def test_ios_blocked_before_engine_and_source_mixing_rejected(self):
         self.imported()
@@ -196,6 +273,15 @@ class NupGameTests(unittest.TestCase):
             self.assertFalse(list((self.c.library/'sources').rglob('*.nup')))
             self.assertFalse(list(cover.parent.glob('.cover-*')))
 
+    def test_directory_romfs_marker_is_accepted_by_preview_and_import(self):
+        profile=self.engine/'dm/games'/TITLE/'game.tsv'
+        profile.write_text(profile.read_text().replace('romfs_marker\tdir/marker', 'romfs_marker\tdir'))
+        preview=self.quiet(library.scan_import,self.c)['entries'][0]
+        self.assertNotIn('error',preview)
+        self.assertEqual(preview['requirements'],[])
+        self.imported()
+        self.assertEqual(self.game()['missing'],[])
+
     def test_marker_intermediate_file_has_resource_error(self):
         tree=self.tree();tree['romfs']={'dir':b'file instead of directory'}
         write_nup(self.source,[(1,int(TITLE,16),VERSION,tree,b'')],update_flags=1)
@@ -238,8 +324,54 @@ class NupGameTests(unittest.TestCase):
     def test_full_pipeline_cache_install_image_validation_launch_and_tamper(self):
         self.imported();self.pipeline()
 
-    def pipeline(self):
-        game=self.game();work=self.c.library/'cache'/TITLE/'fixture';work.mkdir(parents=True)
+    def test_independent_import_keeps_original_runtime_sources_and_saves_isolated(self):
+        self.imported()
+        original = self.game()
+        current = self.c.library/'games'/TITLE/'current'
+        current.mkdir(parents=True)
+        (current/'manifest.json').write_text('original runtime')
+        saves = self.c.library/'saves'
+        (saves/TITLE).mkdir()
+        (saves/TITLE/'player.dat').write_bytes(b'original save')
+        preview = self.quiet(library.scan_import,self.c)['entries'][0]
+        self.assertTrue(preview['allowsIndependentInstall'])
+        self.assertTrue(preview['canCopySave'])
+
+        self.c.r['independentNups'] = {str(self.source.resolve()):True}
+        result = self.imported()['imports'][0]
+        copy_id = result['id']
+        game = next(g for g in self.c.catalog()['games'] if g['id']==copy_id)
+        self.assertNotEqual(copy_id,TITLE)
+        self.assertEqual(game['titleId'],TITLE)
+        self.assertEqual(self.game(),original)
+        self.assertEqual((current/'manifest.json').read_text(),'original runtime')
+        self.assertTrue(all(p['baseId']==TITLE and Path(p['path']).parent.name==copy_id for p in game['packages']))
+        self.assertEqual(library.preparation_strategy(game,{},True),dict(mode='derived',version=f'v{VERSION}',versions=[f'v{VERSION}']))
+        self.assertFalse(library.requirements(game,profiles(self.engine)[TITLE],True))
+        self.assertEqual((saves/copy_id/'player.dat').read_bytes(),b'original save')
+
+        (saves/copy_id/'player.dat').write_bytes(b'copy save')
+        self.assertTrue(self.imported()['imports'][0]['duplicate'])
+        self.assertEqual((saves/TITLE/'player.dat').read_bytes(),b'original save')
+        self.assertEqual((saves/copy_id/'player.dat').read_bytes(),b'copy save')
+
+        self.c.r['gameId'] = copy_id
+        self.pipeline(game=game)
+        self.assertEqual((current/'manifest.json').read_text(),'original runtime')
+
+    def test_independent_base_uses_v0_without_merging_the_registered_update(self):
+        self.imported()
+        self.write(update=False)
+        self.c.r['independentNups'] = {str(self.source.resolve()):False}
+        result = self.imported()['imports'][0]
+        game = next(g for g in self.c.catalog()['games'] if g['id']==result['id'])
+        self.assertEqual({p['version'] for p in game['packages'] if p['type']!='dlc'},{0})
+        self.assertEqual(library.preparation_strategy(game,{},True),dict(mode='derived',version='v0',versions=['v0']))
+        self.assertFalse((self.c.library/'saves'/game['id']).exists())
+        self.assertIn(VERSION,{p['version'] for p in self.game()['packages']})
+
+    def pipeline(self, expect_dlc=True, game=None):
+        game=game or self.game();work=self.c.library/'cache'/game['id']/'fixture';work.mkdir(parents=True)
         gp=SimpleNamespace(id=TITLE,get=lambda k,d=None:{'package':f'v{VERSION}','graphics':'vulkan','romfs_marker':'dir/marker'}.get(k,d),
             words=lambda k,d=None:['main','sdk'] if k=='modules' else [d],builds=lambda:{f'v{VERSION}':{'display':'1.2'}},
             table=lambda n:self.engine/'dm/games'/TITLE/n)
@@ -263,8 +395,18 @@ class NupGameTests(unittest.TestCase):
              patch.object(self.c,'nx',side_effect=AssertionError('must not decrypt')),patch.object(self.c,'run',side_effect=run),\
              patch('build.compile_host',side_effect=host),patch('toolchain.require_launch_environment'):
             result=build.build(self.c);runtime=Path(result['path']);build.validate_runtime(runtime,gp)
-            self.assertTrue((runtime/'romfs.img').is_file());self.assertTrue((runtime/'aoc/1.img').is_file())
+            manifest = json.loads((runtime / 'manifest.json').read_text())
+            self.assertEqual(manifest['internalVersion'], gp.get('package'))
+            self.assertEqual(manifest['gameId'],game['id'])
+            self.assertEqual(manifest.get('titleId',manifest['gameId']),TITLE)
+            self.assertTrue(runtime.is_relative_to(self.c.library/'games'/game['id']))
+            chosen = next(p for p in game['packages'] if f"v{p['version']}" == gp.get('package'))
+            if chosen['display'] == '1.2':
+                self.assertEqual(manifest['retailVersion'], '1.2')
+            self.assertTrue((runtime/'romfs.img').is_file());self.assertEqual((runtime/'aoc/1.img').is_file(), expect_dlc)
             build.launch(self.c);self.assertTrue(runs[-1][1]['DM_ROMFS'].endswith('romfs.img'))
+            self.assertEqual(runs[-1][1]['DM_GAME'],TITLE)
+            self.assertEqual(runs[-1][1]['DM_SAVE'],str(self.c.library/'saves'/game['id']))
             build.build(self.c);self.assertEqual(len(rewrites),1)
             managed=self.c.library/game['packages'][0]['path'];managed.write_bytes(b'changed')
             with self.assertRaisesRegex(Failure,'发生改变'): build.build(self.c)

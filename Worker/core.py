@@ -74,6 +74,16 @@ def clone_tree(src, dst, tick=None):
         clone(p, dst / p.relative_to(src),(lambda n,t:tick(done+n,total)) if tick else None); done += p.stat().st_size
         if tick: tick(done, total)
 
+def is_appledouble(path):
+    """Identify macOS metadata attached to a neighboring file or directory."""
+    if not path.name.startswith('._') or path.name[2:] in ('', '.', '..') or path.is_symlink():
+        return False
+    companion = path.with_name(path.name[2:])
+    if companion.is_symlink() or not companion.exists():
+        return False
+    with path.open('rb') as stream:
+        return stream.read(8) == b'\x00\x05\x16\x07\x00\x02\x00\x00'
+
 def contained(root, child):
     root, child = Path(root).resolve(), Path(child).resolve()
     if root == child or root not in child.parents: raise Failure('操作路径不属于托管游戏库。')
@@ -84,15 +94,19 @@ class Context:
         self.r = request; self.task = request.get('taskId', uuid.uuid4().hex); self.stage = ''; self.number = 0; self.count = 0
         self.t0 = time.monotonic(); self.stage_t = self.t0; self.last = 0; self.cancelled = False; self.children = set(); self.guard = threading.RLock()
         self.last_log = None
+        self.last_output_at = None
         self.private = Path(request['privateRoot']).expanduser().resolve(); self.private.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(self.private, 0o700)
         self.jobpath = self.private / 'jobs' / (self.task + '.json')
         self.job = read(self.jobpath, {}) | {'schema': 1, 'id': self.task, 'operation': request['operation'], 'gameId': request.get('gameId'), 'state': 'running', 'started': time.time()}
-        for field in ('backupId','releaseId','libraryId'):
+        for field in ('backupId','releaseId','libraryId','archiveRoot','includeManagedSources'):
             if field in request: self.job[field]=request[field]
         if request['operation'] == 'exportIPA': self.job['outputPath'] = request.get('outputPath')
         if request['operation'] == 'convertFiles': self.job['conversion'] = request.get('conversion')
-        if request['operation'] == 'import': self.job['importPaths'] = request.get('paths')
+        if request['operation'] == 'import':
+            self.job['importPaths'] = request.get('paths')
+            self.job['nupSelections'] = request.get('nupSelections')
+            self.job['independentNups'] = request.get('independentNups')
         for field in ('ended','message','done','total','elapsed','diagnostics'): self.job.pop(field,None)
         atomic(self.jobpath, self.job)
         self.resource = Path(request.get('resources', Path(__file__).resolve().parents[1])).resolve()
@@ -115,6 +129,7 @@ class Context:
             event = {'schema': 1, 'taskId': self.task, 'operation':self.r['operation'],'gameId':self.r.get('gameId'),'started':self.job['started'],'type': kind, 'stage': self.stage, 'stageIndex': self.number, 'stageCount': self.count, 'message': message, 'elapsed': time.monotonic()-self.stage_t}
             if done is not None: event['done'] = done
             if total and total > 0: event['total'] = total
+            if kind == 'heartbeat' and self.last_output_at is not None: event['outputAt'] = self.last_output_at
             event.update(kw)
             if getattr(self,'milestones',None):
                 event['milestone']=self.milestone
@@ -132,9 +147,9 @@ class Context:
             if count is not None: self.count = count
         self.job.update(stage=name, stageIndex=self.number, stageCount=self.count); atomic(self.jobpath, self.job)
         self.emit('stage', name)
-    def check(self):
+    def check(self, *, check_library=True):
         if self.cancelled: raise Cancelled()
-        if self.r.get('libraryId') and read(self.library / '.nsmac-library.json', {}).get('id') != self.r['libraryId']:
+        if check_library and self.r.get('libraryId') and read(self.library / '.nsmac-library.json', {}).get('id') != self.r['libraryId']:
             raise Failure('游戏库磁盘已断开或位置发生变化，请重新连接后重试。')
     def progress(self, done, total): self.check(); self.emit(done=done, total=total, unit='B')
     def report(self, diagnostic):
@@ -198,7 +213,7 @@ class Context:
             self.children.add(p)
             try:
                 for line in p.stdout:
-                    f.write(line); f.flush(); self.check()
+                    f.write(line); f.flush(); self.last_output_at=time.time(); self.check()
                     output.feed(line)
                     if line.startswith('NSMAC_PROGRESS '):
                         v = json.loads(line[15:]); self.emit(done=v['done'], total=v['total'], unit=v.get('unit',''))

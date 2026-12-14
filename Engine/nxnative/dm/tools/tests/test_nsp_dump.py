@@ -76,6 +76,25 @@ class Scan(Base):
         d = self.dump.parent / 'alone'; version(d / 'base')
         self.assertEqual(pack_dump.scan(d), (TID, {}, {}))
 
+    def test_whole_switch_2_update_uses_its_program_and_the_base_dlc(self):
+        d = self.dump.parent / 'edition'
+        owner = TID - (3 << 56)
+        update = d / f'updates/{VER}'
+        version(d / 'base', tid=owner)
+        version(update, tid=TID)
+        dlc = owner + 0x1001
+        content = d / f'dlc/{dlc:016x}/romfs'
+        content.mkdir(parents=True)
+        pid, family = nsp.scan_dump(d)
+        self.assertEqual(pid, TID)
+        self.assertEqual(nsp.nsp_versions(family), {f'v{VER}': update})
+        self.assertEqual(family['aoc_base'], owner + 0x1000)
+        self.assertEqual(family['dlc'], [(dlc, None, content)])
+        pid, family = nsp.scan_dump(d, package='v0')
+        self.assertEqual((pid, nsp.nsp_versions(family)), (owner, {'v0': None}))
+        (update / 'exefs/main.npdm').write_bytes(npdm(TID + 0x2000))
+        with self.assertRaisesRegex(nsp.BuildError, 'the base is'): nsp.scan_dump(d)
+
     def test_update_romfs_alone(self):   # the update's RomFS is whole, so a dump may leave the base's out; only packing the base itself then fails
         d = self.dump.parent / 'slim'; version(d / 'base'); version(d / f'updates/{VER}', main=b'new code', marker='new')
         shutil.rmtree(d / 'base/romfs')
@@ -493,7 +512,7 @@ class Main(Base):
             def fake_kept(app_path, work):
                 kept_calls.append(app_path)
                 out = work / 'kept-icon.png'; out.write_bytes(b'kept-png'); return out
-            def fake_say_game(app, name, version, bundle_id, out, icon):
+            def fake_say_game(app, name, version, bundle_id, out, icon, build=None):
                 game_events.append((out, icon))
             src_stub = {'graphics': ('vulkan', 'Vulkan'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''),
                         'gl_capture': (False, ''), 'gl_fixed': (False, ''), 'ue_decode': (False, ''),
@@ -538,6 +557,74 @@ class Main(Base):
         events, said, kept_calls = run_to_say_game(in_programs=True)
         self.assertEqual(kept_calls, [])
         self.assertEqual(events, [])
+
+    def test_mac_app_last_build_omits_generated_kept_icon_but_keeps_user_fallback(self):
+        out_app = self.dump.parent / 'Game.app'
+        (out_app / 'Contents/MacOS').mkdir(parents=True)
+        (out_app / 'Contents/MacOS/dmhost').write_bytes(b'host')
+        (out_app / 'Contents/Resources').mkdir(parents=True)
+        (out_app / 'Contents/Info.plist').write_bytes(plistlib.dumps({'CFBundleIconFile': 'AppIcon'}))
+        (out_app / 'Contents/Resources/AppIcon.icns').write_bytes(b'old-icns')
+        named_kept = self.dump.parent / 'kept-icon.png'; named_kept.write_bytes(b'spare')
+
+        def run_to_save(*opts):
+            args = nsp.parse_args([str(self.dump), '--platform', 'mac-app', '-o', str(out_app), *opts])
+            saved = []
+            def fake_extract(ex, ver, src, app, total=None):
+                d = ex / ver; (d / 'ExeFS').mkdir(parents=True, exist_ok=True); (d / 'RomFS').mkdir(exist_ok=True)
+                (d / 'icon.jpg').unlink(missing_ok=True)
+                return d
+            def fake_kept(app_path, work):
+                out = work / 'kept-icon.png'; out.write_bytes(b'kept-png'); return out
+            def fake_save_last_build(*a, **kw):
+                saved.append(kw)
+            src_stub = {'graphics': ('vulkan', 'Vulkan'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''),
+                        'gl_capture': (False, ''), 'gl_fixed': (False, ''), 'ue_decode': (False, ''),
+                        'oodle_packs': (False, ''), 'ue_legacy': (False, '')}
+            patches = [
+                mock.patch.object(nsp, 'find_repo', return_value=REPO),
+                mock.patch.object(nsp, 'WORK_DIR', ''),
+                mock.patch.object(nsp, 'PROD_KEYS', ''),
+                mock.patch.object(nsp, 'ICON', ''),
+                mock.patch.object(nsp, 'FALLBACK_ICON', ''),
+                mock.patch.object(nsp, 'apple_silicon', return_value=True),
+                mock.patch.object(nsp, 'check_native_python'),
+                mock.patch.object(nsp, 'check_prereqs'),
+                mock.patch.object(nsp, 'extract_dump', side_effect=fake_extract),
+                mock.patch.object(nsp, 'check_formats'),
+                mock.patch.object(nsp, 'check_versions_aarch64'),
+                mock.patch.object(nsp, 'build_mismatch', return_value=[]),
+                mock.patch.object(nsp, 'build_sources', return_value=src_stub),
+                mock.patch.object(nsp, 'extract_aoc', return_value=None),
+                mock.patch.object(nsp, 'kept_icon', side_effect=fake_kept),
+                mock.patch.object(nsp, 'say_game'),
+                mock.patch.object(nsp, 'say'),
+                mock.patch.object(nsp, 'rewrite', side_effect=lambda *a, **kw: a[6]),
+                mock.patch.object(nsp, 'chain_header'),
+                mock.patch.object(nsp, 'capture_nro', side_effect=lambda *a, **kw: a[7]),
+                mock.patch.object(nsp, 'build_vk_shaders', return_value=self.dump.parent / 'vk'),
+                mock.patch.object(nsp, 'uses_jit', return_value=False),
+                mock.patch.object(nsp, 'build_env_file', return_value=None),
+                mock.patch.object(nsp, 'packed_romfs', return_value=self.dump / 'base/romfs'),
+                mock.patch.object(nsp, 'other_programs', return_value={}),
+                mock.patch.object(nsp, 'mac_host', return_value=(out_app / 'Contents/MacOS/dmhost', self.dump.parent / 'font')),
+                mock.patch.object(nsp, 'mac_app'),
+                mock.patch.object(nsp, 'report_profile_status'),
+                mock.patch.object(nsp, 'save_last_build', side_effect=fake_save_last_build),
+                mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked')),
+            ]
+            with nsp.contextlib.ExitStack() as stack:
+                for p in patches:
+                    stack.enter_context(p)
+                nsp.main(args)
+            return saved[0]
+
+        # Generated kept-icon.png inside the disposable work folder is never persisted as fallbackIconPath
+        kw_auto = run_to_save()
+        self.assertIsNone(kw_auto['fallback_icon_path'])
+        # User-supplied --fallback-icon (even if named kept-icon.png) IS persisted
+        kw_user = run_to_save('--fallback-icon', str(named_kept))
+        self.assertEqual(kw_user['fallback_icon_path'], named_kept.resolve())
 
     def test_packed_update_control_name_beats_base(self):
         out_app = self.dump.parent / 'Game.app'
@@ -677,6 +764,132 @@ class Survey(Base):
         self.assertIn('- DLC: `romfs` (0 KB, licence only, no content)', text)
         self.assertIn('- DLC: `romfs` (2048 KB)', text)
         self.assertNotIn('- DLC: `romfs` (2048 KB, licence only', text)
+
+
+S1, S2 = 0x0100F00000010000, 0x0400F00000010001   # a Switch 2 Edition: program 0 (Switch 1) and program 1 (Switch 2)
+
+
+class KaiDump(unittest.TestCase):
+    """A KaiDump of a Nintendo Switch 2 Edition: game_switch1/ is program 0 with the whole RomFS, game_switch2/ the Switch 2 program."""
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(); self.addCleanup(td.cleanup)
+        self.dump = Path(td.name).resolve() / 'dump'
+        version(self.dump / 'game_switch1', tid=S1, main=b's1 code', marker='s1')
+        version(self.dump / 'game_switch2', tid=S2, main=b's2 code', marker='s2')
+        (self.dump / 'game_switch1/romfs/dir/shared').write_text('s1')
+        (self.dump / 'game_switch2/romfs/dir/shared').write_text('s2')
+        (self.dump / 'game_switch1/control.nacp').write_bytes(make_nacp('Test Game S1', '1.0.0'))
+        (self.dump / 'game_switch2/control.nacp').write_bytes(make_nacp('Test Game S2', '2.3.0'))
+        (self.dump / 'game_switch2/icon_AmericanEnglish.dat').write_bytes(b'\xff\xd8s2 icon')
+        for f in self.dump.glob('game_switch*/exefs/main.npdm'):   # 64-bit programs
+            d = bytearray(f.read_bytes()); d[0x0C] |= 1; f.write_bytes(bytes(d))
+
+    @staticmethod
+    def jamboree_profiles(tid):
+        keys = {f'{S1:016X}': {'programs': f'1={S2:016X}'}, f'{S2:016X}': {'program_of': f'{S1:016X}'}}
+        if tid not in keys: raise SystemExit(f'no profile {tid}')
+        return mock.Mock(get=lambda k, d='': keys[tid].get(k, d))
+
+    def test_programs_base_and_corrupt_npdm_safety(self):
+        self.assertEqual(pack_dump.programs(self.dump), {0: self.dump / 'game_switch1', 1: self.dump / 'game_switch2'})
+        self.assertEqual(pack_dump.base_of(self.dump), self.dump / 'game_switch1')
+        self.assertEqual(pack_dump.scan(self.dump)[0], S1)
+        self.assertTrue(nsp.dump_folder(self.dump))
+        self.assertEqual(pack_dump.programs(self.dump / 'game_switch1'), {})
+        self.assertEqual(pack_dump.programs(self.dump / 'game_switch2'), {})
+        # A corrupt or colliding main.npdm must not raise inside is_dump() / dump_folder().
+        bad = self.dump.parent / 'bad_kaidump'
+        version(bad / 'game_switch1', tid=S1, main=b's1', marker='s1')
+        version(bad / 'game_switch2', tid=S2, main=b's2', marker='s2')
+        (bad / 'game_switch2/exefs/main.npdm').write_bytes(b'corrupt')
+        self.assertEqual(pack_dump.programs(bad), {})
+        self.assertFalse(nsp.dump_folder(bad))
+
+    def test_switch_2_program_layered_directly_without_temp_tree(self):
+        src = self.dump / 'game_switch2'
+        under = self.dump / 'game_switch1/romfs'
+        out = self.dump / 'out'
+        pack_dump.pack_version(src, S2, out, say=lambda s: None, under=under)
+        names = romfs_image.read_index(out / 'RomFS.img')
+        self.assertTrue({'dir/s1', 'dir/s2', 'dir/shared'} <= set(names))
+        self.assertFalse((out / 'romfs.layered').exists())   # packed directly from both trees; no hard-link or copy tree on disk
+        self.assertEqual((out / 'icon.jpg').read_bytes(), b'\xff\xd8s2 icon')   # KaiDump keeps icon_<Language>.dat beside control.nacp
+        # Check own wins over under on dir/shared inside the packed RomFS.img.
+        _, off, sz = names['dir/shared']
+        with open(out / 'RomFS.img', 'rb') as f:
+            f.seek(off); self.assertEqual(f.read(sz), b's2')
+        # Unchanged inputs reuse the image (mtime unchanged).
+        before = (out / 'RomFS.img').stat().st_mtime_ns
+        pack_dump.pack_version(src, S2, out, say=lambda s: None, under=under)
+        self.assertEqual((out / 'RomFS.img').stat().st_mtime_ns, before)
+        # Deleting a file from under triggers a repack without it.
+        (under / 'dir/s1').unlink()
+        pack_dump.pack_version(src, S2, out, say=lambda s: None, under=under)
+        self.assertNotIn('dir/s1', romfs_image.read_index(out / 'RomFS.img'))
+
+    def test_conorig_switch_2_program_keeps_program_0_separate(self):
+        # Without program_of (e.g. Wonder / BotW), scan_dump defaults to program 1 and keeps game_switch1/romfs in romfs_programs/0.img rather than flattening it.
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=SystemExit('no profile')):
+            app, fam = nsp.scan_dump(self.dump)
+        self.assertEqual((app, fam['base']), (S2, self.dump / 'game_switch2'))
+        self.assertIsNone(fam.get('under'))
+        self.assertEqual(fam.get('sibling_romfs'), {0: self.dump / 'game_switch1/romfs'})
+        out = self.dump / 'out_conorig'
+        pack_dump.pack_version(fam['base'], app, out, say=lambda s: None, under=fam.get('under'), siblings=fam.get('sibling_romfs'))
+        own_names = romfs_image.read_index(out / 'RomFS.img')
+        sib_names = romfs_image.read_index(out / 'romfs_programs/0.img')
+        self.assertIn('dir/s2', own_names); self.assertNotIn('dir/s1', own_names)
+        self.assertIn('dir/s1', sib_names); self.assertNotIn('dir/s2', sib_names)
+
+    def test_scan_dump_matches_scan_nup_selection_and_checks_title_id(self):
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles):
+            app, fam = nsp.scan_dump(self.dump)
+            self.assertEqual((app, fam['base']), (S1, self.dump / 'game_switch1'))
+            self.assertIsNone(fam.get('under'))
+            app, fam = nsp.scan_dump(self.dump, want=S2)
+            self.assertEqual((app, fam['base'], fam.get('under')), (S2, self.dump / 'game_switch2', self.dump / 'game_switch1/romfs'))
+            app, fam = nsp.scan_dump(self.dump, program=1, packed_with=S1)
+            self.assertEqual((app, fam['base'], fam['updates'], fam.get('under')), (S2, self.dump / 'game_switch2', [], self.dump / 'game_switch1/romfs'))
+            ed = nsp.edition_control(self.dump / 'work', S1, {'dump': True}, self.dump)
+            self.assertEqual((nsp.nacp.name(ed / 'control.nacp'), (ed / 'icon.jpg').read_bytes()), ('Test Game S2', b'\xff\xd8s2 icon'))
+            with self.assertRaises(nsp.BuildError): nsp.scan_dump(self.dump, want=0x0100F00000090000, program=1)
+            with self.assertRaises(nsp.BuildError): nsp.scan_dump(self.dump, program=2)
+            with self.assertRaises(nsp.BuildError): nsp.scan_dump(self.dump, package='v65536')
+
+    def test_survey_dump_layered_and_sibling(self):
+        out_l = self.dump / 'survey_layered'
+        nsp.survey_dump(self.dump / 'game_switch2', out_l, under=self.dump / 'game_switch1/romfs')
+        rows_l = (out_l / 'romfs_manifest.tsv').read_text().splitlines()[1:]
+        self.assertTrue(any(r.startswith('/dir/s1\t') and '\tprogram:0' not in r for r in rows_l))
+        self.assertTrue(any(r.startswith('/dir/s2\t') for r in rows_l))
+        out_s = self.dump / 'survey_sibling'
+        nsp.survey_dump(self.dump / 'game_switch2', out_s, siblings={0: self.dump / 'game_switch1/romfs'})
+        rows_s = (out_s / 'romfs_manifest.tsv').read_text().splitlines()[1:]
+        self.assertTrue(any(r.startswith('/dir/s1\t') and r.endswith('\tprogram:0') for r in rows_s))
+
+    def run_main(self, dump, *opts):   # → the title ID the run reaches the survey with (no profile for the synthetic title), or what stopped it first
+        args = nsp.parse_args([str(dump), *opts])
+        seen = {}
+        def stop(src, app, *a, **k): seen['app'] = app; raise Stop()
+        with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''), \
+             mock.patch.object(nsp, 'PROGRAM_INDEX', 0), mock.patch.object(nsp, 'TITLE_ID', ''), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
+             mock.patch.object(nsp, 'survey', side_effect=stop), mock.patch.object(nsp, 'say'), \
+             mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked for something')), mock.patch.object(nsp, 'package_reader', side_effect=AssertionError('read a package')):
+            try: nsp.main(args)
+            except Stop: return seen['app']
+            except (SystemExit, nsp.BuildError) as e: return e
+        return None
+
+    def test_aoc_dir_and_program_in_main(self):
+        aoc = self.dump.parent / 'aoc'; aoc.mkdir()
+        self.assertEqual(self.run_main(self.dump, '--aoc-dir', str(aoc)), S2)   # unregistered Switch 2 Edition defaults to Switch 2 program (matching NUP)
+        self.assertEqual(self.run_main(self.dump, '--aoc-dir', str(aoc), '--program', '0'), S1)
+        self.assertEqual(self.run_main(self.dump, '--aoc-dir', str(aoc), '--program', '1'), S2)
+        with mock.patch.object(nsp.gamemod, 'load', side_effect=self.jamboree_profiles), mock.patch.object(nsp.gamemod, 'by_title', return_value=None):
+            self.assertEqual(self.run_main(self.dump, '--aoc-dir', str(aoc)), S1)   # with program_of, starts in program 0
+        (self.dump / 'dlc/0100f00000011001/0/romfs').mkdir(parents=True)
+        (self.dump / 'dlc/0100f00000011001/0/romfs/f').write_text('dlc')
+        self.assertIsInstance(self.run_main(self.dump, '--aoc-dir', str(aoc)), nsp.BuildError)   # its own DLC and --aoc-dir together: refused cleanly as BuildError
 
 
 if __name__ == '__main__':

@@ -8,6 +8,7 @@ void dm_thread_service_connect(void) {}   // threads started so far have nothing
 #include <sys/wait.h>
 #include <unistd.h>
 void mtl_present_screen(uint32_t w, uint32_t h) { (void)w; (void)h; }   // loader.c: a screen taller than 16:9; no renderer here
+int dm_guest_file_map_bss(const char *name, void *base, size_t len) { (void)name; (void)base; (void)len; return 0; }
 // 40 fps (loader.c, compiled here): only a stub that takes ticks of 1/120 s (the FRAME_STEP_120 capability in its fixups table) gets it; the loader writes the step's unit (+0x38)
 // for it, 120, at every start, and 0 for every other stub. Elsewhere DM_FPS_TARGET=40 holds 30
 static float page_target(const uint8_t *page) { float t; memcpy(&t, page, 4); return t; }
@@ -30,6 +31,24 @@ static void fps_40(void) {
     m.fstep_t120 = 0; install_fps_state(&m); setenv("DM_FPS_TARGET", "60", 1); dm_fps_state_apply(); assert(page_unit(page) == 0);   // back to a stub in vsyncs: 0 again
     unsetenv("DM_FPS_TARGET"); dm_fps_state = NULL; g_fps_mod = NULL; g_fstep_t120 = 0;
     puts("40 fps only for a stub in ticks of 1/120 s (FRAME_STEP_120), the step's unit in the state page: OK");
+}
+
+static void fps_variable(void) {
+    _Alignas(8) uint8_t page[FSTEP_VARIABLE_SIZE] = {0};
+    module_t m = {.base = page, .size = sizeof page, .fstep_variable = 1};
+    strcpy(m.name, "main");
+    install_fps_state(&m);
+    setenv("DM_FPS_TARGET", "60", 1); unsetenv("DM_VARIABLE_STEP"); dm_fps_state_apply();
+    assert(!dm_fps_variable && page_target(page) == 60);
+    memset(page + FSTEP_RATIO_OFF, 0xff, sizeof page - FSTEP_RATIO_OFF);
+    setenv("DM_VARIABLE_STEP", "1", 1); dm_fps_state_apply();
+    assert(dm_fps_variable && !page_target(page + FSTEP_RATIO_OFF) && !page_target(page + FSTEP_LATCHED_OFF));
+    assert(!page[FSTEP_VARIABLE_SIZE - 1]);
+    setenv("DM_FPS_TARGET", "30", 1); dm_fps_state_apply(); assert(!dm_fps_variable);
+    m.fstep_variable = 0; install_fps_state(&m);
+    setenv("DM_FPS_TARGET", "60", 1); dm_fps_state_apply(); assert(!dm_fps_variable);
+    unsetenv("DM_VARIABLE_STEP"); unsetenv("DM_FPS_TARGET"); dm_fps_state = NULL; g_fps_mod = NULL;
+    puts("elapsed-time clock requires a matching build and explicit opt-in at 60 fps: OK");
 }
 
 // ALIAS_CUT rows in fixups.tsv: restored at load on a 64 GB Mac alias region, kept under a smaller DM_ALIAS_SIZE or DM_KEEP_ALIAS_CUTS=1, and fail-closed on byte mismatch.
@@ -68,6 +87,41 @@ static void alias_cuts(void) {
     if (!pid) { freopen("/dev/null", "w", stderr); undo_alias_cuts(&m); _exit(0); }
     int st; assert(waitpid(pid, &st, 0) == pid && WIFSIGNALED(st));
     puts("ALIAS_CUT read_layout and undo_alias_cuts (restore at 64 GB, keep on small alias / DM_KEEP_ALIAS_CUTS, mismatch abort): OK");
+}
+
+static void fps_cut_mode_test(void) {
+    char dir[] = "/tmp/dm_fps_cut_XXXXXX";
+    assert(mkdtemp(dir));
+    char path[256]; snprintf(path, sizeof path, "%s/main.fixups.tsv", dir);
+    FILE *f = fopen(path, "w"); assert(f);
+    fputs("# PATCH_OFF\t0x10000\n# KEY_PAGE_OFF\t0x8000\n# KEY_PAGE_SIZE\t0x4000\n"
+          "# TEXT_END\t0x4000\n# RO_OFF\t0x4000\n# DATA_OFF\t0x4000\n"
+          "# KEY_K18_IDX\t0\n# KEY_KTLS_IDX\t1\n# KEY_KTLR_IDX\t2\n# KEY_KGATE_IDX\t3\n"
+          "# FPS_CUT_MODE\t0xc000\n", f);
+    fclose(f);
+    module_t m = {0}; strcpy(m.name, "main");
+    read_layout(&m, dir);
+    unlink(path); rmdir(dir);
+    assert(m.fps_cut_mode == 0xc000);
+
+    uint8_t img[0x10000] = {0};
+    m.base = img; m.size = sizeof img;
+    module_t *saved_mod = g_mod; int saved_n = g_nmod;
+    g_mod = &m; g_nmod = 1;
+    setenv("DM_FPS_TARGET", "60", 1); dm_fps_state_apply();
+    assert(img[0xc000] == 1 && dm_fps_cut_active() == 1);
+    setenv("DM_FPS_TARGET", "30", 1); dm_fps_state_apply();
+    assert(img[0xc000] == 0 && dm_fps_cut_active() == 1);
+    setenv("DM_FPS_TARGET", "0", 1); dm_fps_state_apply();
+    assert(img[0xc000] == 0 && dm_fps_cut_active() == 1);
+    setenv("DM_FPS_TARGET", "120", 1); dm_fps_state_apply();
+    assert(img[0xc000] == 0 && dm_fps_cut_active() == 1);
+    m.native_fps_blocked = 1; img[0xc000] = 0;
+    setenv("DM_FPS_TARGET", "60", 1); dm_fps_state_apply();
+    assert(img[0xc000] == 0 && dm_fps_cut_active() == 0);
+    unsetenv("DM_FPS_TARGET");
+    g_mod = saved_mod; g_nmod = saved_n; g_fps_cut_active = 0;
+    puts("FPS_CUT_MODE read_layout and dm_fps_state_apply (60/30/0/120 and native_fps_blocked): OK");
 }
 
 struct dm_flags g_flag;
@@ -135,7 +189,9 @@ static void rtld_manual_lookup(void) {
 
 int main(void) {
     fps_40();
+    fps_variable();
     alias_cuts();
+    fps_cut_mode_test();
     rtld_manual_lookup();
     FILE *manifest = tmpfile(); assert(manifest);
     fputs("# NRO manifest\n\nrefused 00 128\n", manifest);
@@ -217,6 +273,20 @@ int main(void) {
     assert(nro_find(g_mod[last].sha256) == &g_mod[last]);
     assert((uint64_t)guest_sym("shared") == second && images[0].slots[0] == second + 8);
     h_ro_UnloadModule(&handles[1]); assert(!g_mod[last].loaded && !guest_sym("shared"));
+
+    // Online SDK NROs (e.g. Epic Online Services exporting EOS_Platform_Create) load like any other registered NRO.
+    {
+        const char eos_names[] = "\0shared\0late\0EOS_Platform_Create\0";
+        Elf64_Sym eos_syms[4]; memcpy(eos_syms, images[1].sym, sizeof eos_syms);
+        eos_syms[3] = (Elf64_Sym){.st_name = 13, .st_info = STB_GLOBAL << 4, .st_shndx = 1, .st_value = offsetof(image, value)};
+        module_t *eos = &g_mod[1];
+        const Elf64_Sym *saved_sym = eos->symtab; const char *saved_str = eos->strtab; uint32_t saved_nsym = eos->nsym;
+        eos->symtab = eos_syms; eos->strtab = eos_names; eos->nsym = 4; free(eos->symh); build_symhash(eos);
+        assert(h_ro_LoadModule(&handles[0], raw[0], NULL, 32, 1) == 0 && eos->loaded);
+        assert((uint64_t)guest_sym("EOS_Platform_Create") == (uint64_t)&images[1].value);
+        unload(1);
+        eos->symtab = saved_sym; eos->strtab = saved_str; eos->nsym = saved_nsym; free(eos->symh); build_symhash(eos);
+    }
 
     memcpy(g_refused[0], g_mod[1].sha256, 32); g_nrefused = 1;
     uint8_t nrr[0x380] = {0}; memcpy(nrr, "NRR0", 4); *(uint32_t *)(nrr + 0x340) = 0x350; *(uint32_t *)(nrr + 0x344) = 1;

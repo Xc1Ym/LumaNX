@@ -43,6 +43,16 @@ class ContainerMetadataTests(unittest.TestCase):
     def imported(self):
         with patch('library.inspect',return_value=self.response):
             return self.quiet(library.import_containers,self.c,[self.source])
+    def test_old_archive_sizes_refresh_once_without_rehashing_or_copying(self):
+        import storage
+        self.imported()
+        for index,p in enumerate(self.response['packages']): p.update(contentSize=100+index,contentSizeKind='archives')
+        with patch('library.inspect',return_value=self.response) as inspect, patch('library.digest',side_effect=AssertionError('rehash')), patch('library.clone',side_effect=AssertionError('copy')):
+            self.quiet(storage.refresh_archive_sizes,self.c)
+            self.quiet(storage.refresh_archive_sizes,self.c)
+        self.assertEqual(inspect.call_count,1)
+        self.assertEqual([p['contentSize'] for p in self.c.catalog()['games'][0]['packages']],[100,102,101])
+
     def test_one_container_keeps_base_update_dlc_and_copies_once(self):
         with patch('library.clone',wraps=library.clone) as copy:
             self.imported();self.assertEqual(copy.call_count,1)

@@ -113,6 +113,22 @@ class Bounds(Solver):
         w = self.base() + [ldr_w(18), cmp_w(18, 4), bcond(HI, 16, 56), ldrsw(18, 4, 18), ADDR(18, 18, 4), BR(18)] + [RET] * 6
         self.assertEqual(self.site(w), t)
 
+    def test_conditional_compare_guard(self):
+        # WORLD OF FINAL FANTASY MAXIMA: ccmp w13,#13,#2,ne; b.hi skips the table even when the compare is skipped.
+        t = list(range(36, 92, 4)); self.table(t)
+        def run(compare):
+            return self.site(self.base() + [cmp_w(18, 0), compare, bcond(HI, 16, 92), mov_w(18, 13),
+                                            ldrsw(18, 4, 18), ADDR(18, 18, 4), BR(18)] + [RET] * 15)
+        self.assertEqual(run(cmp_w(13, 13)), t)
+        self.assertIsNone(run(0x7a4d19a6))  # NZCV=6 sets Z, so the skipped compare can reach the table with any index
+        self.assertEqual(run(0x7a4d19a2), t)
+        # The same bound on the taken LS edge. A register comparison supplies no immediate limit.
+        def taken(compare):
+            return self.site(self.base() + [compare, bcond(LS, 12, 20), RET, mov_w(18, 13),
+                                            ldrsw(18, 4, 18), ADDR(18, 18, 4), BR(18)] + [RET] * 14)
+        self.assertEqual(taken(0x7a4d19a2), t)
+        self.assertIsNone(taken(0x7a4d11a2))  # ccmp w13,w13,#2,ne
+
     def test_the_branch_that_acts_on_the_compare_decides(self):
         # issue #977: b.hs leaves one entry fewer than b.hi; a compare a branch does not act on bounds nothing; a nearer compare with its own guard is the bound
         t = [40, 44, 48, 52, 56]; self.table(t)
@@ -785,6 +801,18 @@ class FoundOnTheCorpus(Solver):
         t = [44 + 4 * i for i in range(11)]; self.table(t)
         w = [ADRP(11, 0, self.TABLE), ADDI(11, 11, 0), ldr_x(9), ldr_w(10), ldrb_reg(10, 9, 10), cmp_w(10, 10), bcond(HI, 24, 96), ldrsw(10, 11, 10), ADDR(18, 10, 11), BR(18)] + [RET] * 16
         self.assertEqual(self.site(w), t)
+
+    def test_index_from_the_high_nibble_of_a_byte_load(self):
+        # STAR OCEAN First Departure R main+0x30e4c0: ldrb w2,[x12,#1]; lsr w18,w2,#4; cmp w18,#0xf; b.eq default.
+        targets = [36 + 4 * i for i in range(15)]
+        self.table(targets)
+        load_byte = 0x39400582  # ldrb w2, [x12, #1]
+        shift_nibble = 0x53047c52  # lsr w18, w2, #4
+        words = [ADRP(17, 0, self.TABLE), ADDI(17, 17, 0), load_byte, shift_nibble, cmp_w(18, 15), bcond(EQ, 20, 96),
+                 ldrsw(18, 17, 18), ADDR(18, 18, 17), BR(18)] + [RET] * 16
+        self.assertEqual(self.site(words), targets)
+        words[2] = 0x39c00582  # ldrsb w2, [x12, #1]: the sign-extended byte can index past the table
+        self.assertIsNone(self.site(words))
 
     def test_pointer_authenticated_returns(self):
         # the Switch 2 SDK's sdk module ends functions with retab: a return, not unknown control flow
