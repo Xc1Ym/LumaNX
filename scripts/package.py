@@ -108,7 +108,7 @@ def main():
         contents=app/'Contents';resources=contents/'Resources';(contents/'MacOS').mkdir(parents=True);resources.mkdir()
         executable=contents/'MacOS'/PRODUCT['executable']
         shutil.copy2(pathlib.Path(result)/PRODUCT['executable'],executable)
-        if macho(executable): run(['strip','-x',executable])
+        if macho(executable): run(['strip','-x',executable],env=env)
         info={'CFBundleName':PRODUCT['name'],'CFBundleDisplayName':PRODUCT['name'],'CFBundleIdentifier':PRODUCT['bundleIdentifier'],'CFBundleExecutable':PRODUCT['executable'],'CFBundlePackageType':'APPL','CFBundleShortVersionString':PRODUCT['version'],'CFBundleVersion':PRODUCT['build'],'CFBundleIconFile':'LumaNX.icns','LSMinimumSystemVersion':PRODUCT['minimumSystemVersion'],'LSApplicationCategoryType':'public.app-category.games','NSHighResolutionCapable':True,'NSPrincipalClass':'NSApplication','CFBundleDevelopmentRegion':'en','CFBundleLocalizations':['en','zh-Hans'],'NSGameControllerUsageDescription':'Use connected controllers for input configuration and gameplay.'}
         (contents/'Info.plist').write_bytes(plistlib.dumps(info))
         ignore=shutil.ignore_patterns('__pycache__','*.pyc','.git','gen','bin','obj','dmhost')

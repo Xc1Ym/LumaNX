@@ -115,15 +115,16 @@ def verify_runtime_relocation(app):
         subprocess.run(['cp','-cR',str(app),str(moved)],check=True)
         resources=moved/'Contents/Resources'
         private=Path(directory)/'private'
-        from bundle_engine import verify_shader_tool_lock
+        from bundle_engine import verify_native_binary, verify_shader_tool_lock
         verify_shader_tool_lock(resources/'Engine/nxnative')
         for tool in (
             resources/'Engine/nxnative/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate',
             resources/'Engine/nxnative/dm/gfx/tools/spirv_cross_bin/spirv-cross',
             resources/'Engine/reader/nx_extract',
         ):
-            archs=subprocess.check_output(['lipo','-archs',str(tool)],text=True).strip()
-            assert archs=='arm64',f'Expected arm64-only binary {tool}: {archs}'
+            verify_native_binary(tool)
+        for notice in ('LibHac-LICENSE.txt', 'dotnet-LICENSE.txt', 'dotnet-ThirdPartyNotices.txt'):
+            assert (resources/'Engine/reader'/notice).is_file(), f'Missing reader notice: {notice}'
         script='''
 import sys,json,hashlib
 from pathlib import Path

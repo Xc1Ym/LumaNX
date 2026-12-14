@@ -83,6 +83,7 @@ class IncrementalBuildTests(unittest.TestCase):
         self.stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
         self.stack.enter_context(patch('engine.inspect_source',side_effect=lambda c:dict(fingerprint=self.info()['engineSource'],derivedProfiles=False)))
         self.stack.enter_context(patch('engine.prepared_tools',side_effect=lambda *a,**kw:self.prepared))
+        self.real_tools=build.tools
         self.stack.enter_context(patch('build.tools',side_effect=lambda *a:self.info()))
         self.stack.enter_context(patch('build.compile_host',side_effect=self.host))
         self.stack.enter_context(patch.object(self.c,'nx',return_value=self.root/'reader'))
@@ -444,6 +445,24 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, gp, provisional=False, 
             records=read(self.work/'checkpoints.json');records['编译 Mac 主程序']={'tools/dmhost':None}
             atomic(self.work/'checkpoints.json',records)
         self.assertEqual(self.delta(change),['host'])
+
+    def test_native_aot_reader_without_dlls_tracks_binary_digest_and_legacy_keys(self):
+        self.build()
+        (self.prepared/'tools/nx_extract/LibHac.dll').unlink()
+        native=self.prepared/'tools/nx_extract/nx_extract'
+        native.write_bytes(b'native-aot-reader')
+        ready=read(self.prepared/'ready.json')
+        ready['files']={'tools/nx_extract/nx_extract':digest(native)}
+        atomic(self.prepared/'ready.json',ready)
+        (self.work/'stage-inputs.json').unlink()
+        keys=incremental.legacy_keys(self.c,self.work,self.c.game(),'macos')
+        self.assertIn('解包与合并 v1114112',keys)
+        from types import SimpleNamespace
+        with patch('toolchain.require_environment'),patch('build.subprocess.run',return_value=SimpleNamespace(returncode=0,stdout='Apple metal version 32023')),patch('build.subprocess.check_output',return_value='26.0'),patch('build.shutil.which',return_value=str(native)),patch('engine.inspect_source',return_value={'fingerprint':ready['fingerprint'],'inputConfig':False}),patch('engine.prepared_tools',return_value=self.prepared):
+            atomic(self.c.runtime/'versions.json',{'python':'3.14'})
+            tc=self.real_tools(self.c)
+        self.assertEqual(tc['reader'],digest(native))
+        self.assertEqual(tc['readerLibrary'],digest(native))
 
 
 if __name__=='__main__':unittest.main()

@@ -9,9 +9,9 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT/'Worker'))
 from core import Context, digest
-from engine import prepare
+from engine import find_sdk, prepare
 from bundled_engine import inventory, verify_bundle
-from runtime_audit import macho
+from runtime_audit import check_load_paths, macho
 
 TOOL_LOCK = 'dm/gfx/tools/dmsh_chain.lock'
 LOCKED_TOOLS = {
@@ -31,6 +31,19 @@ STAGED_OMIT_TREES = (
 def is_universal_macho(path):
     with path.open('rb') as stream:
         return stream.read(4) in (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')
+
+
+def verify_native_binary(path):
+    archs = subprocess.check_output(['lipo', '-archs', str(path)], text=True).strip()
+    if archs != 'arm64':
+        raise RuntimeError(f'Expected arm64-only binary in {path}: {archs}')
+    dependencies = subprocess.check_output(['otool', '-L', str(path)], text=True)
+    commands = subprocess.check_output(['otool', '-l', str(path)], text=True)
+    check_load_paths(path, dependencies, commands)
+    weak = [line for line in subprocess.check_output(['nm', '-m', '-u', str(path)], text=True).splitlines()
+            if ' weak ' in f' {line} ']
+    if weak:
+        raise RuntimeError(f'Weak imports in {path} (build with Microsoft .NET SDK): ' + '; '.join(weak[:5]))
 
 
 def locked_shader_hashes(root):
@@ -75,6 +88,7 @@ def stage_signed_engine(source, output):
         signed[rel] = record['files'][rel]
         subprocess.run(['codesign', '--force', '--sign', '-', path], check=True, capture_output=True)
         subprocess.run(['codesign', '--verify', '--strict', path], check=True, capture_output=True)
+        verify_native_binary(path)
     if signed:
         affected = {name: rel for name, rel in LOCKED_TOOLS.items() if rel in signed}
         if affected:
@@ -110,7 +124,15 @@ def main():
     if reader_bin.is_file() and macho(reader_bin):
         subprocess.run(['codesign', '--force', '--sign', '-', reader_bin], check=True, capture_output=True)
         subprocess.run(['codesign', '--verify', '--strict', reader_bin], check=True, capture_output=True)
+        verify_native_binary(reader_bin)
     shutil.copy2(ROOT/'docs/licenses/LibHac-LICENSE.txt', output/'LibHac-LICENSE.txt')
+    sdk, _ = find_sdk(c)
+    if sdk is None: raise RuntimeError('Could not locate .NET SDK for license notices')
+    dotnet_root = sdk.parent
+    for src_name, dst_name in (('LICENSE.txt', 'dotnet-LICENSE.txt'), ('ThirdPartyNotices.txt', 'dotnet-ThirdPartyNotices.txt')):
+        notice = dotnet_root/src_name
+        if not notice.is_file(): raise RuntimeError(f'Missing .NET license notice: {notice}')
+        shutil.copy2(notice, output/dst_name)
     (output/'manifest.json').write_text(json.dumps(dict(fingerprint=result['fingerprint'], files={p.name:digest(p) for p in output.iterdir() if p.is_file()}), indent=2)+'\n')
     print('Bundled reader:', output)
 

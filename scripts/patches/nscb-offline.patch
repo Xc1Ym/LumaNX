@@ -1,8 +1,8 @@
 diff --git a/py/ztools/Fs/ChromeNacp.py b/py/ztools/Fs/ChromeNacp.py
-index 326313c3..42d1a649 100644
+index ceaea675..c599f0d1 100644
 --- a/py/ztools/Fs/ChromeNacp.py
 +++ b/py/ztools/Fs/ChromeNacp.py
-@@ -6,7 +6,10 @@ import Print
+@@ -10,7 +10,10 @@ import Print
  
  import Keys
  import re
@@ -15,7 +15,7 @@ index 326313c3..42d1a649 100644
  indent = 1
  tabs = '\t' * indent
 diff --git a/py/ztools/Fs/ChromeNca.py b/py/ztools/Fs/ChromeNca.py
-index cb3432c0..09c02f78 100644
+index 19cbcbff..9f505ab3 100644
 --- a/py/ztools/Fs/ChromeNca.py
 +++ b/py/ztools/Fs/ChromeNca.py
 @@ -26,10 +26,16 @@ from Fs.BaseFs import BaseFs
@@ -70,10 +70,10 @@ index c639767c..8477fc7f 100644
  from Crypto.Cipher import AES
  from Crypto.Util import Counter
 diff --git a/py/ztools/Fs/Nacp.py b/py/ztools/Fs/Nacp.py
-index 7b86dc39..82b5a2db 100644
+index f5acd109..34e3a5c5 100644
 --- a/py/ztools/Fs/Nacp.py
 +++ b/py/ztools/Fs/Nacp.py
-@@ -6,7 +6,10 @@ import Print
+@@ -10,7 +10,10 @@ import Print
  
  import Keys
  import re
@@ -86,7 +86,7 @@ index 7b86dc39..82b5a2db 100644
  indent = 1
  tabs = '\t' * indent
 diff --git a/py/ztools/Fs/Nca.py b/py/ztools/Fs/Nca.py
-index b46e2329..5bb72e21 100644
+index d6049f25..9d48436a 100644
 --- a/py/ztools/Fs/Nca.py
 +++ b/py/ztools/Fs/Nca.py
 @@ -25,10 +25,16 @@ from Fs.BaseFs import BaseFs

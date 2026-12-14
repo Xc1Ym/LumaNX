@@ -108,13 +108,18 @@ def sdk_env(c, host):
 
 def find_sdk(c):
     from toolchain import probe
-    for host in sdk_candidates():
+    found = []
+    for index, host in enumerate(sdk_candidates()):
         if not host.is_file(): continue
         ok, output = probe(c, [host, '--list-sdks'], env=sdk_env(c, host), timeout=5)
         versions = [line.split()[0] for line in output.splitlines() if re.match(r'^(\d+)\.\d+\.\d+\s+\[', line) and int(line.split('.')[0]) >= 10]
-        if ok and versions:
-            preferred = [v for v in versions if v.startswith('10.')] or versions
-            return host, sorted(preferred, key=lambda x:tuple(map(int,x.split('.'))))[-1]
+        if not ok or not versions: continue
+        official = '/opt/homebrew/' not in str(host)
+        for v in versions:
+            found.append((v.startswith('10.'), official, tuple(map(int, v.split('.'))), -index, host, v))
+    if found:
+        best = max(found)
+        return best[4], best[5]
     return None, ''
 
 def prepared_root(c, info):

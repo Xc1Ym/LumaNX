@@ -71,7 +71,8 @@ def build(destination):
         patch=sources['SAK-Mac']/'patches/nscb-macos.patch'
         offline_patch=ROOT/'scripts/patches/nscb-offline.patch'
         # Prevent git from discovering the outer repository and ignoring files inside work/.
-        patch_env=dict(os.environ,GIT_CEILING_DIRECTORIES=str((ROOT/'work').resolve()))
+        patch_env={k:v for k,v in os.environ.items() if k not in ('GIT_DIR','GIT_WORK_TREE','GIT_INDEX_FILE','GIT_COMMON_DIR')}
+        patch_env['GIT_CEILING_DIRECTORIES']=str((ROOT/'work').resolve())
         subprocess.run(['git','apply','--ignore-whitespace',str(patch)],cwd=sources['NSC_BUILDER'],env=patch_env,check=True)
         subprocess.run(['git','apply','--ignore-whitespace',str(offline_patch)],cwd=sources['NSC_BUILDER'],env=patch_env,check=True)
         if not (sources['NSC_BUILDER']/'py/ztools/lib/_offline_kakasi.py').is_file():

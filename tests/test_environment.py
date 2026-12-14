@@ -50,7 +50,6 @@ class EnvironmentTests(unittest.TestCase):
         if key=='python':return True,json.dumps(dict(version=self.versions['python'],arch='arm64',prefix=str(c.runtime/'python')))
         if key=='modules':return True,json.dumps({k:self.versions[k] for k in ('capstone','lz4','fonttools','zbic')})
         if key=='dotnet' and '--list-sdks' in args:return True,'10.0.101 [fixture]'
-        if key=='dotnet':return True,'Microsoft.NETCore.App 10.0.13 ['+str(c.runtime/'dotnet/shared/Microsoft.NETCore.App')+']'
         if key=='nx_extract':return False,'usage: nx_extract <prod.keys> <base.nsp>'
         if key=='dmsh_xlate':return True,self.sha
         if key=='spirv-cross':return True,'revision fixture'
