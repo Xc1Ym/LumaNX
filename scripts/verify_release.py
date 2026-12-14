@@ -117,6 +117,13 @@ def verify_runtime_relocation(app):
         private=Path(directory)/'private'
         from bundle_engine import verify_shader_tool_lock
         verify_shader_tool_lock(resources/'Engine/nxnative')
+        for tool in (
+            resources/'Engine/nxnative/dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate',
+            resources/'Engine/nxnative/dm/gfx/tools/spirv_cross_bin/spirv-cross',
+            resources/'Engine/reader/nx_extract',
+        ):
+            archs=subprocess.check_output(['lipo','-archs',str(tool)],text=True).strip()
+            assert archs=='arm64',f'Expected arm64-only binary {tool}: {archs}'
         script='''
 import sys,json,hashlib
 from pathlib import Path
@@ -139,13 +146,12 @@ assert lz4.block.decompress(lz4.block.compress(b'portable'))==b'portable'
 assert zbic.decompress(zbic.compress(b'portable'))==b'portable'
 assert zstd.decompress(zstd.compress(b'NUP'))==b'NUP'
 assert next(capstone.Cs(capstone.CS_ARCH_ARM64,capstone.CS_MODE_ARM).disasm(bytes.fromhex('1f2003d5'),0)).mnemonic=='nop'
-ok,dotnet=probe(c,[c.runtime/'bin/dotnet','--list-runtimes'])
-assert ok and str(c.runtime/'dotnet/shared/Microsoft.NETCore.App') in dotnet,dotnet
+assert not (c.runtime/'dotnet').exists()
 assert c.engine == resources/'Engine/nxnative'
 from engine import inspect_source, prepare
 info=inspect_source(c);assert info['nativeControllers']
 ok,digest=check_shader_translator(c);assert ok,digest
-# The packaged reader must prepare offline without an installed SDK.
+# The packaged reader must prepare offline without an installed SDK or .NET runtime.
 import contextlib,io
 with contextlib.redirect_stdout(io.StringIO()):
  prepared=prepare(c)
@@ -154,25 +160,26 @@ assert not (resources/'Vendor').exists()
 assert not (c.runtime/'nx_extract').exists()
 for name,args in [('spirv-cross',['--revision']),('zstd',['--version'])]:
  ok,text=probe(c,[c.runtime/'bin'/name,*args]);assert ok and text,text
-print(json.dumps(dict(python=sys.version.split()[0],paths=paths,dotnet=dotnet)))
+print(json.dumps(dict(python=sys.version.split()[0],paths=paths)))
 '''
         env=dict(os.environ,PATH='/usr/bin:/bin:/usr/sbin:/sbin',PYTHONHOME='/invalid-builder-python',PYTHONPATH='/invalid-builder-modules',PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1')
         result=subprocess.run([resources/'Runtime/python/bin/python3','-B','-I','-c',script,str(resources),str(private)],env=env,text=True,capture_output=True,timeout=100)
         assert result.returncode==0,result.stderr+'\n'+result.stdout
         report=json.loads(result.stdout)
         assert all(str(moved) in path for path in report['paths'])
-        assert str(moved) in report['dotnet']
         verify_converter(resources,Path(directory)/'converter-check')
-    print(f'Verified runtime relocation: {count} native files, Python/extensions, .NET, conversion tools and bundled nxnative/reader')
+    print(f'Verified runtime relocation: {count} native files, Python/extensions, conversion tools and bundled NativeAOT nxnative/reader')
 
 
 def verify_converter(resources, private):
     """Start the real bundled backends after relocation, without player keys."""
     root=resources/'Runtime/converter';python=resources/'Runtime/python/bin/python3'
     manifest=json.loads((root/'manifest.json').read_text())
-    assert len(manifest['upstream'])==3 and len(manifest['packages'])>=14
+    assert len(manifest['upstream'])==3 and len(manifest['packages'])>=9
     for name in ('SAK-Mac','NSC_BUILDER','nsz'):
         assert (root/'licenses'/(name+'-LICENSE.txt')).is_file()
+    for name in ('nscb-macos.patch','nscb-offline.patch'):
+        assert (root/'licenses'/name).is_file()
     for package in manifest['packages']:
         if 'bundledSource' in package:
             source=root/package['bundledSource']
@@ -182,25 +189,28 @@ def verify_converter(resources, private):
     ztools=private/'NSC_BUILDER/ztools'
     bootstrap="import runpy,sys;sys.path.insert(0,sys.argv.pop(1));p=sys.argv.pop(1);sys.path.insert(1,str(__import__('pathlib').Path(p).parent));sys.argv[0]=p;runpy.run_path(p,run_name='__main__')"
     env=dict(os.environ,PATH='/usr/bin:/bin:/usr/sbin:/sbin',HOME=str(private),TMPDIR=str(private),PYTHONHOME='/invalid',PYTHONPATH='/invalid',PYTHONDONTWRITEBYTECODE='1')
-    # Exercise native extensions whose Intel slices were removed, plus retained
-    # dictionary data. Help output alone does not establish that these work.
+    # Exercise native extensions whose Intel slices were removed, plus offline
+    # NSC_BUILDER module imports without optional online/romanization packages.
     smoke='''
-import io, sys
+import os, pathlib, sys
 sys.path.insert(0, sys.argv[1])
 from Crypto.Cipher import AES
 from Crypto.Hash import SHA256
-import zstandard, charset_normalizer, pykakasi
-from PIL import Image
+import zstandard, enlighten, tqdm
 cipher=AES.new(bytes(16), AES.MODE_ECB)
 assert cipher.decrypt(cipher.encrypt(bytes(16))) == bytes(16)
 assert SHA256.new(b'portable').hexdigest() == __import__('hashlib').sha256(b'portable').hexdigest()
 assert zstandard.ZstdDecompressor().decompress(zstandard.ZstdCompressor().compress(b'portable')) == b'portable'
-assert str(charset_normalizer.from_bytes(b'portable').best()) == 'portable'
-assert pykakasi.kakasi().convert('日本')[0]['hepburn']
-buffer=io.BytesIO(); Image.new('RGB',(1,1),(12,34,56)).save(buffer,format='PNG'); buffer.seek(0)
-assert Image.open(buffer).getpixel((0,0)) == (12,34,56)
+ztools=sys.argv[2]
+pathlib.Path(ztools, 'keys.txt').write_text('\\n'.join(k + ' = ' + ('0'*64 if k == 'header_key' else '0'*32) for k in ('aes_kek_generation_source','aes_key_generation_source','header_key','key_area_key_application_source','key_area_key_ocean_source','key_area_key_system_source')) + '\\n')
+os.chdir(ztools)
+sys.path.insert(0, ztools)
+sys.path.insert(0, ztools + '/lib')
+import Fs, Fs.Nsp, Fs.Xci, Fs.Nca, Fs.Nacp, listmanager, DBmodule, nutdb, Titles, sq_tools
+import _offline_kakasi
+assert _offline_kakasi.kakasi().getConverter().do('日本') == '日本'
 '''
-    subprocess.run([python,'-B','-I','-c',smoke,str(root/'python')],env=env,check=True,timeout=40)
+    subprocess.run([python,'-B','-I','-c',smoke,str(root/'python'),str(ztools)],env=env,check=True,timeout=40)
     for tool,flag in ((root/'nsz.py','--help'),(ztools/'squirrel.py','-h')):
         result=subprocess.run([python,'-B','-I','-c',bootstrap,str(root/'python'),str(tool),flag],cwd=ztools,env=env,text=True,capture_output=True,timeout=40)
         assert result.returncode==0 and 'usage:' in (result.stdout+result.stderr).lower(),result.stdout+result.stderr

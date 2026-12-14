@@ -26,7 +26,7 @@ class EnvironmentTests(unittest.TestCase):
         self.temp=tempfile.TemporaryDirectory(prefix='lumanx-env-')
         self.root=Path(self.temp.name)
         self.c=Context(dict(schema=1,operation='preflight',privateRoot=str(self.root/'private'),resources=str(self.root/'resources'),engineDir=str(make_engine(self.root/'External 引擎')),developerDir=str(self.root/'Xcode.app/Contents/Developer')))
-        self.versions=dict(python='3.14.8',capstone='5.0.9',lz4='4.4.5',fonttools='4.67.0',zbic='1.0.1.post1',dotnet='10.0.13',spirvCross='fixture',zstd='fixture')
+        self.versions=dict(python='3.14.8',capstone='5.0.9',lz4='4.4.5',fonttools='4.67.0',zbic='1.0.1.post1',spirvCross='fixture',zstd='fixture')
         atomic(self.c.runtime/'versions.json',self.versions)
         self.developer=Path(self.c.env()['DEVELOPER_DIR'])
         (self.developer/'Platforms/MacOSX.platform').mkdir(parents=True)
@@ -64,7 +64,7 @@ class EnvironmentTests(unittest.TestCase):
         with patch('engine.sdk_candidates',return_value=[self.sdk_host]),patch('toolchain.probe',side_effect=self.fake_probe),patch('toolchain.metal_available',return_value=True),patch('toolchain.platform.machine',return_value='arm64'),patch('toolchain.platform.mac_ver',return_value=('27.0.1',(),'')),patch('toolchain.shutil.disk_usage',return_value=type('Disk',(),{'free':100*2**30})()),contextlib.redirect_stdout(io.StringIO()):
             return {x['name']:x for x in toolchain.inspect_environment(self.c)}
     def test_complete_checklist_and_no_implicit_global_dependencies(self):
-        checks=self.inspect();self.assertEqual(len(checks),20)
+        checks=self.inspect();self.assertEqual(len(checks),19)
         self.assertTrue(all(x['ok'] for x in checks.values()))
         self.assertTrue(all(x['help'] for x in checks.values()))
         self.assertTrue(all(x[0].startswith(str(self.c.runtime)) for x in self.calls if Path(x[0]).name in ('python3','spirv-cross','zstd')))
@@ -72,9 +72,8 @@ class EnvironmentTests(unittest.TestCase):
         self.assertTrue(any('rcs' in call for call in self.calls))
         self.assertFalse(any('downloadComponent' in call or '-runFirstLaunch' in call for call in self.calls))
         self.assertFalse(list(self.c.private.glob('environment-*')))
-        for name in ('内置 Python','.NET 10 运行时'):
-            self.assertNotIn(str(self.root),checks[name]['message'])
-            self.assertTrue(checks[name]['location'].startswith(str(self.c.runtime)))
+        self.assertNotIn(str(self.root),checks['内置 Python']['message'])
+        self.assertTrue(checks['内置 Python']['location'].startswith(str(self.c.runtime)))
     def test_broken_python_and_extensions_are_reported_individually(self):
         self.fail={'python'};checks=self.inspect()
         self.assertFalse(checks['内置 Python']['ok']);self.assertFalse(checks['Python 扩展']['ok'])
@@ -119,11 +118,11 @@ class EnvironmentTests(unittest.TestCase):
         ok, detail = toolchain.check_shader_translator(self.c)
         self.assertFalse(ok)
         self.assertIn('--xlate-source-sha failed', detail)
-    def test_missing_manifest_and_dotnet_failure_do_not_abort_other_checks(self):
+    def test_missing_manifest_and_tool_failure_do_not_abort_other_checks(self):
         (self.c.runtime/'versions.json').write_text('malformed')
-        self.fail={'dotnet','nx_extract','spirv-cross','zstd'}
+        self.fail={'nx_extract','spirv-cross','zstd'}
         checks=self.inspect()
-        for name in ('内置组件清单','内置 Python','.NET 10 运行时','NSP 读取组件','SPIRV-Cross','Zstandard'):self.assertFalse(checks[name]['ok'],name)
+        for name in ('内置组件清单','内置 Python','NSP 读取组件','SPIRV-Cross','Zstandard'):self.assertFalse(checks[name]['ok'],name)
         self.assertTrue(checks['Xcode']['ok'])
     def test_full_xcode_initialization_and_real_metal_compilation_are_required(self):
         (self.developer/'Platforms/MacOSX.platform').rmdir()

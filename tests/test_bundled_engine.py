@@ -34,9 +34,9 @@ class BundledEngineTests(unittest.TestCase):
 
     def reader(self):
         shipped = self.resources/'Engine/reader'; shipped.mkdir()
-        for name in ('nx_extract', 'nx_extract.dll', 'LibHac.dll', 'nx_extract.runtimeconfig.json'):
-            (shipped/name).write_text("#!/bin/sh\necho 'usage: nx_extract <prod.keys>'\n" if name == 'nx_extract' else 'fixture')
+        (shipped/'nx_extract').write_text("#!/bin/sh\necho 'usage: nx_extract <prod.keys>'\n")
         (shipped/'nx_extract').chmod(0o755)
+        (shipped/'LibHac-LICENSE.txt').write_text('fixture')
         (shipped/'manifest.json').write_text(json.dumps(dict(fingerprint=engine.inspect_source(self.c)['fingerprint'], files={p.name:digest(p) for p in shipped.iterdir()})))
         return shipped
 
@@ -64,7 +64,7 @@ class BundledEngineTests(unittest.TestCase):
         self.assertEqual(engine.prepared_tools(self.c), Path(result['path']))
 
     def test_corrupt_or_stale_shipped_reader_fails_without_fallback(self):
-        shipped = self.reader(); (shipped/'LibHac.dll').write_text('corrupt')
+        shipped = self.reader(); (shipped/'nx_extract').write_text('corrupt')
         with patch('engine.find_sdk', side_effect=AssertionError('No SDK fallback')), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(Failure): engine.prepare(self.c)
         self.assertFalse(list(self.c.private.glob('engines/.partial-*')))
@@ -86,6 +86,8 @@ class BundledEngineTests(unittest.TestCase):
         subprocess.run(['codesign','--remove-signature',tool],check=True,capture_output=True)
         cross=self.source/LOCKED_TOOLS['spirv-cross'];cross.parent.mkdir()
         cross.write_bytes(tool.read_bytes());cross.chmod(0o755)
+        for unused in ('docs/guide.md', 'dm/host/tests/t_sample.c', 'dm/tools/nx_extract_bin/nx_extract', 'dm/games/0100000000010000/README.md'):
+            p=self.source/unused;p.parent.mkdir(parents=True,exist_ok=True);p.write_text('dev only')
         lock=self.source/TOOL_LOCK
         lock.write_text(f'# fixture\ndmsh_xlate\t{digest(tool)[:16]}\nspirv-cross\t{digest(cross)[:16]}\nmetal_macosx\tfixture\n')
         original_lock=lock.read_bytes()
@@ -97,11 +99,16 @@ class BundledEngineTests(unittest.TestCase):
         self.assertEqual(tool.read_bytes(),original)
         self.assertEqual((self.source/'manifest.json').read_bytes(),before)
         self.assertEqual(lock.read_bytes(),original_lock)
+        for unused in ('docs/guide.md', 'dm/host/tests/t_sample.c', 'dm/tools/nx_extract_bin/nx_extract', 'dm/games/0100000000010000/README.md'):
+            self.assertTrue((self.source/unused).is_file())
+            self.assertFalse((output/unused).exists())
         verify_shader_tool_lock(output)
         self.assertIn('metal_macosx\tfixture\n',(output/TOOL_LOCK).read_text())
         record=verify_bundle(output);rel=LOCKED_TOOLS['dmsh_xlate']
         self.assertEqual(record['adHocSignedFiles'][rel],digest(tool))
         self.assertNotEqual(record['files'][rel],digest(tool))
+        self.assertEqual(subprocess.check_output(['lipo','-archs',output/rel],text=True).strip(),'arm64')
+        self.assertLess((output/rel).stat().st_size, len(original))
         subprocess.run(['codesign','--verify','--strict',output/rel],check=True,capture_output=True)
         subprocess.run([output/rel],check=True)
         moved=Context(dict(operation='prepareEngine',resources=str(output.parents[1]),privateRoot=str(self.root/'signed-private')))

@@ -22,10 +22,9 @@ nxnative is synchronized daily in the repository only after CI succeeds. When th
 | Metal compiler and metallib | Apple’s component manager | Install using the app's Apple component action after Xcode setup. Check by compiling an original test shader | Preparation |
 | Bundled nxnative | Included engine snapshot | Upstream revision, manifest, API/profile validation and source fingerprint | Import and preparation |
 | .NET 10 SDK | Microsoft macOS Arm64 SDK installer | Builder only; verify `--list-sdks` | Building the App/DMG from source |
-| Engine reader / LibHac | Compiled on the app builder and included | Content fingerprint and hashes checked before private copy | Import and preparation |
-| Shader translator | Bundled engine snapshot | Executable/source fingerprint and required DLLs checked | Preparation |
+| Engine reader / LibHac | NativeAOT arm64 executable compiled on the app builder and included | Content fingerprint and hashes checked before private copy | Import and preparation |
+| Shader translator | Bundled engine snapshot (NativeAOT arm64) | Executable and embedded source fingerprint checked | Preparation |
 | Python, capstone, lz4, fontTools | Bundled generic runtime | Bundled generic interpreter/extensions; isolated startup, versions, arm64 disassembly, compression round trip and font library loading | Python: preparation/launch; extensions: preparation |
-| .NET 10 runtime | Bundled generic runtime | Bundled generic runtime, with version and load-path verification | Reader and translator execution |
 | SPIRV-Cross and Zstandard | Bundled generic tools | Bundled generic tools, checked by actual execution | Preparation |
 | Library storage | Player-selected volume | Connected, writable, executable volume with matching identity and enough space | Preparation and launch |
 
@@ -41,7 +40,7 @@ If initial setup still fails, expand **Installation and repair** to see the sele
 
 ## Bundled dependencies and offline help
 
-Generic runtimes are resolved relative to the current app at `Contents/Resources/Runtime`. Full paths printed by .NET describe the current installation, rather than a fixed developer path. Moving or renaming the complete app does not require reinstalling Python/.NET. Native dependency paths are audited during packaging.
+Generic runtimes are resolved relative to the current app at `Contents/Resources/Runtime`. Moving or renaming the complete app does not require reinstalling Python or any bundled tool. Native dependency paths are audited during packaging.
 
 A separate system Python or Homebrew is not required. If a bundled component is broken, reinstall the complete LumaNX app from its official release; do not modify its Python with pip. Repair engine problems by reinstalling the complete app and preparing the private tool cache again.
 

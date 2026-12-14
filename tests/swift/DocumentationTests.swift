@@ -22,7 +22,7 @@ final class DocumentationTests:XCTestCase {
             let blocks=GuideBlock.parse(try String(contentsOf:source,encoding:.utf8))
             let tables=blocks.compactMap { block -> ([String],[[String]])? in if case let .table(headers,rows)=block {return (headers,rows)};return nil }
             XCTAssertEqual(tables.count,1);XCTAssertEqual(tables[0].0.count,4)
-            XCTAssertEqual(tables[0].1.count,12)
+            XCTAssertEqual(tables[0].1.count,11)
             XCTAssertTrue(tables[0].1.contains{$0[0].contains("Python")})
             XCTAssertTrue(tables[0].1.allSatisfy{$0.count==4 && $0.allSatisfy{!$0.isEmpty}})
         }

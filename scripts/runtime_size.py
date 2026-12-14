@@ -9,13 +9,24 @@ def compact_runtime(runtime):
     runtime = Path(runtime)
     before = payload_size(runtime)
     # The framework's Python.app, stdlib, extension modules and package metadata
-    # are runtime inputs. Homebrew's development examples are not.
+    # are runtime inputs. Homebrew's development examples and CPython's internal
+    # C-API test/demo modules are not.
     shutil.rmtree(runtime/'python/share/doc', ignore_errors=True)
+    stdlib = runtime/'python/lib/python3.14'
+    for unused_dir in ('pydoc_data', 'turtledemo'):
+        shutil.rmtree(stdlib/unused_dir, ignore_errors=True)
+    (stdlib/'turtle.py').unlink(missing_ok=True)
+    dynload = stdlib/'lib-dynload'
+    if dynload.is_dir():
+        for pattern in ('_ctypes_test*.so', '_test*.so', '_xxtestfuzz*.so', 'xxlimited*.so', 'xxsubtype*.so'):
+            for path in dynload.glob(pattern):
+                path.unlink()
     # fontTools wheels ship generated C beside their Python/native modules.
     # Keep all executable modules, data, dist-info and license files.
     fonttools = runtime/'python/lib/python3.14/site-packages/fontTools'
-    for path in fonttools.rglob('*.c'):
-        path.unlink()
+    if fonttools.is_dir():
+        for path in fonttools.rglob('*.c'):
+            path.unlink()
     shutil.rmtree(runtime/'converter/python/Crypto/SelfTest', ignore_errors=True)
     thinned = 0
     for path in runtime.rglob('*'):

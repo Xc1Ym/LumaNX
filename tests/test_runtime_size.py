@@ -16,15 +16,20 @@ class RuntimeSizeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory)
             removed = ['python/share/doc/python/examples/demo.py',
+                       'python/lib/python3.14/pydoc_data/topics.py',
+                       'python/lib/python3.14/turtledemo/clock.py',
+                       'python/lib/python3.14/turtle.py',
+                       'python/lib/python3.14/lib-dynload/_testcapi.cpython-314-darwin.so',
+                       'python/lib/python3.14/lib-dynload/xxlimited.cpython-314-darwin.so',
                        'python/lib/python3.14/site-packages/fontTools/misc/generated.c',
                        'converter/python/Crypto/SelfTest/test_AES.py']
             retained = ['python/Resources/Python.app/Contents/MacOS/Python',
                         'python/lib/python3.14/config-3.14-darwin/Makefile',
+                        'python/lib/python3.14/lib-dynload/_ssl.cpython-314-darwin.so',
                         'python/lib/python3.14/site-packages/fontTools/misc/bezierTools.py',
                         'python/lib/python3.14/site-packages/fonttools.dist-info/licenses/LICENSE',
                         'converter/python/Crypto/Cipher/AES.py',
-                        'converter/python/pykakasi/data/kanwadict4.db',
-                        'converter/sources/pykakasi.tar.gz', 'licenses/Python-LICENSE.txt']
+                        'converter/sources/enlighten.tar.gz', 'licenses/Python-LICENSE.txt']
             for name in removed + retained:
                 p = runtime/name
                 p.parent.mkdir(parents=True, exist_ok=True)

@@ -18,6 +18,19 @@ LOCKED_TOOLS = {
     'dmsh_xlate': 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate',
     'spirv-cross': 'dm/gfx/tools/spirv_cross_bin/spirv-cross',
 }
+STAGED_OMIT_TREES = (
+    Path('docs'),
+    Path('dm/gfx/tests'),
+    Path('dm/gfx/tex/tests'),
+    Path('dm/tools/tests'),
+    Path('dm/host/tests'),
+    Path('dm/tools/nx_extract_bin'),
+)
+
+
+def is_universal_macho(path):
+    with path.open('rb') as stream:
+        return stream.read(4) in (b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf')
 
 
 def locked_shader_hashes(root):
@@ -33,18 +46,32 @@ def verify_shader_tool_lock(root):
 
 
 def stage_signed_engine(source, output):
-    """Sign a build copy; the checked-in upstream snapshot remains byte-for-byte intact."""
+    """Compact, thin to arm64, and sign a build copy; the checked-in snapshot stays intact."""
     record = verify_bundle(source)
     if output.exists(): shutil.rmtree(output)
     shutil.copytree(source, output)
+    changed = False
+    for rel in STAGED_OMIT_TREES:
+        target = output/rel
+        if target.exists():
+            shutil.rmtree(target) if target.is_dir() else target.unlink()
+            changed = True
+    games_dir = output/'dm/games'
+    if games_dir.is_dir():
+        for doc in games_dir.rglob('*.md'):
+            doc.unlink()
+            changed = True
     signed = {}
     for path in sorted(output.rglob('*')):
         if not path.is_file() or not macho(path): continue
-        check = subprocess.run(['codesign', '--verify', '--strict', path], capture_output=True)
-        if check.returncode == 0: continue
-        # Universal tools may have only their ARM64 slice linker-signed. Seal
-        # every slice in this verified build copy before the app is assembled.
         rel = path.relative_to(output).as_posix()
+        thinned = False
+        if is_universal_macho(path):
+            subprocess.run(['lipo', str(path), '-thin', 'arm64', '-output', str(path)], check=True, capture_output=True)
+            thinned = True
+        check = subprocess.run(['codesign', '--verify', '--strict', path], capture_output=True)
+        if not thinned and check.returncode == 0: continue
+        # Seal thinned or unsigned binaries in this verified build copy before packaging.
         signed[rel] = record['files'][rel]
         subprocess.run(['codesign', '--force', '--sign', '-', path], check=True, capture_output=True)
         subprocess.run(['codesign', '--verify', '--strict', path], check=True, capture_output=True)
@@ -62,6 +89,8 @@ def stage_signed_engine(source, output):
             lock.write_text(''.join(lines))
             verify_shader_tool_lock(output)
         record['adHocSignedFiles'] = signed
+        changed = True
+    if changed:
         record['files'] = inventory(output)
         (output/'manifest.json').write_text(json.dumps(record, indent=2, sort_keys=True)+'\n')
     verify_bundle(output)
@@ -77,6 +106,10 @@ def main():
     output = ROOT/'work/EngineReader'
     if output.exists(): shutil.rmtree(output)
     shutil.copytree(source, output)
+    reader_bin = output/'nx_extract'
+    if reader_bin.is_file() and macho(reader_bin):
+        subprocess.run(['codesign', '--force', '--sign', '-', reader_bin], check=True, capture_output=True)
+        subprocess.run(['codesign', '--verify', '--strict', reader_bin], check=True, capture_output=True)
     shutil.copy2(ROOT/'docs/licenses/LibHac-LICENSE.txt', output/'LibHac-LICENSE.txt')
     (output/'manifest.json').write_text(json.dumps(dict(fingerprint=result['fingerprint'], files={p.name:digest(p) for p in output.iterdir() if p.is_file()}), indent=2)+'\n')
     print('Bundled reader:', output)

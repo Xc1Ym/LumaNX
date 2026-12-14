@@ -111,8 +111,10 @@ def find_sdk(c):
     for host in sdk_candidates():
         if not host.is_file(): continue
         ok, output = probe(c, [host, '--list-sdks'], env=sdk_env(c, host), timeout=5)
-        versions = [line.split()[0] for line in output.splitlines() if re.match(r'^10\.\d+\.\d+\s+\[', line)]
-        if ok and versions: return host, sorted(versions, key=lambda x:tuple(map(int,x.split('.'))))[-1]
+        versions = [line.split()[0] for line in output.splitlines() if re.match(r'^(\d+)\.\d+\.\d+\s+\[', line) and int(line.split('.')[0]) >= 10]
+        if ok and versions:
+            preferred = [v for v in versions if v.startswith('10.')] or versions
+            return host, sorted(preferred, key=lambda x:tuple(map(int,x.split('.'))))[-1]
     return None, ''
 
 def prepared_root(c, info):
@@ -230,12 +232,13 @@ def prepare(c):
                     output.mkdir()
                     for name in files: shutil.copy2(shipped/name, output/name)
                 else:
-                    # Upstream may publish its committed universal reader with NativeAOT. LumaNX adds its private
-                    # metadata adapter after copying the source, so build a framework-dependent reader from that
-                    # adapted snapshot; NativeAOT requires a self-contained publish and cannot produce this layout.
-                    c.run([sdk, 'publish', repo/'dm/tools/nx_extract/nx_extract.csproj', '-c', 'Release', '-r', 'osx-arm64', '--self-contained', 'false', '-p:PublishAot=false', '--disable-build-servers', '-p:UseSharedCompilation=false', '--configfile', config, '-o', output, '-v', 'quiet'], env=sdk_env(c,sdk), cwd=repo)
-                for name in ('nx_extract','nx_extract.dll','LibHac.dll','nx_extract.runtimeconfig.json'):
-                    if not (output/name).is_file(): raise Failure('引擎读取工具编译后缺少必需产物。')
+                    # Publish the adapted reader as a native arm64 NativeAOT executable so running
+                    # it needs no bundled .NET runtime.
+                    c.run([sdk, 'publish', repo/'dm/tools/nx_extract/nx_extract.csproj', '-c', 'Release', '-r', 'osx-arm64', '-p:PublishAot=true', '-p:StripSymbols=true', '-p:DebugType=none', '-p:DebugSymbols=false', '--disable-build-servers', '-p:UseSharedCompilation=false', '--configfile', config, '-o', output, '-v', 'quiet'], env=sdk_env(c,sdk), cwd=repo)
+                    for extra in list(output.iterdir()):
+                        if extra.name != 'nx_extract':
+                            shutil.rmtree(extra) if extra.is_dir() else extra.unlink()
+                if not (output/'nx_extract').is_file(): raise Failure('引擎读取工具编译后缺少必需产物。')
                 shutil.copytree(output, stage/'tools/nx_extract')
             from toolchain import probe
             _, usage = probe(c, [stage/'tools/nx_extract/nx_extract'])
