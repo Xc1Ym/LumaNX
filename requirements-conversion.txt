@@ -1,34 +1,10 @@
-# SAK-Mac backend dependencies; nsz source is pinned in scripts/bundle_converter.py.
-Deprecated==3.0.0
-Unidecode==1.4.0
-anyio==4.15.1
-beautifulsoup4==4.15.0
+# Offline SAK-Mac conversion backend dependencies; nsz source is pinned in scripts/bundle_converter.py.
 blessed==1.52.0
-certifi==2026.10.23
-chardet==7.7.0
-charset-normalizer==3.5.2
 colorama==0.4.6
 enlighten==1.14.1
-googletrans==4.0.2
-h11==0.16.0
-h2==4.4.1
-hpack==4.2.0
-httpcore==1.0.9
-httpx==0.28.1
-hyperframe==6.1.0
-idna==3.20
-jaconv==0.5.0
 jinxed==2.1.0
-pillow==13.0.0
 prefixed==0.9.0
 pycryptodome==4.1.0
-pykakasi==2.3.0
-requests==2.34.2
-soupsieve==3.0.4
 tqdm==4.70.1
-typing_extensions==4.16.0
-ujson==6.0.0
-urllib3==2.8.0
 wcwidth==0.9.3
-wrapt==2.5.1
 zstandard==0.25.0

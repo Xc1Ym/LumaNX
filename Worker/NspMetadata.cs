@@ -107,10 +107,43 @@ static partial class P {
         return candidates.Single(x => x.Kind == kind && (kind == "dlc" ? x.Title : x.Base) == LumaNXTitle.Value
             && x.Version == (kind == "base" ? 0 : LumaNXVersion.Value)).Ncas;
     }
+    sealed class LumaNXPackage {
+        public string TitleId, BaseId, Type, Name, Display;
+        public uint Version;
+        public long ContentSize;
+        public string ContentSizeKind;
+        public Dictionary<string,string> Builds;
+    }
+    static string LumaNXSerialize(List<LumaNXPackage> packages) {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream)) {
+            writer.WriteStartObject();
+            writer.WriteNumber("schema", 2);
+            writer.WriteStartArray("packages");
+            foreach (var pkg in packages) {
+                writer.WriteStartObject();
+                writer.WriteString("titleId", pkg.TitleId);
+                writer.WriteString("baseId", pkg.BaseId);
+                writer.WriteNumber("version", pkg.Version);
+                writer.WriteString("type", pkg.Type);
+                writer.WriteString("name", pkg.Name);
+                writer.WriteString("display", pkg.Display);
+                writer.WriteNumber("contentSize", pkg.ContentSize);
+                writer.WriteString("contentSizeKind", pkg.ContentSizeKind);
+                writer.WriteStartObject("builds");
+                foreach (var kv in pkg.Builds) writer.WriteString(kv.Key, kv.Value);
+                writer.WriteEndObject();
+                writer.WriteEndObject();
+            }
+            writer.WriteEndArray();
+            writer.WriteEndObject();
+        }
+        return System.Text.Encoding.UTF8.GetString(stream.ToArray());
+    }
     static int LumaNXInspect(string[] args) {
         try {
             var keys = ExternalKeyReader.ReadKeyFile(args[0]);
-            var packages = new List<object>();
+            var packages = new List<LumaNXPackage>();
             foreach (var content in LumaNXContents(LumaNXContainer(keys,args[2]))) {
                 string name = "", display = "";
                 var control = Pick(content.Ncas, NcaContentType.Control);
@@ -139,11 +172,11 @@ static partial class P {
                             builds[file.Name] = Convert.ToHexString(header,0x40,16).ToLowerInvariant();
                     }
                 }
-                packages.Add(new { titleId=content.Title.ToString("X16"), baseId=content.Base.ToString("X16"),
-                    version=content.Version, type=content.Kind, name, display, builds,
-                    contentSize=content.ContentSize, contentSizeKind="archives" });
+                packages.Add(new LumaNXPackage { TitleId=content.Title.ToString("X16"), BaseId=content.Base.ToString("X16"),
+                    Version=content.Version, Type=content.Kind, Name=name, Display=display,
+                    ContentSize=content.ContentSize, ContentSizeKind="archives", Builds=builds });
             }
-            Console.WriteLine(JsonSerializer.Serialize(new { schema=2, packages }));
+            Console.WriteLine(LumaNXSerialize(packages));
             return 0;
         } catch (Exception) {
             Console.Error.WriteLine("Game metadata could not be decrypted or verified. Check keys, file integrity and engine format support.");

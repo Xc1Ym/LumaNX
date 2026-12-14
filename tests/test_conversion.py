@@ -191,8 +191,11 @@ class ConversionTests(unittest.TestCase):
                     extra=self.root/'update.nsp';extra.write_text('synthetic update');paths.append(str(extra))
                 self.c.r['conversion'].update(mode=mode,target=target,paths=paths)
                 result=self.run_conversion()
-                self.assertEqual(Path(result['outputFiles'][0]).suffix,'.'+expected)
-                conversion.validate_output(Path(result['outputFiles'][0]))
+                output_file=Path(result['outputFiles'][0])
+                self.assertEqual(output_file.suffix,'.'+expected)
+                if mode=='merge':
+                    self.assertIn(b'"-dmul", "calculate", "-roma", "false"',output_file.read_bytes())
+                conversion.validate_output(output_file)
                 self.assert_isolated()
 
     def test_success_exit_with_errors_empty_invalid_or_linked_output_never_publishes(self):

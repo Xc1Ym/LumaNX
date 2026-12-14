@@ -1,0 +1,367 @@
+diff --git a/py/ztools/Fs/ChromeNacp.py b/py/ztools/Fs/ChromeNacp.py
+index ceaea675..c599f0d1 100644
+--- a/py/ztools/Fs/ChromeNacp.py
++++ b/py/ztools/Fs/ChromeNacp.py
+@@ -10,7 +10,10 @@ import Print
+ 
+ import Keys
+ import re
+-import pykakasi
++try:
++	import pykakasi
++except ImportError:
++	import _offline_kakasi as pykakasi
+ import io
+ indent = 1
+ tabs = '\t' * indent
+diff --git a/py/ztools/Fs/ChromeNca.py b/py/ztools/Fs/ChromeNca.py
+index 19cbcbff..9f505ab3 100644
+--- a/py/ztools/Fs/ChromeNca.py
++++ b/py/ztools/Fs/ChromeNca.py
+@@ -26,10 +26,16 @@ from Fs.BaseFs import BaseFs
+ from Fs.Ticket import Ticket
+ from Fs.Nacp import Nacp
+ import sq_tools
+-import pykakasi
++try:
++	import pykakasi
++except ImportError:
++	import _offline_kakasi as pykakasi
+ from Fs.pyNCA3 import NCA3
+ import io
+-from googletrans import Translator
++try:
++	from googletrans import Translator
++except ImportError:
++	Translator = None
+ 
+ import sq_settings
+ 
+diff --git a/py/ztools/Fs/ChromeNsp.py b/py/ztools/Fs/ChromeNsp.py
+index c0878c67..98d244d7 100644
+--- a/py/ztools/Fs/ChromeNsp.py
++++ b/py/ztools/Fs/ChromeNsp.py
+@@ -38,7 +38,10 @@ from Crypto.Cipher import AES
+ import io
+ import nutdb
+ import textwrap
+-from PIL import Image
++try:
++	from PIL import Image
++except ImportError:
++	Image = None
+ import zstandard
+ from Crypto.Cipher import AES
+ from Crypto.Util import Counter
+diff --git a/py/ztools/Fs/ChromeXci.py b/py/ztools/Fs/ChromeXci.py
+index c639767c..8477fc7f 100644
+--- a/py/ztools/Fs/ChromeXci.py
++++ b/py/ztools/Fs/ChromeXci.py
+@@ -34,7 +34,10 @@ import DBmodule
+ import io
+ import nutdb
+ import textwrap
+-from PIL import Image
++try:
++	from PIL import Image
++except ImportError:
++	Image = None
+ import zstandard
+ from Crypto.Cipher import AES
+ from Crypto.Util import Counter
+diff --git a/py/ztools/Fs/Nacp.py b/py/ztools/Fs/Nacp.py
+index f5acd109..34e3a5c5 100644
+--- a/py/ztools/Fs/Nacp.py
++++ b/py/ztools/Fs/Nacp.py
+@@ -10,7 +10,10 @@ import Print
+ 
+ import Keys
+ import re
+-import pykakasi
++try:
++	import pykakasi
++except ImportError:
++	import _offline_kakasi as pykakasi
+ import io
+ indent = 1
+ tabs = '\t' * indent
+diff --git a/py/ztools/Fs/Nca.py b/py/ztools/Fs/Nca.py
+index d6049f25..9d48436a 100644
+--- a/py/ztools/Fs/Nca.py
++++ b/py/ztools/Fs/Nca.py
+@@ -25,10 +25,16 @@ from Fs.BaseFs import BaseFs
+ from Fs.Ticket import Ticket
+ from Fs.Nacp import Nacp
+ import sq_tools
+-import pykakasi
++try:
++	import pykakasi
++except ImportError:
++	import _offline_kakasi as pykakasi
+ from Fs.pyNCA3 import NCA3
+ import io
+-from googletrans import Translator
++try:
++	from googletrans import Translator
++except ImportError:
++	Translator = None
+ import sq_settings
+ 
+ MEDIA_SIZE = 0x200
+diff --git a/py/ztools/Fs/Nsp.py b/py/ztools/Fs/Nsp.py
+index e22a2510..8dcc716b 100644
+--- a/py/ztools/Fs/Nsp.py
++++ b/py/ztools/Fs/Nsp.py
+@@ -37,7 +37,10 @@ from Crypto.Cipher import AES
+ import io
+ import nutdb
+ import textwrap
+-from PIL import Image
++try:
++	from PIL import Image
++except ImportError:
++	Image = None
+ import zstandard
+ from Crypto.Cipher import AES
+ from Crypto.Util import Counter
+diff --git a/py/ztools/Fs/Xci.py b/py/ztools/Fs/Xci.py
+index c87ce68f..345e4912 100644
+--- a/py/ztools/Fs/Xci.py
++++ b/py/ztools/Fs/Xci.py
+@@ -33,7 +33,10 @@ import DBmodule
+ import io
+ import nutdb
+ import textwrap
+-from PIL import Image
++try:
++	from PIL import Image
++except ImportError:
++	Image = None
+ import zstandard
+ from Crypto.Cipher import AES
+ from Crypto.Util import Counter
+diff --git a/py/ztools/lib/DBmodule.py b/py/ztools/lib/DBmodule.py
+index edf065b8..91afa1b1 100644
+--- a/py/ztools/lib/DBmodule.py
++++ b/py/ztools/lib/DBmodule.py
+@@ -578,11 +578,16 @@ def load(path):
+ 	raise Exception("Empty collection without header. Cannot determine whether it is a list or a dict.")
+ 	
+ import csv
+-import chardet
++try:
++	import chardet
++except ImportError:
++	chardet = None
+ #from chardet.universaldetector import UniversalDetector
+ #import cchardet as chardet
+ 
+ def detectEncoding(path):
++	if chardet is None:
++		return 'utf-8'
+ 	with open(path, 'rb') as f:
+ 		res = chardet.detect( f.read(10*1024*1024) )
+ 	print(res)
+diff --git a/py/ztools/lib/File_chunk.py b/py/ztools/lib/File_chunk.py
+index c0d27280..f9127fb2 100644
+--- a/py/ztools/lib/File_chunk.py
++++ b/py/ztools/lib/File_chunk.py
+@@ -38,7 +38,10 @@ from Crypto.Cipher import AES
+ import io
+ import nutdb
+ import textwrap
+-from PIL import Image
++try:
++	from PIL import Image
++except ImportError:
++	Image = None
+ from Utils import bytes2human
+ 
+ class SectionTableEntry:
+diff --git a/py/ztools/lib/File_chunk2.py b/py/ztools/lib/File_chunk2.py
+index 5b7ef1f4..b32e7d6a 100644
+--- a/py/ztools/lib/File_chunk2.py
++++ b/py/ztools/lib/File_chunk2.py
+@@ -43,7 +43,10 @@ from Crypto.Cipher import AES
+ import io
+ import nutdb
+ import textwrap
+-from PIL import Image
++try:
++	from PIL import Image
++except ImportError:
++	Image = None
+ from Utils import bytes2human
+ from nutFs.Rom import Rom
+ 
+diff --git a/py/ztools/lib/Title.py b/py/ztools/lib/Title.py
+index 3357c3c9..cb9d0636 100644
+--- a/py/ztools/lib/Title.py
++++ b/py/ztools/lib/Title.py
+@@ -6,8 +6,14 @@ import json
+ import Titles
+ import Print
+ 
+-from bs4 import BeautifulSoup
+-import requests
++try:
++	from bs4 import BeautifulSoup
++except ImportError:
++	BeautifulSoup = None
++try:
++	import requests
++except ImportError:
++	requests = None
+ import time
+ import datetime
+ import calendar
+@@ -19,7 +25,7 @@ import Config
+ try:
+ 	from PIL import Image
+ except ImportError:
+-	import Image
++	Image = None
+ 
+ global grabUrlInit
+ global urlCache
+diff --git a/py/ztools/lib/_offline_kakasi.py b/py/ztools/lib/_offline_kakasi.py
+new file mode 100644
+index 00000000..7ae335ed
+--- /dev/null
++++ b/py/ztools/lib/_offline_kakasi.py
+@@ -0,0 +1,9 @@
++class _Converter:
++    def do(self, text):
++        return text
++
++class kakasi:
++    def setMode(self, *args, **kwargs):
++        pass
++    def getConverter(self):
++        return _Converter()
+diff --git a/py/ztools/lib/listmanager.py b/py/ztools/lib/listmanager.py
+index da7384d3..5df01271 100644
+--- a/py/ztools/lib/listmanager.py
++++ b/py/ztools/lib/listmanager.py
+@@ -832,7 +832,10 @@ def calculate_name(filelist,romanize=True,ext='.xci'):
+ 	else:
+ 		endname=ctitl+' '+dlcid+' '+dlcver+' '+ccount
+ 	if romanize == True:
+-		import pykakasi	
++		try:
++			import pykakasi
++		except ImportError:
++			import _offline_kakasi as pykakasi
+ 		kakasi = pykakasi.kakasi()
+ 		kakasi.setMode("H", "a")
+ 		kakasi.setMode("K", "a")
+diff --git a/py/ztools/lib/nutdb.py b/py/ztools/lib/nutdb.py
+index b1b81f30..403f4503 100644
+--- a/py/ztools/lib/nutdb.py
++++ b/py/ztools/lib/nutdb.py
+@@ -1,19 +1,31 @@
+ from urllib.request import urlopen
+-import requests
++try:
++	import requests
++except ImportError:
++	requests = None
+ try:
+ 	import ujson as json
+ except:
+ 	import json
+ import Hex
+ from binascii import hexlify as hx, unhexlify as uhx
+-import pykakasi
++try:
++	import pykakasi
++except ImportError:
++	import _offline_kakasi as pykakasi
+ import os
+ import Print
+ from tqdm import tqdm
+ import time
+ import csv
+-import chardet
+-from googletrans import Translator
++try:
++	import chardet
++except ImportError:
++	chardet = None
++try:
++	from googletrans import Translator
++except ImportError:
++	Translator = None
+ import ast
+ from difflib import SequenceMatcher
+ import re
+diff --git a/py/ztools/lib/workers.py b/py/ztools/lib/workers.py
+index 59322d66..ac7fe2b5 100644
+--- a/py/ztools/lib/workers.py
++++ b/py/ztools/lib/workers.py
+@@ -245,7 +245,10 @@ def concurrent_cache():
+ 				  json_file.write(app_json)	
+ 
+ def kakashi_conv():
+-	import pykakasi
++	try:
++		import pykakasi
++	except ImportError:
++		import _offline_kakasi as pykakasi
+ 	kakasi = pykakasi.kakasi()
+ 	kakasi.setMode("H", "a")
+ 	kakasi.setMode("K", "a")
+diff --git a/py/ztools/nutFs/Xci.py b/py/ztools/nutFs/Xci.py
+index 45fd7b89..b284531a 100644
+--- a/py/ztools/nutFs/Xci.py
++++ b/py/ztools/nutFs/Xci.py
+@@ -29,7 +29,10 @@ import DBmodule
+ import io
+ import nutdb
+ import textwrap
+-from PIL import Image
++try:
++	from PIL import Image
++except ImportError:
++	Image = None
+ 
+ MEDIA_SIZE = 0x200
+ RSA_PUBLIC_EXPONENT = 65537
+diff --git a/py/ztools/squirrel.py b/py/ztools/squirrel.py
+index 4a6326eb..bc9091bb 100644
+--- a/py/ztools/squirrel.py
++++ b/py/ztools/squirrel.py
+@@ -30,7 +30,10 @@ import os
+ import re
+ import io
+ import pathlib
+-import urllib3
++try:
++	import urllib3
++except ImportError:
++	urllib3 = None
+ import json
+ from zipfile import ZipFile
+ 
+@@ -72,7 +75,8 @@ if not os.path.exists(DATABASE_folder):
+ 
+ if __name__ == '__main__':
+ 	try:
+-		urllib3.disable_warnings()
++		if urllib3 is not None:
++			urllib3.disable_warnings()
+ 		parser = argparse.ArgumentParser()
+ 		parser.add_argument('file',nargs='*')
+ 
+@@ -306,7 +310,10 @@ if __name__ == '__main__':
+ 		from tqdm import tqdm
+ 		from datetime import datetime
+ 		import math
+-		import pykakasi
++		try:
++			import pykakasi
++		except ImportError:
++			import _offline_kakasi as pykakasi
+ 		from Fs.pyNCA3 import NCA3
+ 		from shutil import disk_usage				
+ 			

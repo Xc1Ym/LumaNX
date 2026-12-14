@@ -1548,10 +1548,6 @@
     "en": "Dark"
   },
   {
-    "source": ".NET 10 运行时",
-    "en": ".NET 10 runtime"
-  },
-  {
     "source": "Metal 图形设备",
     "en": "Metal graphics device"
   },
@@ -1582,10 +1578,6 @@
   {
     "source": "先完成 Xcode 初始设置，再点击“安装 Metal 编译组件”。下载由 Apple 管理；完成后重新检查。",
     "en": "Finish Xcode initial setup, then click Install Metal compiler. Apple manages the download; check again when it finishes."
-  },
-  {
-    "source": "内置 .NET 10 运行时不可用",
-    "en": "The bundled .NET 10 runtime is unavailable"
   },
   {
     "source": "内置 Python",
@@ -1822,10 +1814,6 @@
   {
     "source": "Python {0} · 应用内置",
     "en": "Python {0} · Bundled with the app"
-  },
-  {
-    "source": "Microsoft.NETCore.App {0} · 应用内置",
-    "en": "Microsoft.NETCore.App {0} · Bundled with the app"
   },
   {
     "source": "打开所选 Xcode，完成许可及必需系统组件设置。若已完成，可先退出并重新打开璃游，或点击“重新检查”。仍未通过时查看下方诊断；确需手动初始化时，先阅读并同意 Xcode 许可再执行修复命令，它会安装系统组件并接受许可。",
@@ -3224,8 +3212,8 @@
     "en": "Native controllers: Switch Pro A / Xbox A / PS cross → game A, with no configuration."
   },
   {
-    "source": "Python、Python 扩展、.NET 运行时、SPIRV-Cross、Zstandard 与 nxnative 随应用提供。首次准备工具无需单独下载引擎或安装 .NET SDK。",
-    "en": "Python, extensions, .NET runtime, SPIRV-Cross, Zstandard and nxnative are included. Initial tool preparation needs no separate engine download or .NET SDK."
+    "source": "Python、Python 扩展、SPIRV-Cross、Zstandard 与 nxnative 随应用提供。首次准备工具无需单独下载引擎或安装 .NET SDK。",
+    "en": "Python, extensions, SPIRV-Cross, Zstandard and nxnative are included. Initial tool preparation needs no separate engine download or .NET SDK."
   },
   {
     "source": "当前引擎未声明 DM_INPUT_CONFIG 支持。自定义映射仅保存，键鼠使用引擎默认操作；原生手柄自动识别不受影响。",

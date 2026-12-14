@@ -889,7 +889,7 @@ struct EnvironmentSetupView: View {
             CompactDisclosure(title:"安装其他环境",symbol:"questionmark.circle") {
                 Text(L("先准备 Mac 运行环境。需要 Apple Silicon、macOS 26 或更新系统、完整 Xcode 和 Metal 编译组件。检查通过后再导入玩家内容。"))
                 Text(L("1. 获取完整 Xcode，打开一次，完成许可与初始组件安装。\n2. 选择 Xcode.app 并重新检查，缺少 Metal 时点击安装。\n3. 展开每项“安装与修复方法”查看具体步骤，全部通过后继续。"))
-                Text(L("Python、Python 扩展、.NET 运行时、SPIRV-Cross、Zstandard 与 nxnative 随应用提供。首次准备工具无需单独下载引擎或安装 .NET SDK。"))
+                Text(L("Python、Python 扩展、SPIRV-Cross、Zstandard 与 nxnative 随应用提供。首次准备工具无需单独下载引擎或安装 .NET SDK。"))
             }.font(.caption).foregroundStyle(.secondary)
         }
     }

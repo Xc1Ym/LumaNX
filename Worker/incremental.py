@@ -330,12 +330,13 @@ def legacy_keys(c, root, game, target):
     if ready.get('fingerprint')!=fp or not isinstance(ready.get('files'),dict): return {}
     from engine import source_hash
     if not source.is_dir() or source_hash(source)!=ready.get('snapshotHash'): return {}
-    # .NET embeds build-location information in nx_extract.dll. A new private
-    # path alone changes its bytes, although its verified source is identical.
-    # Track its source, compiler and LibHac instead of that incidental DLL hash.
+    # .NET embeds build-location information in nx_extract.dll (legacy) or the
+    # native binary. Track its source, compiler and verified reader artifact.
     library=source.parent/'tools/nx_extract/LibHac.dll'
-    if not library.is_file() or digest(library)!=ready.get('files',{}).get('tools/nx_extract/LibHac.dll'): return {}
-    tools=tools|dict(readerLibrary=digest(library),readerSDK=ready.get('sdk',''))
+    reader_file=library if library.is_file() else source.parent/'tools/nx_extract/nx_extract'
+    rel='tools/nx_extract/'+reader_file.name
+    if not reader_file.is_file() or digest(reader_file)!=ready.get('files',{}).get(rel): return {}
+    tools=tools|dict(readerLibrary=digest(reader_file),readerSDK=ready.get('sdk',''))
     graph=Graph(source,root,game,tools,strategy,target)
     saved=checkpoints(root/'checkpoints.json')
     return {name:graph.key(name,saved) for name in saved}

@@ -124,8 +124,25 @@ class ExternalEngineTests(unittest.TestCase):
         before=engine.source_hash(self.source)
         with patch('engine.find_sdk',return_value=(Path('/sdk/dotnet'),'10.0.101')),patch.object(self.c,'run',side_effect=Failure('compile failure')) as run,contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(Failure,'compile failure'):engine.prepare(self.c)
-        self.assertIn('-p:PublishAot=false',run.call_args.args[0])
+        self.assertIn('-p:PublishAot=true',run.call_args.args[0])
         self.assertEqual(before,engine.source_hash(self.source))
         self.assertFalse(list(self.c.private.glob('engines/.partial-*')))
+
+    def test_find_sdk_prefers_official_dotnet_10_across_hosts(self):
+        brew=self.root/'opt/homebrew/opt/dotnet/libexec/dotnet'
+        official=self.root/'usr/local/share/dotnet/dotnet'
+        for host in (brew,official):
+            host.parent.mkdir(parents=True,exist_ok=True);host.write_text('fixture')
+        def fake_probe(c,args,**kw):
+            host=Path(args[0])
+            if host==brew: return True,'11.0.101 [/opt/homebrew]\n10.0.102 [/opt/homebrew]'
+            if host==official: return True,'10.0.101 [/usr/local/share/dotnet]'
+            return False,''
+        with patch('engine.sdk_candidates',return_value=[brew,official]),patch('toolchain.probe',side_effect=fake_probe):
+            self.assertEqual(engine.find_sdk(self.c),(official,'10.0.101'))
+        def fake_probe_only_11(c,args,**kw):
+            return (True,'11.0.101 [/usr/local/share/dotnet]') if Path(args[0])==official else (False,'')
+        with patch('engine.sdk_candidates',return_value=[brew,official]),patch('toolchain.probe',side_effect=fake_probe_only_11):
+            self.assertEqual(engine.find_sdk(self.c),(official,'11.0.101'))
 
 if __name__=='__main__':unittest.main()

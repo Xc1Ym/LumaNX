@@ -254,7 +254,7 @@ def _convert(c, value, inputs, output, *, keys=None, persist_output=True):
                     args=['-c',script,str(root/'python'),str(ztools),'-o',str(folder),'-t','cnsp' if mode=='merge' and target=='nsp' else target]
                     if mode=='merge':
                         listing=work/'inputs.txt';listing.write_text('\n'.join(map(str,files))+'\n')
-                        args+=['-tfile',str(listing),'-dmul','calculate']
+                        args+=['-tfile',str(listing),'-dmul','calculate','-roma','false']
                     else: args+=['-dc',str(files[0])]
                     expected={'.'+target}
                 progress=Progress(c)

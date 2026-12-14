@@ -141,8 +141,11 @@ def tools(c,target='macos'):
     prepared = prepared_tools(c,info)
     result['engineSource'] = info['fingerprint']; result['engine'] = info['fingerprint']
     result['inputConfig'] = info['inputConfig']
-    result['reader'] = digest(prepared/'tools/nx_extract/nx_extract.dll')
-    result['readerLibrary'] = digest(prepared/'tools/nx_extract/LibHac.dll')
+    reader_bin = prepared/'tools/nx_extract/nx_extract'
+    reader_dll = prepared/'tools/nx_extract/nx_extract.dll'
+    lib_dll = prepared/'tools/nx_extract/LibHac.dll'
+    result['reader'] = digest(reader_dll if reader_dll.is_file() else reader_bin)
+    result['readerLibrary'] = digest(lib_dll if lib_dll.is_file() else reader_bin)
     result['readerSDK'] = read(prepared/'ready.json',{}).get('sdk','')
     if target == 'ios':
         from ipa import environment

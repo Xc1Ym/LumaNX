@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Collect a relocatable runtime on an Apple Silicon release builder.
 
-Requires Homebrew python@3.14/spirv-cross/zstd and .NET 10 SDK on PATH.
+Requires Homebrew python@3.14/spirv-cross/zstd on PATH.
 Players do not install these dependencies. Paths are discovered automatically.
 """
 import argparse
@@ -66,9 +66,8 @@ def macho(p):
 
 def build(out):
     brew = shutil.which('brew')
-    dotnet_bin = shutil.which('dotnet')
-    if not brew or not dotnet_bin:
-        raise RuntimeError('Release builder requires Homebrew and .NET 10 SDK on PATH.')
+    if not brew:
+        raise RuntimeError('Release builder requires Homebrew on PATH.')
     prefixes = {name:pathlib.Path(output([brew, '--prefix', name])).resolve()
                 for name in ('python@3.14', 'spirv-cross', 'zstd')}
     python_bin = prefixes['python@3.14']/'bin/python3.14'
@@ -76,11 +75,6 @@ def build(out):
     installed = pathlib.Path(os.environ.get('LUMADOCK_SITE_PACKAGES', str(ROOT/'work/python-venv/lib/python3.14/site-packages')))
     if not (python/'Python').is_file() or not installed.is_dir():
         raise RuntimeError('Expected Homebrew framework Python and work/python-venv; see README.')
-    dotnet = pathlib.Path(os.environ.get('DOTNET_ROOT', str(pathlib.Path(dotnet_bin).resolve().parent)))
-    runtimes = [p for p in (dotnet/'shared/Microsoft.NETCore.App').glob('10.*') if re.fullmatch(r'10\.\d+\.\d+',p.name)]
-    if not runtimes:
-        raise RuntimeError('The selected DOTNET_ROOT has no .NET 10 runtime.')
-    version = max(runtimes, key=lambda p:tuple(int(x) for x in p.name.split('.')))
     cp(python, out/'python')
     site = out/'python/lib/python3.14/site-packages'
     site.mkdir(parents=True, exist_ok=True)
@@ -92,10 +86,6 @@ def build(out):
     (out/'bin').mkdir()
     for name in ('spirv-cross', 'zstd'):
         cp(prefixes[name]/'bin'/name, out/'bin'/name)
-    cp(version, out/'dotnet/shared/Microsoft.NETCore.App'/version.name)
-    cp(dotnet/'host', out/'dotnet/host')
-    cp(dotnet/'dotnet', out/'dotnet/dotnet')
-    (out/'bin/dotnet').symlink_to('../dotnet/dotnet')
     converter=ROOT/'work/Converter'
     if not (converter/'manifest.json').is_file():
         raise RuntimeError('Run scripts/bundle_converter.py before collecting the runtime.')
@@ -124,10 +114,10 @@ def build(out):
                         shutil.copy2(source, target)
                         todo.append(target)
             elif dep.startswith('@rpath/') and p.name == 'zstd':
-                source = prefixes['zstd']/'lib'/pathlib.Path(dep).name
+                source = (prefixes['zstd']/'lib'/pathlib.Path(dep).name).resolve()
                 target = libs/source.name
                 if not target.exists():
-                    shutil.copy2(source.resolve(), target)
+                    shutil.copy2(source, target)
                     todo.append(target)
             if target:
                 run(['install_name_tool', '-change', dep, '@loader_path/'+os.path.relpath(target, p.parent), p],
@@ -144,13 +134,11 @@ def build(out):
         if p.name not in ('python3', 'python3.14'):
             p.unlink()
     # Resources/Python.app is required by the framework launcher.
-    env = dict(os.environ, DOTNET_ROOT=str(out/'dotnet'), PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
+    env = dict(os.environ, PYTHONNOUSERSITE='1', PYTHONDONTWRITEBYTECODE='1')
     run([out/'python/bin/python3', '-B', '-I', '-c', 'import capstone,lz4.block,fontTools,zbic,ctypes,zlib,hashlib; from compression import zstd; assert zbic.decompress(zbic.compress(b"LumaNX"))==b"LumaNX"; assert zstd.decompress(zstd.compress(b"NUP"))==b"NUP"; print("Portable Python dependencies OK")'], env=env)
-    run([out/'bin/dotnet', '--list-runtimes'], env=env)
     licenses = out/'licenses'
     retain_zbic_sources(out)
     for src, name in [(prefixes['python@3.14']/'LICENSE', 'Python-LICENSE.txt'),
-                      (dotnet/'LICENSE.txt', 'dotnet-LICENSE.txt'), (dotnet/'ThirdPartyNotices.txt', 'dotnet-ThirdPartyNotices.txt'),
                       (prefixes['spirv-cross']/'LICENSE', 'SPIRV-Cross-LICENSE.txt'),
                       (prefixes['zstd']/'LICENSE', 'Zstandard-LICENSE.txt')]:
         shutil.copy2(src, licenses/name)
@@ -163,7 +151,7 @@ def build(out):
     versions = json.loads(output([out/'python/bin/python3', '-B', '-I', '-c',
         'import json,sys,importlib.metadata as m; print(json.dumps(dict(python=sys.version.split()[0], **{p:m.version(p) for p in ["capstone","lz4","fonttools","zbic"]})))']))
     if versions['zbic']!=ZBIC_VERSION: raise RuntimeError('ZBIC version differs from its bundled source')
-    versions.update(dotnet=version.name, spirvCross=output([brew, 'list', '--versions', 'spirv-cross']), zstd=output([brew, 'list', '--versions', 'zstd']))
+    versions.update(spirvCross=output([brew, 'list', '--versions', 'spirv-cross']), zstd=output([brew, 'list', '--versions', 'zstd']))
     (out/'versions.json').write_text(json.dumps(versions, indent=2))
     print('Portable native runtime files:',verify_portable_runtime(out))
 

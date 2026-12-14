@@ -113,7 +113,7 @@ def inspect_environment(c):
     versions = {}
     try:
         versions = read(runtime/'versions.json')
-        manifest_ok = isinstance(versions, dict) and all(isinstance(versions.get(k),str) and versions[k] for k in ('python','capstone','lz4','fonttools','zbic','dotnet','spirvCross','zstd'))
+        manifest_ok = isinstance(versions, dict) and all(isinstance(versions.get(k),str) and versions[k] for k in ('python','capstone','lz4','fonttools','zbic','spirvCross','zstd'))
     except (OSError, ValueError):
         manifest_ok = False
     add('内置组件清单', manifest_ok, '验证随应用提供的组件版本清单', repair, 'reinstall', 'bundled', location=runtime/'versions.json')
@@ -142,11 +142,6 @@ def inspect_environment(c):
     except (ValueError, AttributeError, TypeError):
         ok = False
     add('Python 扩展', ok, 'capstone / lz4 / fontTools：加载、版本及基本功能检查', repair, 'reinstall', 'bundled', detail=output, location=runtime/'python')
-    dotnet = runtime/'bin/dotnet'
-    ok, output = probe(c, [dotnet, '--list-runtimes'])
-    ok = ok and isinstance(versions.get('dotnet'),str) and versions['dotnet'].startswith('10.') and any(
-        line.startswith('Microsoft.NETCore.App '+versions['dotnet']+' ') and str((runtime/'dotnet/shared/Microsoft.NETCore.App').resolve()) in line for line in output.splitlines())
-    add('.NET 10 运行时', ok, f'Microsoft.NETCore.App {versions["dotnet"]} · 应用内置' if ok else '内置 .NET 10 运行时不可用', repair, 'reinstall', 'bundled', detail=output, location=runtime/'dotnet')
     from engine import inspect_source, prepared_tools, find_sdk, HELP, SDK_HELP, TOOLS_HELP
     info = None
     try:
