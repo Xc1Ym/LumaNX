@@ -99,7 +99,7 @@ struct ContentView: View {
                     List(selection:$store.selectedGame) {
                         ForEach(store.games.filter {search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || ($0.titleId ?? $0.id).localizedCaseInsensitiveContains(search)}) { game in
                             HStack(spacing:16) {
-                                GameCover(game:game).frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:12)).accessibilityHidden(true)
+                                GameCover(game:game).frame(width:76,height:76).clipShape(RoundedRectangle(cornerRadius:12)).accessibilityHidden(true).coverMenu(game)
                                 VStack(alignment:.leading,spacing:8) {
                                     Text(game.name).font(.headline).lineLimit(2)
                                     if game.titleId != nil {
@@ -135,6 +135,19 @@ struct ContentView: View {
             if let game = store.selected {GameDetail(game:game).frame(width:360).contentCard(22)}
         }.padding(24).onDrop(of:[UTType.fileURL],isTargeted:nil) { providers in
             let group=DispatchGroup();let urls=DroppedURLs();for provider in providers {group.enter();_ = provider.loadObject(ofClass:URL.self){url,_ in if let url{urls.append(url)};group.leave()}};group.notify(queue:.main){store.addGames(urls.result())};return true
+        }
+    }
+}
+extension View {
+    func coverMenu(_ game:Game) -> some View { modifier(CoverMenu(game:game)) }
+}
+struct CoverMenu: ViewModifier {
+    @EnvironmentObject var store:Store
+    let game:Game
+    func body(content:Content) -> some View {
+        content.contextMenu {
+            Button(L("更换封面…")) { store.chooseCover(game) }
+                .disabled(store.preferences.library.isEmpty)
         }
     }
 }
@@ -174,7 +187,7 @@ struct GameDetail: View {
         GlassEffectContainer(spacing:12) {
         VStack(alignment:.leading,spacing:12) {
             HStack(alignment:.top,spacing:12) {
-                GameCover(game:game).frame(width:64,height:64).clipShape(RoundedRectangle(cornerRadius:12)).accessibilityHidden(true)
+                GameCover(game:game).frame(width:64,height:64).clipShape(RoundedRectangle(cornerRadius:12)).accessibilityHidden(true).coverMenu(game)
                 VStack(alignment:.leading,spacing:6) {
                     Text(game.name).font(.headline).lineLimit(3).fixedSize(horizontal:false,vertical:true)
                     Text(displayedVersion).font(.callout).foregroundStyle(.secondary)

@@ -41,6 +41,7 @@ def main():
         ops['compactCache'] = compact_cache.compact
         ops['storageReport'] = storage_report.report
         ops['fetchCovers'] = cover_art.fetch
+        ops['replaceCover'] = cover_art.replace
         ops.update(compressAssets=asset_storage.compress,uncompressAssets=asset_storage.uncompress)
         ops.update(archiveGame=runtime_archive.archive,restoreGame=runtime_archive.restore,publishNAS=nas_play.publish,restoreNAS=nas_play.restore_local,publishNASSources=nas_play.publish_sources)
         ops.update(backupSave=recovery.backup,restoreSave=recovery.restore,listRecovery=recovery.list_recovery,activateRelease=recovery.activate)

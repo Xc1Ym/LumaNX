@@ -415,6 +415,17 @@ final class WorkerOutput: @unchecked Sendable {
         }
     }
 
+    func chooseCover(_ game: Game) {
+        let panel = NSOpenPanel()
+        panel.title = L("选择封面图片")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.png,.jpeg]
+        panel.prompt = L("选择")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        worker("replaceCover",extra:["gameId":game.id,"path":url.path],visible:false) { _ in self.refresh() }
+    }
+
     private func fetchMissingCovers() {
         guard downloadCovers, !preferences.library.isEmpty else { return }
         let library = preferences.library

@@ -8,7 +8,7 @@ import tempfile
 import time
 import urllib.request
 
-from core import atomic, read
+from core import Failure, atomic, read
 
 SIZE = 256
 INDEX_URL = 'https://raw.githubusercontent.com/blawar/titledb/master/US.en.json'
@@ -129,3 +129,18 @@ def fetch(c):
         else: absent.append(game['id']); misses[game['id']] = now
     atomic(misses_path, misses)
     return dict(fetched=fetched, missing=absent)
+
+
+def replace(c):
+    """Use an image the user chose (gameId, path) as the game's cover."""
+    game, path = c.r.get('gameId'), Path(c.r.get('path') or '')
+    if game not in {g['id'] for g in c.catalog().get('games', [])}: raise Failure('找不到此游戏。')
+    if not path.is_file() or path.stat().st_size > MAX_IMAGE: raise Failure('请选择小于 12 MB 的图片文件。')
+    cover = c.library/'games'/game/'cover.jpg'
+    if cover.parent.resolve() != cover.parent or cover.is_symlink(): raise Failure('找不到此游戏。')
+    cover.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.cover-', dir=cover.parent) as directory:
+        staged = Path(directory)/'cover.jpg'
+        if not square(path.read_bytes(), staged): raise Failure('无法读取此图片。请选择 JPEG 或 PNG 文件。')
+        os.replace(staged, cover)
+    return dict(fetched=[game])
