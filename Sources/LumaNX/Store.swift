@@ -699,7 +699,7 @@ final class WorkerOutput: @unchecked Sendable {
             guard !suspension.hasPendingCleanup else { error = "Unable to resume the task. Please retry Resume."; return }
             suspensions[task.id] = nil
             if tasks[index].state == "paused" { tasks[index].state = "running" }
-        } else if let identity = workerIdentities[task.id] {
+        } else if let identity = workerIdentity(task.id) {
             let suspension = TaskSuspension()
             do {
                 try suspension.guardAgainstAppExit(python:pythonExecutable(),script:resources.appendingPathComponent("Worker/task_pause_guardian.py"),root:identity)
@@ -720,12 +720,22 @@ final class WorkerOutput: @unchecked Sendable {
         persistTask(tasks[index])
     }
 
+    /// The worker launcher execs into Python.app right after `run()`, which advances the
+    /// kernel's PID generation. Refresh the token while `Process` still holds the unreaped child.
+    private func workerIdentity(_ id: String) -> TaskSuspension.Identity? {
+        guard let saved = workerIdentities[id] else { return nil }
+        guard let process = processes[id], process.isRunning, process.processIdentifier == saved.pid,
+              let live = TaskSuspension.current(saved) else { return saved }
+        workerIdentities[id] = live
+        return live
+    }
+
     private func stopWorker(_ id: String) throws {
         if let suspension = suspensions[id] {
             try suspension.cancel()
             guard !suspension.hasPendingCleanup else { throw POSIXError(.EAGAIN) }
             suspensions[id] = nil
-        } else if let identity = workerIdentities[id] {
+        } else if let identity = workerIdentity(id) {
             try TaskSuspension.signal(identity,SIGTERM)
         }
     }

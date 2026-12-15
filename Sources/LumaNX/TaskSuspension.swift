@@ -41,6 +41,16 @@ final class TaskSuspension {
         return Identity(token:withUnsafeBytes(of:&token) { Array($0.bindMemory(to:UInt32.self)) })
     }
 
+    /// A launcher that execs (the framework `python3` stub re-execs Python.app) gets a new
+    /// PID generation, so a token taken right after launch goes stale. Accept the live token
+    /// only when everything but the generation matches; the caller must still hold the
+    /// unreaped child so the PID cannot have been reused.
+    static func current(_ saved: Identity) -> Identity? {
+        guard saved.token.count == 8, let live = identity(saved.pid), live.token.count == 8,
+              Array(live.token[0..<7]) == Array(saved.token[0..<7]), live.token[7] >= saved.token[7] else { return nil }
+        return live
+    }
+
     @discardableResult
     static func signal(_ identity: Identity, _ signal: Int32) throws -> Bool {
         guard let auditSignal, identity.token.count == 8 else { throw POSIXError(.ENOTSUP) }

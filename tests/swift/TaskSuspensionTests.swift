@@ -33,6 +33,25 @@ final class TaskSuspensionTests: XCTestCase {
         Thread.sleep(forTimeInterval:0.25)
         XCTAssertGreaterThan(try Data(contentsOf:output).count,paused.count)
     }
+    func testLauncherExecAdvancesGenerationAndCurrentTokenStillPauses() throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath:"/bin/sh")
+        process.arguments = ["-c","sleep 0.3; exec /bin/sleep 30"]
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        let launched = try XCTUnwrap(TaskSuspension.identity(process.processIdentifier))
+        Thread.sleep(forTimeInterval:0.8)
+        let live = try XCTUnwrap(TaskSuspension.current(launched))
+        XCTAssertNotEqual(live,launched,"exec must advance the PID generation")
+        XCTAssertThrowsError(try TaskSuspension().pause(launched))
+        var foreign = launched.token; foreign[1] &+= 1
+        XCTAssertNil(TaskSuspension.current(.init(token:foreign)))
+        let suspension = TaskSuspension()
+        try suspension.pause(live)
+        XCTAssertEqual(suspension.stopped,[live])
+        suspension.resume()
+        XCTAssertFalse(suspension.hasPendingCleanup)
+    }
     func testResumeKeepsFailedCleanupForRetry() throws {
         let process = Process()
         process.executableURL = URL(fileURLWithPath:"/bin/sleep")
