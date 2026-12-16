@@ -8,7 +8,7 @@ import tempfile
 import time
 import urllib.request
 
-from core import atomic, read
+from core import Failure, atomic, contained, read
 
 SIZE = 256
 INDEX_URL = 'https://raw.githubusercontent.com/blawar/titledb/master/US.en.json'
@@ -17,6 +17,8 @@ INDEX_DAYS = 30
 MISS_DAYS = 7
 MAX_INDEX = 400 << 20
 MAX_IMAGE = 12 << 20
+GAME_ID = r'[0-9A-F]{16}'
+CUSTOM = 'cover-custom.jpg'
 TIMEOUT = 60
 DAY = 86400
 USER_AGENT = 'LumaNX'
@@ -97,11 +99,20 @@ def square(data, destination):
     return True
 
 
+def current(library, game):
+    """The cover to show: the user's own image, else the package or downloaded artwork."""
+    folder = library/'games'/game
+    custom = folder/CUSTOM
+    if custom.is_file() and not custom.is_symlink(): return custom
+    cover = folder/'cover.jpg'
+    return cover if cover.exists() else None
+
+
 def missing(c, ids):
     wanted = set(ids)
     for game in c.catalog().get('games', []):
         title = game['id']
-        if game.get('hidden') or title not in wanted or not re.fullmatch(r'[0-9A-F]{16}', title):
+        if game.get('hidden') or title not in wanted or not re.fullmatch(GAME_ID, title):
             continue
         cover = c.library/'games'/title/'cover.jpg'
         if cover.parent.resolve() == cover.parent and not (cover.exists() or cover.is_symlink()):
@@ -129,3 +140,22 @@ def fetch(c):
         else: absent.append(game['id']); misses[game['id']] = now
     atomic(misses_path, misses)
     return dict(fetched=fetched, missing=absent)
+
+
+def replace(c):
+    """Use an image the user chose (gameId, path) as the game's cover.
+
+    It is stored beside cover.jpg, which imports and downloads keep managing."""
+    game, path = c.game()['id'], Path(c.r.get('path') or '')
+    if not re.fullmatch(GAME_ID, game): raise Failure('找不到此游戏。')
+    if not path.is_file() or path.stat().st_size > MAX_IMAGE: raise Failure('请选择小于 12 MB 的图片文件。')
+    cover = c.library/'games'/game/CUSTOM
+    if contained(c.library, cover.parent) != cover.parent or cover.is_symlink(): raise Failure('找不到此游戏。')
+    cover.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='.cover-', dir=cover.parent) as directory:
+        staged = Path(directory)/'cover.jpg'
+        if not square(path.read_bytes(), staged): raise Failure('无法读取此图片。请选择 JPEG 或 PNG 文件。')
+        # The library may have been unplugged or swapped while the image was converted.
+        c.check()
+        os.replace(staged, cover)
+    return dict(fetched=[game])

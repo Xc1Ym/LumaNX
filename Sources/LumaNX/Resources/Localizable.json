@@ -4258,5 +4258,25 @@
   {
     "source": "独立安装需要支持生成版本配置的引擎。",
     "en": "Separate installations require an engine that can derive a game profile."
+  },
+  {
+    "source": "更换封面…",
+    "en": "Change Cover…"
+  },
+  {
+    "source": "选择封面图片",
+    "en": "Choose Cover Image"
+  },
+  {
+    "source": "找不到此游戏。",
+    "en": "Game not found."
+  },
+  {
+    "source": "请选择小于 12 MB 的图片文件。",
+    "en": "Choose an image file smaller than 12 MB."
+  },
+  {
+    "source": "无法读取此图片。请选择 JPEG 或 PNG 文件。",
+    "en": "Could not read this image. Choose a JPEG or PNG file."
   }
 ]
