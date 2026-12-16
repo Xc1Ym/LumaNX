@@ -316,6 +316,7 @@ def catalog(c):
     from incremental import pipeline_version
     pipeline=pipeline_version()
     from derived import supported as supports_derived
+    from cover_art import current as current_cover
     independent_supported = bool(selected_engine and any(g.get('independentSource') for g in cat['games'])
                                  and supports_derived(c.engine))
     for g in cat['games']:
@@ -333,7 +334,7 @@ def catalog(c):
         g['sourcesOnNAS']=any(p.get('nasSource') for p in g['packages'])
         g['localManagedSourceSize']=sum({p['path']:p.get('size',0) for p in g['packages'] if not p.get('nasSource')}.values())
         manifest=read(c.library/'games'/g['id']/'current/manifest.json',{})
-        cover=c.library/'games'/g['id']/'cover.jpg'; g['cover']=str(cover) if cover.exists() else ''
+        cover=current_cover(c.library,g['id']); g['cover']=str(cover) if cover else ''
         nas_runtime=g.get('nasRuntime',{}) if not manifest else {}
         g['playingFromNAS']=bool(nas_runtime)
         if nas_path := nas_runtime.get('path'):

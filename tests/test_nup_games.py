@@ -101,6 +101,23 @@ class NupGameTests(unittest.TestCase):
         self.assertTrue(self.imported()['imports'][0]['duplicate']);self.assertFalse(self.c.keys.exists())
         self.assertFalse((self.c.private/'keys/status.json').exists())
 
+    def test_custom_cover_survives_importing_the_same_package_again(self):
+        import cover_art
+        def shown():
+            return Path(self.quiet(library.catalog,self.c)['games'][0]['cover'] or '/missing')
+        for icon in (ICON,None):
+            with self.subTest(icon=bool(icon)):
+                self.meta=tlv([(2,self.nacp)]+([(3,icon)] if icon else []));self.write();self.imported()
+                custom=self.c.library/'games'/TITLE/cover_art.CUSTOM;custom.write_bytes(b'chosen by the player')
+                self.assertEqual(shown().read_bytes(),b'chosen by the player')
+                self.assertTrue(self.imported()['imports'][0]['duplicate'])
+                self.assertEqual(shown().read_bytes(),b'chosen by the player')
+                # The package keeps managing its own artwork underneath.
+                package=self.c.library/'games'/TITLE/'cover.jpg'
+                self.assertEqual(package.read_bytes() if package.exists() else None,icon)
+                custom.unlink()
+                self.assertEqual(shown().exists(),bool(icon))
+
     def test_mixed_folder_requires_keys_before_any_import(self):
         self.c.r['paths']=[str(self.root)];(self.root/'game.nsp').write_bytes(b'synthetic')
         self.assertTrue(self.quiet(library.scan_import,self.c)['requiresKeys'])
