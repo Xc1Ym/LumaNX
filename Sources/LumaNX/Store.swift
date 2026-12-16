@@ -710,9 +710,11 @@ final class WorkerOutput: @unchecked Sendable {
             guard !suspension.hasPendingCleanup else { error = "Unable to resume the task. Please retry Resume."; return }
             suspensions[task.id] = nil
             if tasks[index].state == "paused" { tasks[index].state = "running" }
-        } else if let identity = workerIdentities[task.id] {
+        } else {
             let suspension = TaskSuspension()
             do {
+                // A worker that has just exited is finished by its termination handler.
+                guard let identity = try workerIdentity(task.id) else { return }
                 try suspension.guardAgainstAppExit(python:pythonExecutable(),script:resources.appendingPathComponent("Worker/task_pause_guardian.py"),root:identity)
                 try suspension.pause(identity)
             } catch {
@@ -731,13 +733,32 @@ final class WorkerOutput: @unchecked Sendable {
         persistTask(tasks[index])
     }
 
+    /// The worker launcher execs into Python.app right after `run()`, which advances the
+    /// kernel's PID generation, so refresh the token before using it. Returns nil when the
+    /// worker has exited, and throws when it is running but can't be confirmed as the original.
+    private func workerIdentity(_ id: String) throws -> TaskSuspension.Identity? {
+        guard let process = processes[id], process.isRunning else { return nil }
+        guard let saved = workerIdentities[id], process.processIdentifier == saved.pid,
+              let live = TaskSuspension.current(saved) else {
+            if TaskSuspension.hasExited(process.processIdentifier) { return nil }
+            throw POSIXError(.ESRCH)
+        }
+        workerIdentities[id] = live
+        return live
+    }
+
     private func stopWorker(_ id: String) throws {
         if let suspension = suspensions[id] {
             try suspension.cancel()
             guard !suspension.hasPendingCleanup else { throw POSIXError(.EAGAIN) }
             suspensions[id] = nil
-        } else if let identity = workerIdentities[id] {
-            try TaskSuspension.signal(identity,SIGTERM)
+        } else {
+            // The worker can exec between the refresh and the signal, so refresh again if refused.
+            for _ in 0..<3 {
+                guard let identity = try workerIdentity(id) else { return }
+                if try TaskSuspension.signal(identity,SIGTERM) { return }
+            }
+            throw POSIXError(.ESRCH)
         }
     }
 
