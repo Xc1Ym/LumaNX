@@ -45,7 +45,10 @@ final class TaskSuspensionTests: XCTestCase {
         XCTAssertNotEqual(live,launched,"exec must advance the PID generation")
         XCTAssertThrowsError(try TaskSuspension().pause(launched))
         var foreign = launched.token; foreign[1] &+= 1
-        XCTAssertNil(TaskSuspension.current(.init(token:foreign)))
+        XCTAssertNil(TaskSuspension.current(.init(token:foreign,started:launched.started)))
+        XCTAssertEqual(live.started,launched.started,"exec must keep the process start time")
+        XCTAssertNil(TaskSuspension.current(.init(token:launched.token,started:launched.started - 1)),
+                     "A later process that reuses the PID must be rejected")
         let suspension = TaskSuspension()
         try suspension.pause(live)
         XCTAssertEqual(suspension.stopped,[live])
@@ -73,6 +76,40 @@ final class TaskSuspensionTests: XCTestCase {
         rejectResume = false
         suspension.resume()
         XCTAssertFalse(suspension.hasPendingCleanup)
+    }
+
+    func testCancelReportsUndeliveredTerminationAndStaysRetryable() throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath:"/bin/sleep")
+        process.arguments = ["30"]
+        try process.run()
+        defer { if process.isRunning { kill(process.processIdentifier,SIGKILL) } }
+        var rejectTermination = true
+        let suspension = TaskSuspension { identity, action in
+            if action == SIGTERM && rejectTermination { return false }
+            return try TaskSuspension.signal(identity,action)
+        }
+        try suspension.pause(try XCTUnwrap(TaskSuspension.identity(process.processIdentifier)))
+        XCTAssertThrowsError(try suspension.cancel())
+        XCTAssertTrue(process.isRunning)
+        XCTAssertTrue(suspension.hasPendingCleanup)
+        rejectTermination = false
+        try suspension.cancel()
+        process.waitUntilExit()
+        XCTAssertFalse(suspension.hasPendingCleanup)
+    }
+
+    func testExitedChildIsDistinguishedFromRunningChild() throws {
+        var pid: pid_t = 0
+        let arguments: [UnsafeMutablePointer<CChar>?] = [strdup("/bin/sleep"),strdup("0.3"),nil]
+        defer { arguments.forEach { free($0) } }
+        XCTAssertEqual(posix_spawn(&pid,"/bin/sleep",nil,nil,arguments,nil),0)
+        XCTAssertFalse(TaskSuspension.hasExited(pid))
+        Thread.sleep(forTimeInterval:1)
+        XCTAssertTrue(TaskSuspension.hasExited(pid),"An unreaped child has exited too")
+        var status: Int32 = 0
+        waitpid(pid,&status,0)
+        XCTAssertTrue(TaskSuspension.hasExited(pid))
     }
 
     func testGuardianCancelsAndResumesFromRecordedTokenOnPipeEOF() throws {
@@ -110,7 +147,7 @@ final class TaskSuspensionTests: XCTestCase {
         let actual = try XCTUnwrap(TaskSuspension.identity(process.processIdentifier))
         var replaced = actual.token
         replaced[7] &+= 1
-        let stale = TaskSuspension.Identity(token:replaced)
+        let stale = TaskSuspension.Identity(token:replaced,started:actual.started)
         XCTAssertFalse(try TaskSuspension.signal(stale,SIGSTOP))
         XCTAssertThrowsError(try TaskSuspension().pause(stale))
         XCTAssertTrue(process.isRunning)
@@ -134,6 +171,59 @@ final class TaskSuspensionTests: XCTestCase {
         XCTAssertEqual(store.tasks[0].lastProgressAt,123)
         store.event(["schema":1,"taskId":task.id,"type":"progress","done":6,"total":100],visible:true)
         XCTAssertGreaterThan(store.tasks[0].lastProgressAt ?? 0,123)
+    }
+    /// A running task whose worker execs after its identity was recorded, like the bundled Python launcher.
+    private func execedWorker(_ root: URL) throws -> (Store,Process,TaskRecord,TaskSuspension.Identity) {
+        let store = Store(privateRoot:root,resources:root)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath:"/bin/sh")
+        process.arguments = ["-c","sleep 0.3; exec /bin/sleep 30"]
+        try process.run()
+        let launched = try XCTUnwrap(TaskSuspension.identity(process.processIdentifier))
+        Thread.sleep(forTimeInterval:0.8)
+        XCTAssertNotEqual(TaskSuspension.identity(process.processIdentifier),launched)
+        let task = TaskRecord(id:"fixture",operation:"build",state:"running")
+        store.tasks = [task]; store.processes[task.id] = process; store.workerIdentities[task.id] = launched
+        return (store,process,task,launched)
+    }
+    private func waitForExit(_ process: Process) async throws {
+        let deadline = Date().addingTimeInterval(5)
+        while process.isRunning, Date() < deadline { try await Task.sleep(nanoseconds:20_000_000) }
+    }
+    func testCancelTerminatesWorkerAfterLauncherExec() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:root) }
+        let (store,process,task,_) = try execedWorker(root)
+        defer { if process.isRunning { kill(process.processIdentifier,SIGKILL) } }
+        store.cancel(task)
+        XCTAssertNil(store.error)
+        XCTAssertEqual(store.tasks.first?.state,"cancelling")
+        try await waitForExit(process)
+        XCTAssertFalse(process.isRunning)
+    }
+    func testRejectedCancelAfterLauncherExecReportsErrorAndCanBeRetried() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:root) }
+        let (store,process,task,launched) = try execedWorker(root)
+        defer { if process.isRunning { kill(process.processIdentifier,SIGKILL) } }
+        var foreign = launched.token; foreign[1] &+= 1
+        for rejected in [TaskSuspension.Identity(token:foreign,started:launched.started),
+                         TaskSuspension.Identity(token:launched.token,started:launched.started - 1)] {
+            store.error = nil
+            store.workerIdentities[task.id] = rejected
+            store.cancel(task)
+            XCTAssertNotNil(store.error)
+            XCTAssertEqual(store.tasks.first?.state,"running")
+            try await Task.sleep(nanoseconds:200_000_000)
+            XCTAssertTrue(process.isRunning)
+        }
+        store.error = nil
+        store.workerIdentities[task.id] = launched
+        store.cancel(store.tasks[0])
+        XCTAssertNil(store.error)
+        XCTAssertEqual(store.tasks.first?.state,"cancelling")
+        try await waitForExit(process)
+        XCTAssertFalse(process.isRunning)
     }
     func testCancelAndQuitReleasePausedWorkers() async throws {
         for quit in [false,true] {

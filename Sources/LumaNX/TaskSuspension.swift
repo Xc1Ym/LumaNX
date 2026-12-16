@@ -5,6 +5,9 @@ import Darwin
 final class TaskSuspension {
     struct Identity: Codable, Equatable {
         let token: [UInt32]
+        /// Microseconds since 1970. Fixed at fork and kept across exec, so it tells the
+        /// original process apart from a later one that reuses its PID.
+        let started: UInt64
         var pid: Int32 { Int32(bitPattern:token[5]) }
     }
 
@@ -26,7 +29,7 @@ final class TaskSuspension {
     var hasPendingCleanup: Bool { !stopped.isEmpty }
 
     static func identity(_ pid: Int32) -> Identity? {
-        guard pid > 1, auditSignal != nil else { return nil }
+        guard pid > 1, auditSignal != nil, let started = startTime(pid) else { return nil }
         var port: mach_port_name_t = 0
         guard task_name_for_pid(mach_task_self_, pid, &port) == KERN_SUCCESS else { return nil }
         defer { mach_port_deallocate(mach_task_self_, port) }
@@ -37,16 +40,19 @@ final class TaskSuspension {
                 task_info(port, task_flavor_t(TASK_AUDIT_TOKEN), $0, &count)
             }
         }
-        guard status == KERN_SUCCESS, count == 8, token.val.5 == UInt32(pid) else { return nil }
-        return Identity(token:withUnsafeBytes(of:&token) { Array($0.bindMemory(to:UInt32.self)) })
+        // The same start time before and after means no other process held the PID in between,
+        // so the token belongs to the process that started then.
+        guard status == KERN_SUCCESS, count == 8, token.val.5 == UInt32(pid), startTime(pid) == started else { return nil }
+        return Identity(token:withUnsafeBytes(of:&token) { Array($0.bindMemory(to:UInt32.self)) },started:started)
     }
 
     /// A launcher that execs (the framework `python3` stub re-execs Python.app) gets a new
     /// PID generation, so a token taken right after launch goes stale. Accept the live token
-    /// only when everything but the generation matches; the caller must still hold the
-    /// unreaped child so the PID cannot have been reused.
+    /// only when the process start time and everything but the generation match. Returns nil
+    /// when the live process cannot be shown to be the original one.
     static func current(_ saved: Identity) -> Identity? {
         guard saved.token.count == 8, let live = identity(saved.pid), live.token.count == 8,
+              live.started == saved.started,
               Array(live.token[0..<7]) == Array(saved.token[0..<7]), live.token[7] >= saved.token[7] else { return nil }
         return live
     }
@@ -61,11 +67,25 @@ final class TaskSuspension {
         throw POSIXError(POSIXErrorCode(rawValue:errno) ?? .EPERM)
     }
 
-    private static func parent(of pid: Int32) -> Int32? {
+    private static func bsdInfo(_ pid: Int32) -> proc_bsdinfo? {
         var info = proc_bsdinfo()
         let size = Int32(MemoryLayout<proc_bsdinfo>.size)
-        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
-        return Int32(bitPattern:info.pbi_ppid)
+        return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size ? info : nil
+    }
+
+    private static func startTime(_ pid: Int32) -> UInt64? {
+        bsdInfo(pid).map { $0.pbi_start_tvsec * 1_000_000 + $0.pbi_start_tvusec }
+    }
+
+    private static func parent(of pid: Int32) -> Int32? {
+        bsdInfo(pid).map { Int32(bitPattern:$0.pbi_ppid) }
+    }
+
+    /// True once nothing is running under the PID, including an exited child that
+    /// `Process` has not reaped yet. Any other lookup failure counts as still running.
+    static func hasExited(_ pid: Int32) -> Bool {
+        errno = 0
+        return bsdInfo(pid) == nil && errno == ESRCH
     }
 
     private static func relationships() throws -> [(pid:Int32,parent:Int32)] {
@@ -143,7 +163,7 @@ final class TaskSuspension {
     }
 
     func cancel() throws {
-        if let root { _ = try deliver(root,SIGTERM) }
+        if let root, try !deliver(root,SIGTERM), !Self.hasExited(root.pid) { throw POSIXError(.ESRCH) }
         resume()
     }
 
