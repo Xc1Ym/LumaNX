@@ -2,7 +2,7 @@
 # Game profiles: dm/games/<base game title ID>/game.tsv (key <TAB> values..., lines starting with # are comments) + the shader tables (and patches.py, the rewriter's patches of the game's builds) in the same folder. The shader tools, the host build, iOS packaging and the NSP script take each game's constants from here.
 # Usage: game.py list (list all profiles); game.py <id> <key> [<default>] (print that key's value, for shell; without a default a missing key is an error); game.py header <id> <out.h> (generate the host's game_profile.h);
 #   game.py modules <id> <folder of rewritten modules> (the modules to load from it: the build row of its main's build, else the profile's modules);
-#   game.py pso-gpus <id> (resolve iOS offline pipeline archive GPU architectures from DM_PSO_GPUS, DM_PSO_DEFAULT_GPU and the profile's pso_mtl4 / pso_gpu keys);
+#   game.py pso-gpus (resolve iOS offline pipeline archive GPU architectures from DM_PSO_GPUS; default none);
 #   game.py dir <id> (print the profile folder); game.py link <id> <link> (point a symlink at the profile folder: make cannot take paths with spaces)
 #   From Python: import game; g = game.load() (takes DM_GAME; there is no default game: unset is an error that lists the profiles); game.by_title(title ID); g.get / g.words / g.int / g.builds() / g.table(file name)
 # DM_GAMES_DIR (folders separated by os.pathsep: ':', ';' on Windows, where ':' is part of a drive letter) adds profile folders outside the repository, searched after dm/games: the NSP script writes a provisional profile for a game without one into
@@ -14,7 +14,6 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 GZIP_MAGIC = b'\x1f\x8b'
 MANIFEST_NAMES = ('pso_manifest.tsv.gz', 'pso_manifest.tsv')
-GPU_ARCH_RE = re.compile(r'(applegpu_)?g[A-Za-z0-9]+')
 GPU_LIST_RE = re.compile(r'(applegpu_)?g[A-Za-z0-9]+(,(applegpu_)?g[A-Za-z0-9]+)*')
 
 
@@ -24,36 +23,18 @@ def valid_gpu_list(value, *, allow_none=False):
     return bool(GPU_LIST_RE.fullmatch(value))
 
 
-def ios_pso_gpus(g, explicit=None, default_gpu='', *, warn=None, explicit_name='--gpu / PSO_GPUS', default_name='--default-gpu / PSO_DEFAULT_GPU'):
-    """Resolve the iOS offline pipeline archive GPU list for profile g.
+def ios_pso_gpus(explicit=None, *, explicit_name='--gpu / PSO_GPUS'):
+    """Resolve the iOS offline pipeline archive GPU list.
 
-    Precedence: explicit (--gpu / PSO_GPUS / DM_PSO_GPUS when set, including '' or 'none') >
-    pso_mtl4 != 'on' -> 'none' > default_gpu (--default-gpu / PSO_DEFAULT_GPU / DM_PSO_DEFAULT_GPU,
-    cannot be 'none') > profile pso_gpu (1-4 whitespace-separated GPU architectures) > 'g18p'.
+    Returns the validated explicit GPU list (--gpu / PSO_GPUS / DM_PSO_GPUS when set, including '' or 'none'),
+    or 'none' when unset (no offline archive bundled; the device builds its bases on first start).
     """
-    dg = (default_gpu or '').strip()
-    if dg and not valid_gpu_list(dg):
-        raise ValueError(f'{default_name} takes GPU architectures such as g19p or g18p,g19p (not none): {dg}')
-    if explicit is not None:
-        ex = explicit.strip()
-        if ex and not valid_gpu_list(ex, allow_none=True):
-            raise ValueError(f'{explicit_name} takes GPU architectures such as g18p,g17p, or none: {ex}')
-        return ex
-    if g.get('pso_mtl4', 'off') != 'on':
+    if explicit is None:
         return 'none'
-    if dg:
-        return dg
-    raw_pg = g.get('pso_gpu', '')
-    pg = raw_pg.split()
-    if not pg:
-        return 'g18p'
-    if 1 <= len(pg) <= 4 and all(GPU_ARCH_RE.fullmatch(w) for w in pg):
-        return ','.join(pg)
-    if warn:
-        who = getattr(g, 'dir', getattr(g, 'id', '<profile>'))
-        warn(f"profile {who}: pso_gpu '{raw_pg}' is not 1-4 whitespace-separated GPU architectures "
-             "(each one such as g18p or applegpu_g19p, with or without the applegpu_ prefix; there is no none: without the key the archive defaults follow pso_mtl4) - taking g18p")
-    return 'g18p'
+    ex = explicit.strip()
+    if ex and not valid_gpu_list(ex, allow_none=True):
+        raise ValueError(f'{explicit_name} takes GPU architectures such as g18p,g17p, or none: {ex}')
+    return ex
 
 
 def gzip_bytes(data):
@@ -231,16 +212,12 @@ def header_one(g):
     if not re.fullmatch(r'[A-Za-z][A-Za-z0-9_.]{0,30}', ufc): sys.exit(f'{g.id}: ue_fps_cvar must be a console variable name: {ufc}')
     ps = g.get('present_snap', 'off')   # present snapshots by default (nvn_mtl.m mtl_snap_on; DM_PRESENT_SNAP and the iOS launcher's Frame buffering override it): on / off
     if ps not in ('on', 'off'): sys.exit(f'{g.id}: present_snap must be on or off: {ps}')
-    p4 = g.get('pso_mtl4', 'off')   # render pipelines through MTL4Compiler on iOS by default, with the pipeline archive and hybrid pipelines (on by default on the Mac; DM_PSO_MTL4 overrides): on / off
-    if p4 not in ('on', 'off'): sys.exit(f'{g.id}: pso_mtl4 must be on or off: {p4}')
-    pg = g.words('pso_gpu', '')   # GPU architectures the app gets the pipeline archive made offline for (the NSP script's --gpu, build_ipa.sh): when pso_mtl4 is on the app gets these instead of the default g18p, the A19 / A19 Pro of the iPhone 17 family (e.g. 'applegpu_g19p' for a device of the family after it); unset → the default. Whitespace-separated tokens, with or without the applegpu_ prefix
-    if pg and (len(pg) > 4 or any(not GPU_ARCH_RE.fullmatch(w) for w in pg)):
-        sys.exit(f"{g.id}: pso_gpu takes 1-4 whitespace-separated GPU architectures such as 'g18p applegpu_g19p' (each an optional applegpu_ prefix then a GPU name like g18p; there is no none: omit the key for g18p with pso_mtl4 on, or no archive with pso_mtl4 off): {pg}")
+    if g.get('pso_mtl4', ''): print(f'{g.id}: pso_mtl4 is ignored: Metal 4 pipelines run by default for every NVN game on Mac and iOS (DM_PSO_MTL4=0 turns them off)', file=sys.stderr)
+    if g.get('pso_gpu', ''): print(f'{g.id}: pso_gpu is ignored: iOS offline pipeline archives are selected by --gpu / DM_PSO_GPUS (default none)', file=sys.stderr)
     if g.get('enc_thread', ''): print(f'{g.id}: enc_thread is ignored: Metal encoding runs on its own thread for every game (DM_NVN_ENC_THREAD=0 turns it off)', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
     cp = g.get('core_preempt', 'off')   # same-core preemption approximation (hle_thread.c): on / off
     if cp not in ('on', 'off'): sys.exit(f'{g.id}: core_preempt must be on or off: {cp}')
-    aba = g.get('alloc_big_align', 'off')   # nn::mem::StandardAllocator::Allocate aligns blocks of 64 KB or more to 64 KB (hle_os.c; Vanillaware's memory pool storage): on / off
-    if aba not in ('on', 'off'): sys.exit(f'{g.id}: alloc_big_align must be on or off: {aba}')
+    if g.get('alloc_big_align', ''): print(f'{g.id}: alloc_big_align is ignored: the host aligns StandardAllocator blocks of 64 KB or more to 64 KB for every game', file=sys.stderr)
     sf = g.get('shared_font', 'bfttf')   # what the shared-font address points at (hle_sdk16.c): bfttf = 8-byte header + TTF, ttf = the TTF alone
     if sf not in ('bfttf', 'ttf'): sys.exit(f'{g.id}: shared_font must be bfttf or ttf: {sf}')
     pl = g.get('pad_layout', 'simple')   # the virtual gamepad's first layout (DmGamepad.m; afterwards whatever the player switched to in game is kept): simple = 2D, full = 3D (D-pad, right stick, L3 / R3),
@@ -251,19 +228,14 @@ def header_one(g):
         sys.exit(f'{g.id}: shader_key_skip takes <offset>+<length> within the first 0x880 bytes of the control section, past its header (+0x30) and clear of +0x700..+0x75f: {sks}')
     sko, skl = (int(m[1], 0), int(m[2], 0)) if m else (0, 0)
     if g.get('render_cond', ''): print(f'{g.id}: render_cond is ignored: the host evaluates NVN conditional rendering for every game', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
-    tfu = g.get('tex_flush_upload', 'off')   # textures written by the CPU into a pool and published with nvnMemoryPoolFlushMappedRange are uploaded like packaged ones (hle_nvn.c): on / off
-    if tfu not in ('on', 'off'): sys.exit(f'{g.id}: tex_flush_upload must be on or off: {tfu}')
-    stage_copy = g.get('tex_copy_staging', '')
-    sc = re.fullmatch(r'([0-9a-f]{32}):(0x[0-9a-f]+)', stage_copy) if stage_copy else None
-    if stage_copy and (not sc or not 0 < int(sc[2], 16) <= 0x7ffffffc or int(sc[2], 16) % 4):
-        sys.exit(f'{g.id}: tex_copy_staging takes a main build ID and an aligned return address offset: {stage_copy}')
-    tdu = g.get('tex_dirty_upload', 'off')   # with tex_flush_upload: a registered texture the CPU writes after init without any flush is uploaded too (dirty pages, hle_nvn.c nvn_ft_written): on / off
-    if tdu not in ('on', 'off') or (tdu == 'on' and tfu != 'on'): sys.exit(f'{g.id}: tex_dirty_upload must be on or off, and needs tex_flush_upload on: {tdu}')
+    if g.get('tex_flush_upload', ''): print(f'{g.id}: tex_flush_upload is ignored: host flush upload is on for every game with GPU-write checks', file=sys.stderr)
+    if g.get('tex_copy_staging', ''): print(f'{g.id}: tex_copy_staging is ignored: submit-time buffer-to-texture snapshots cover CPU staging', file=sys.stderr)
+    if g.get('tex_dirty_upload', ''): print(f'{g.id}: tex_dirty_upload is ignored: host dirty-page texture upload is on for every game (DM_NVN_DIRTY_UPLOAD=0 turns it off)', file=sys.stderr)
+    iw = g.get('invalidate_wait', 'off')   # InvalidateMappedRange waits for overlapping queued GPU writes (nvn_queue.inc; DM_NVN_INVALIDATE_WAIT overrides): on / off
+    if iw not in ('on', 'off'): sys.exit(f'{g.id}: invalidate_wait must be on or off: {iw}')
     if g.get('tex_dyn_slots', ''): print(f'{g.id}: tex_dyn_slots is ignored: the translator proves dynamic c2 buffer-texture slot arrays per shader', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
-    vcr = g.get('vconv_range', 'off')   # vertex attributes converted on the CPU only over the vertices each draw reads (nvn_mtl.m vc_draw_range): on / off
-    if vcr not in ('on', 'off'): sys.exit(f'{g.id}: vconv_range must be on or off: {vcr}')
-    mml = g.get('mem_map_limit', '')   # MapPhysicalMemory refused beyond the application pool, as on Horizon (hle_svc.c): on / off (unset: on for Switch 2, off for Switch 1)
-    if mml not in ('', 'on', 'off'): sys.exit(f'{g.id}: mem_map_limit must be on or off: {mml}')
+    if g.get('vconv_range', ''): print(f'{g.id}: vconv_range is ignored: CPU vertex conversion runs only over the vertices each draw reads for every game (DM_NVN_VCONV_RANGE=0 turns it off)', file=sys.stderr)
+    if g.get('mem_map_limit', ''): print(f'{g.id}: mem_map_limit is ignored: MapPhysicalMemory enforces the application pool for every game', file=sys.stderr)
     m39 = g.get('mem_39bit', 'off')   # the game keeps tags at bit 39 and above of its pointers: the Mac keeps the guest block below 2^39 (hle_svc.c)
     if m39 not in ('on', 'off'): sys.exit(f'{g.id}: mem_39bit must be on or off: {m39}')
     sp = g.words('snowdrop_pools', '')   # Snowdrop's large, 512 KB and 64 KB page ranges in MB when the alias region cannot hold 12 GB (hle_svc.c snowdrop_pools; under 4 GB in all)
@@ -276,8 +248,7 @@ def header_one(g):
     else:
         sp_mb = (2048, 512, 1280)
     ups = upscaler_keys(g)   # the game's own upscaler shaders, which DM_UPSCALER=metalfx (the launcher's Game's upscaler) replaces with MetalFX's spatial scaler (nvn_mtl.m up_mfx_encode)
-    dbr = g.get('draw_barriers', 'full')   # how draw passes are ordered (nvn_mtl.m barrier_game): full = each waits for all earlier GPU work, game = by the game's own barriers, so vertex work overlaps the previous pass's fragments
-    if dbr not in ('full', 'game'): sys.exit(f'{g.id}: draw_barriers must be full or game: {dbr}')
+    if g.get('draw_barriers', ''): print(f"{g.id}: draw_barriers is ignored: draw passes are ordered by the game's own barriers for every game (DM_NVN_BARRIER=full turns it off)", file=sys.stderr)
     om = g.get('op_mode', 'console')   # the operation mode reported at start (hle_oe.c dm_opmode; DM_OPMODE overrides): console = docked, handheld = touch screen in use (Super Mario Galaxy's pointer)
     if om not in ('console', 'handheld'): sys.exit(f'{g.id}: op_mode must be console or handheld: {om}')
     if pl == 'touch' and om != 'handheld': sys.exit(f'{g.id}: pad_layout touch needs op_mode handheld (the touch screen reaches the game only in handheld mode)')
@@ -313,36 +284,27 @@ def header_one(g):
          f'#define DM_GAME_ARGS {q(g.get("game_args", ""))}',   # game arguments when the command line gives none (main.c; Octopath Traveler 0: Unreal's -SwitchVirtualAddressSpaceSize=)
          f'#define DM_GAME_ENV {q(g.get("game_env", ""))}',   # KEY=VALUE pairs getenv answers (hle_os.c; Absolum: .NET's DOTNET_GCRegionRange)
          f'#define DM_GAME_LAUNCH_PARAM {q(g.get("launch_param", ""))}',   # what oe::TryPopLaunchParameter hands over once (hle_oe.c; a program another program of the application launches: Super Mario 3D All-Stars)
-         f'#define DM_GAME_MEM_MAP_LIMIT {-1 if not mml else int(mml == "on")}',
          f'#define DM_GAME_MEM_39BIT {int(m39 == "on")}',
          f'#define DM_GAME_STDALLOC_CAP {int(g.get("stdalloc_cap", "0"), 0):#x}ull',   # StandardAllocator's address space with virtual address memory (hle_svc.c); 0 = what the alias region has room for
          f'#define DM_GAME_SNOWDROP_LARGE {sp_mb[0] << 20:#x}ull',   # Snowdrop three-pool compact layout in bytes when alias_room() < 12 GB (hle_svc.c snowdrop_pools)
          f'#define DM_GAME_SNOWDROP_512K {sp_mb[1] << 20:#x}ull',
          f'#define DM_GAME_SNOWDROP_64K {sp_mb[2] << 20:#x}ull',
-         f'#define DM_GAME_SCREEN_ASPECT {("off", "on").index(g.get("screen_aspect", "off"))}',   # stubs that follow a screen taller than 16:9 (DM_SCREEN_ASPECT): off / on
          f'#define DM_GAME_DISPLAY_VERSIONS {vers}',
          f'#define DM_GAME_PRESENT_DISPLAY {int(pi == "display")}',
          f'#define DM_GAME_CORE_PREEMPT {int(cp == "on")}',
-         f'#define DM_GAME_ALLOC_BIG_ALIGN {int(aba == "on")}',
          f'#define DM_GAME_FPS_TARGET {int(ft)}',
          f'#define DM_GAME_FPS_MAX {int(fm)}',
          f'#define DM_GAME_FPS_HOLD {int(fh == "on")}',
          f'#define DM_GAME_UE_TEXTURE_POOL {int(utp)}',
          f'#define DM_GAME_UE_FPS_CVAR {q(ufc)}',
          f'#define DM_GAME_PRESENT_SNAP {int(ps == "on")}',
-         f'#define DM_GAME_PSO_MTL4 {int(p4 == "on")}',
          *([f'#define DM_GAME_SHARED_FONT_TTF {int(sf == "ttf")}'] if g.get('shared_font', '') else []),   # without the key the host decides by the SDK version (hle_sdk16.c)
          f'#define DM_GAME_PAD_LAYOUT {("simple", "full", "touch").index(pl)}',
          f'#define DM_GAME_OPMODE {int(om == "console")}',
          f'#define DM_GAME_PERF_BOOST {int(pm == "boost")}',
-         f'#define DM_GAME_TEX_FLUSH_UPLOAD {int(tfu == "on")}',
-         f'#define DM_GAME_TEX_COPY_STAGING_BUILD "{sc[1] if sc else ""}"',
-         f'#define DM_GAME_TEX_COPY_STAGING_PC {sc[2] if sc else 0}',
          f'#define DM_GAME_SHADER_KEY_SKIP_OFF {sko:#x}', f'#define DM_GAME_SHADER_KEY_SKIP_LEN {skl:#x}',
-         f'#define DM_GAME_TEX_DIRTY_UPLOAD {int(tdu == "on")}',
-         f'#define DM_GAME_DRAW_BARRIERS_GAME {int(dbr == "game")}',
+         f'#define DM_GAME_INVALIDATE_WAIT {int(iw == "on")}',
          f'#define DM_GAME_UPSCALER_KEYS {q(",".join(ups))}', f'#define DM_GAME_UPSCALER_N {len(ups)}',
-         f'#define DM_GAME_VCONV_RANGE {int(vcr == "on")}',
          *([f'#define DM_GAME_NVN_API_MAJOR {api.split(".")[0]}', f'#define DM_GAME_NVN_API_MINOR {api.split(".")[1]}'] if g.get('device_api', '') else []),   # without the key: by the SDK version (hle_nvn.c nvn_api)
          '']
     return '\n'.join(L)
@@ -359,11 +321,10 @@ if __name__ == '__main__':
     elif len(a) == 3 and a[0] == 'modules':   # the modules to load from a folder of rewritten modules: its main build's row, else all the profile's (main.c profile_modules)
         g, bid = load(a[1]), re.search(r'^# BUILD_ID\s+(\w+)', (Path(a[2]) / 'main.fixups.tsv').read_text(errors='replace'), re.M)
         print(' '.join(g.build_modules().get(bid.group(1) if bid else '', g.words('modules'))))
-    elif len(a) == 2 and a[0] == 'pso-gpus':   # iOS offline pipeline archive GPU architectures (build_ipa.sh)
+    elif a == ['pso-gpus']:   # iOS offline pipeline archive GPU architectures (build_ipa.sh)
         try:
-            print(ios_pso_gpus(load(a[1]), os.environ['DM_PSO_GPUS'] if 'DM_PSO_GPUS' in os.environ else None,
-                               os.environ.get('DM_PSO_DEFAULT_GPU', ''), warn=lambda m: print(m, file=sys.stderr),
-                               explicit_name='DM_PSO_GPUS', default_name='DM_PSO_DEFAULT_GPU'))
+            print(ios_pso_gpus(os.environ['DM_PSO_GPUS'] if 'DM_PSO_GPUS' in os.environ else None,
+                               explicit_name='DM_PSO_GPUS'))
         except ValueError as e:
             sys.exit(str(e))
     elif len(a) == 2 and a[0] == 'dir':
@@ -376,4 +337,4 @@ if __name__ == '__main__':
     elif len(a) in (2, 3):
         print(load(a[0]).get(*a[1:]))
     else:
-        sys.exit(__doc__ or 'usage: game.py list | game.py <id> <key> [<default>] | game.py header <id> <out.h> | game.py modules <id> <rewritten modules> | game.py pso-gpus <id> | game.py dir <id> | game.py link <id> <link>')
+        sys.exit(__doc__ or 'usage: game.py list | game.py <id> <key> [<default>] | game.py header <id> <out.h> | game.py modules <id> <rewritten modules> | game.py pso-gpus | game.py dir <id> | game.py link <id> <link>')

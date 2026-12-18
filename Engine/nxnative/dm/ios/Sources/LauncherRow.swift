@@ -140,7 +140,6 @@ struct GameIcon: View {
 enum Symbols {
     static let rows: [String: String] = [
         "DM_FPS_TARGET": "fps.bitmap",
-        "DM_VARIABLE_STEP": "speedometer",
         "DM_FRAMEGEN": "film.stack",
         "DM_DYNAMIC_RESOLUTION": "square.resize",
         "DM_RENDER_SCALE": "arrow.up.left.and.arrow.down.right",
@@ -154,6 +153,7 @@ enum Symbols {
         "DM_AUDIO_MUTE": "speaker.slash",
         "DM_FULLSCREEN": "macwindow",
         "DM_PAUSE_ON_FOCUS_LOSS": "pause.circle",
+        "DM_WINDOW_TOP": "pin",
         "DM_VIEWPORT_CUSTOM": "rectangle.inset.filled",
         "DM_VIEWPORT_SCALE": "arrow.down.right.and.arrow.up.left",
         "DM_VIEWPORT_X": "arrow.left.and.right",
@@ -162,7 +162,6 @@ enum Symbols {
         "DM_SHOW_FPS": "gauge.with.dots.needle.67percent",
         "DM_TOUCH_HAPTICS": "hand.tap",
         "DM_MENU_BUTTON": "gearshape",
-        "DM_SCREEN_ASPECT": "aspectratio",
         "DM_RUMBLE": "water.waves",
         "DM_RUMBLE_GAIN": "dial.medium",
         "DM_RUMBLE_MIN": "line.3.horizontal.decrease",

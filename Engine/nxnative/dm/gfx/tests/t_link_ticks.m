@@ -10,6 +10,7 @@
 static uint64_t test_now = 10000000000ull;
 static unsigned test_waits, test_spurious;
 static int test_silent;
+static uint64_t test_tick_delay;   // a callback the system moved: its tick comes this long after the wait began (0: 2 ms, as the others)
 static int test_clock_gettime(clockid_t clock, struct timespec *t) {
     (void)clock;
     *t = (struct timespec){.tv_sec = test_now / 1000000000ull, .tv_nsec = test_now % 1000000000ull};
@@ -44,9 +45,9 @@ static int test_pthread_cond_timedwait(pthread_cond_t *cond, pthread_mutex_t *mu
     if (cond != &g_link_cv || mutex != &g_link_mu) { fprintf(stderr, "unexpected timed wait\n"); abort(); }
     test_waits++;
     if (test_spurious) { test_spurious--; return 0; }
-    uint64_t end = (uint64_t)deadline->tv_sec * 1000000000ull + deadline->tv_nsec;
-    if (test_silent || test_now + 2000000ull >= end) { test_now = end; return ETIMEDOUT; }
-    test_now += 2000000ull; g_link_tick_n++;
+    uint64_t end = (uint64_t)deadline->tv_sec * 1000000000ull + deadline->tv_nsec, delay = test_tick_delay ? test_tick_delay : 2000000ull;
+    if (test_silent || test_now + delay >= end) { test_now = end; return ETIMEDOUT; }
+    test_now += delay; g_link_tick_n++;
     return 0;
 }
 // Ticks per wait over 50 waits of the given kind (frames that take no time: each wait is the whole frame)
@@ -252,6 +253,24 @@ int main(int argc, char **argv) { @autoreleasepool {
     atomic_store(&g_fs_k, 2);
     acquire_ticks(120, 0, 1, 2, "120 fps: hold 2 is two ticks");
     CHECK(nvn_fps_high_now() == 60, "120 fps: hold 2 sets a target of 60, so the game's step doubles with the time on screen");
+    // 120 fps in a window: the system moves callbacks (the next one 17-29 ms after the previous one; docs/reference/frame-rate.md, "A callback the system
+    // moved was taken for a silent link at 120 fps"). The acquire waits for the moved callback: its fallback is for a link that has gone silent, two 60 Hz periods
+    // at the least, where a wait that gave up after two present periods (16.7 ms) took one for that and left the next acquire a tick behind. The wait is the real one
+    atomic_store(&g_fs_k, 1);
+    {
+        win_t w120 = {.interval = 2}; int idx; uint64_t tick, start; unsigned waits;
+        test_tick_delay = 25000000ull; tick = g_link_tick_n; start = test_now;
+        h_nvnWindowAcquireTexture((NVNwindow *)&w120, NULL, &idx);
+        CHECK(g_link_tick_n == tick + 1 && test_now - start == 25000000ull, "120 fps: a callback moved 25 ms is waited for, not taken for a silent link");
+        test_tick_delay = 0; tick = g_link_tick_n; waits = test_waits;
+        h_nvnWindowAcquireTexture((NVNwindow *)&w120, NULL, &idx);
+        CHECK(g_link_tick_n == tick + 1 && test_waits == waits + 1, "  the next acquire waits for the next tick as before");
+        test_silent = 1; tick = g_link_tick_n; start = test_now;
+        h_nvnWindowAcquireTexture((NVNwindow *)&w120, NULL, &idx);
+        CHECK(g_link_tick_n == tick && test_now - start == 33333332ull, "  a link silent for two 60 Hz periods is still given up");
+        test_silent = 0;
+    }
+    atomic_store(&g_fs_k, 2);
     atomic_store(&g_high_cap, 60); g_link_mode = 1;
     acquire_ticks(120, 0, 1, 1, "a screen below 120 Hz: hold 2 is one tick of a 60 Hz link");
     CHECK(nvn_game_fps() == 60, "a screen below 120 Hz configures a 60 Hz link");
@@ -310,6 +329,61 @@ int main(int argc, char **argv) { @autoreleasepool {
     atomic_store(&g_link_drain_req, 1); g_link_tick_n += 4; waits = test_waits;
     CHECK(mtl_link_wait_ticks(1, 100000000ull) && test_waits == waits, "a game that fell behind does not wait for a drain");
     CHECK(atomic_load(&g_link_drained) == 2 && !atomic_load(&g_link_drain_req) && atomic_load(&g_link_blocked_ns) == 0, "and the request is dropped, with no acquire wait reported");
+    // A 1-tick drain on a 120 Hz link also uses the two 60 Hz periods floor so a moved 25 ms callback finishes the drain instead of timing out at 16.7 ms
+    g_link_mode = 2; atomic_store(&g_link_drain_req, 1); test_tick_delay = 25000000ull; tick = g_link_tick_n; start = test_now;
+    CHECK(mtl_link_wait_ticks(1, 33333332ull) && g_link_tick_n - tick == 2 && test_now - start == 50000000ull, "120 Hz link: a 1-tick drain waits out a 25 ms moved callback");
+    test_tick_delay = 0; (void)mtl_link_drain_take_ns();
+    // 30 Hz screen (e.g. AirPlay TV): a 60 fps game must not pace on the 30 Hz display link or 30 Hz vsync ticks, while 30 fps keeps 1:1 link pacing and 48 Hz stays 1:1
+    {
+        g_link_mode = 1; test_screen_hz = 30;
+        CHECK(mtl_link_screen_slow(60) && !mtl_link_screen_slow(30), "30 Hz screen: slow for 60 fps, not for 30 fps");
+        uint64_t t0 = g_link_tick_n;
+        CHECK(!mtl_link_wait_tick(1, 100000000ull) && g_link_tick_n == t0, "30 Hz screen: 60 fps mtl_link_wait_tick(1) returns 0 without waiting");
+        CHECK(mtl_link_ready_tick(1), "30 Hz screen: 60 fps mtl_link_ready_tick(1) is ready");
+        CHECK(mtl_link_wait_tick(2, 100000000ull) && g_link_tick_n == t0 + 2, "30 Hz screen: 30 fps mtl_link_wait_tick(2) still paces on the link");
+        uint64_t seen = g_link_tick_n;
+        CHECK(!mtl_link_wait_vsync(&seen, 100000000ull) && g_link_tick_n == seen, "30 Hz screen: 60 Hz vi::GetDisplayVsyncEvent falls back to the host clock");
+        acquire_ticks(60, 0, 1, 0, "30 Hz screen: 60 fps NVN acquire skips the 30 Hz display link");
+        {
+            nvn_present_config(60, 0); win_t w30 = {.interval = 1}; int idx = 0;
+            h_nvnWindowAcquireTexture((NVNwindow *)&w30, NULL, &idx);
+            CHECK(w30.follow == 0, "30 Hz screen: 60 fps NVN acquire uses the host pacer beat (follow == 0)");
+        }
+        acquire_ticks(60, 0, 2, 2, "30 Hz screen: 30 fps NVN acquire still paces on the display link");
+        // Frame-step games with a state page cap to 30 fps at real speed on a <=30 Hz screen (returning to 60 when the TV disconnects)
+        _Alignas(8) float st30[32] = {60}; dm_fps_state = (uint8_t *)st30;
+        int dummy_layer30; test_layer = &dummy_layer30;
+        CHECK(fps_step_cap() == 30, "30 Hz screen: 60 fps frame-step game holds 30 fps at real speed");
+        test_screen_hz = 120;
+        CHECK(fps_step_cap() == 60, "120 Hz screen (TV disconnected): frame-step game returns to 60 fps");
+        seen = g_link_tick_n;
+        CHECK(mtl_link_wait_vsync(&seen, 100000000ull) && g_link_tick_n == seen, "120 Hz screen: vsync event returns to the display link");
+        test_layer = NULL; dm_fps_state = NULL;
+        g_link_started_tick = g_link_tick_n;
+        // 48 Hz display preserves 1:1 link pacing
+        test_screen_hz = 48;
+        CHECK(!mtl_link_screen_slow(60), "48 Hz screen is not treated as too slow");
+        acquire_ticks(60, 0, 1, 1, "48 Hz screen: 60 fps NVN acquire keeps 1:1 display-link pacing");
+        test_screen_hz = 0;
+    }
+    // DM_DETCLOCK_PACE scales wall-clock pacing by 60 / fps_step_cap() when capped below 60 fps
+    {
+        uint64_t saved_step = g_det_step;
+        _Alignas(8) float st_det[32] = {0};
+        g_det_step = 16666667ull;
+        dm_fps_state = NULL;
+        CHECK(det_pace_ns() == 16666667ull, "DM_DETCLOCK_PACE uncapped: 1 step");
+        dm_fps_state = (uint8_t *)st_det;
+        st_det[0] = 60; CHECK(det_pace_ns() == 16666667ull, "DM_DETCLOCK_PACE at 60 fps: 1 step");
+        st_det[0] = 30; CHECK(det_pace_ns() == 16666667ull * 2, "DM_DETCLOCK_PACE at 30 fps: 2 steps");
+        st_det[0] = 40;
+        uint32_t unit40 = 120; memcpy((uint8_t *)st_det + FSTEP_UNIT_OFF, &unit40, 4);
+        int dummy_layer40; test_layer = &dummy_layer40; test_screen_hz = 120; test_capable_hz = 0; test_low_power = 0;
+        CHECK(det_pace_ns() == 16666667ull * 60 / 40, "DM_DETCLOCK_PACE at 40 fps: 1.5 steps");
+        test_layer = NULL; test_screen_hz = 0;
+        st_det[0] = 120; CHECK(det_pace_ns() == 16666667ull, "DM_DETCLOCK_PACE at 120 fps: 1 step");
+        dm_fps_state = NULL; g_det_step = saved_step;
+    }
     acquire_lateness();
     deferred_acquire_sync();
     pid_t pid; int st = 1; extern char **environ;   // the snapshot and hold-off cases in processes of their own (mtl_snap_on and fstep_hold are decided once)

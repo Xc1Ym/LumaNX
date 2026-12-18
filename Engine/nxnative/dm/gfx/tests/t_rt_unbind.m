@@ -290,7 +290,7 @@ static void handles(tex_t *t) {
     CHECK(draw_samples_rt(pr),"uniform handle to another serial with overlapping storage splits");
     *(uint32_t *)mem=699;
     CHECK(draw_samples_rt(pr),"unregistered uniform texture handle splits");
-    int unknown[]={NVN_RB_TEXA,NVN_RB_TEXH,NVN_RB_TEXP,NVN_RB_IMGU,NVN_RB_TBUFU,NVN_RB_TEXD};
+    int unknown[]={NVN_RB_TEXA,NVN_RB_TEXH,NVN_RB_TEXP,NVN_RB_IMGU,NVN_RB_IMGQ,NVN_RB_TBUFU,NVN_RB_TEXD};
     for (unsigned i=0;i<sizeof unknown/sizeof *unknown;i++) { fs->rf.b[0].kind=unknown[i]; CHECK(draw_samples_rt(pr),"unsupported handle/table binding stays conservative"); }
     fs->rf.b[0].kind=NVN_RB_TEXU; fs->rf.pool=1; CHECK(draw_samples_rt(pr),"pool reflection stays conservative"); fs->rf.pool=0;
     fs->rf.dyn=1; CHECK(draw_samples_rt(pr),"dynamic reflection stays conservative"); fs->rf.dyn=0;
@@ -470,7 +470,7 @@ static void large_render_area(const prog_t *red_pg, const prog_t *green_pg, tex_
         emit(&c, OP_SET_RT, &rt, sizeof rt); program(&c, green_pg, 3);
         emit(&c, OP_SCISSOR, &d, sizeof d); triangle(&c);
         CHECK(seeded_replay(&seed, &c) == 1u, "interleaved disjoint scissors on a 16M-pixel target stay in one pass");
-        CHECK(rpa_on() ? (g_rp_aw == 1212 && g_rp_ah == 4096) : (g_rp_aw == 0 && g_rp_ah == 0),
+        CHECK(g_rp_aw == 1212 && g_rp_ah == 4096,
               "render area covers the union of all interleaved scissors");
         pixel_at(&big, 400, 3700, 255, 0, 0, "first scissor rectangle rendered red");
         pixel_at(&big, 1100, 3850, 0, 255, 0, "second disjoint scissor rectangle rendered green");
@@ -489,8 +489,8 @@ static void large_render_area(const prog_t *red_pg, const prog_t *green_pg, tex_
         emit(&c, OP_SET_RT, &rt, sizeof rt); program(&c, green_pg, 3); triangle(&c);
         CHECK(seeded_replay(&seed, &c) == (unb_on() ? 1u : 2u),
               unb_on() ? "deferred empty unbind continues in one union-sized pass" : "disabled unbind deferral splits the pass");
-        if (rpa_on()) CHECK(unb_on() ? (g_rp_aw == 1132 && g_rp_ah == 4096) : (g_rp_aw == 1132 && g_rp_ah == 3990),
-                            "deferred unbind render area matches pass boundary");
+        CHECK(g_rp_aw == 1132 && g_rp_ah == (unb_on() ? 4096 : 3990),
+              "deferred unbind render area matches pass boundary");
     }
     // 3. Union exceeding half the target falls back to the whole target instead of splitting
     {

@@ -536,6 +536,124 @@ int main(void) { @autoreleasepool {
         mtl_drain(); munmap(p0m, SEG); munmap(p1m, SEG); munmap(p2m, SEG);
     }
 
+    // 3. Sparse NVN_TEXTURE_TARGET_BUFFER across disjoint runs, growth from single run, and unmapped page 0
+    {
+        uint8_t *pm0 = pages(SEG), *pm1 = pages(SEG), *pm2 = pages(SEG);
+        pool_t p0, p1, p2, virt;
+        pool_init_sz(&p0, pm0, SEG, PHYS);
+        pool_init_sz(&p1, pm1, SEG, PHYS);
+        pool_init_sz(&p2, pm2, SEG, PHYS);
+        pool_init_sz(&virt, NULL, 16 * MB, VIRT_GPU);
+        for (size_t i = 0; i < 4096; i++) ((uint32_t *)pm0)[i] = 0x11223344u;
+        for (size_t i = 0; i < 4096; i++) ((uint32_t *)pm1)[i] = 0xaabbccddu;
+        for (size_t i = 0; i < 4096; i++) ((uint32_t *)pm2)[i] = 0x99887766u;
+
+        // 3a: start with a single 16 KB run at off=0 inside a 128 KB buffer texture -> zero-copy 1-run view clipped to 4096 elems
+        CHECK("map run0 at 0 (16 KB)", map_req1(&virt, &p0, 0, 0, 16 * 1024));
+        NVNtextureBuilder tb; NVNtexture tx_grow;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_BUFFER);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_R32UI);
+        h_nvnTextureBuilderSetWidth(&tb, 32768);   // 128 KB declared
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, 0);
+        CHECK("init buffer texture on sparse pool", h_nvnTextureInitialize(&tx_grow, &tb));
+        const tex_t *tg = (const tex_t *)&tx_grow;
+        id<MTLTexture> mt1 = tex_mtl_(tg, NULL);
+        CHECK("initial single-run tbuf uses zero-copy clipped to 4096", mt1 != nil && mt1.width == 4096 && objc_getAssociatedObject(mt1, &g_tbuf_sparse_key) == nil);
+
+        // 3b: map run1 at 64 KB (leaving 48 KB unmapped hole [16KB..64KB)) and verify upgrade without thrashing
+        CHECK("map run1 at 64 KB (16 KB)", map_req1(&virt, &p1, 64 * 1024, 0, 16 * 1024));
+        own_note(tg->serial);
+        id<MTLTexture> mt2 = tex_mtl_(tg, NULL);
+        CHECK("disjoint tbuf upgrades to 80 KB (20480 elems)", mt2 != nil && mt2 != mt1 && mt2.width == 20480 && objc_getAssociatedObject(mt2, &g_tbuf_sparse_key) != nil);
+        if (mt2 && mt2.buffer && mt2.buffer.contents) {
+            const uint32_t *u = (const uint32_t *)((const uint8_t *)mt2.buffer.contents + mt2.bufferOffset);
+            CHECK("disjoint tbuf run0, hole, run1 data match", u[0] == 0x11223344u && u[4096] == 0u && u[16383] == 0u && u[16384] == 0xaabbccddu && u[20479] == 0xaabbccddu);
+        }
+        id<MTLTexture> mt2_again = tex_mtl_(tg, NULL);
+        CHECK("unchanged sparse tbuf reuses cached MTLTexture without rebuild", mt2_again == mt2);
+        h_nvnTextureFinalize(&tx_grow);
+
+        // 3c: unmapped page 0 ([0..64KB) unmapped, [64KB..80KB) mapped at pool offset 2*SEG)
+        CHECK("map run2 at 2*SEG+64 KB with unmapped head", map_req1(&virt, &p2, 2 * SEG + 64 * 1024, 0, 16 * 1024));
+        NVNtexture tx_head0;
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&virt, 2 * SEG);
+        CHECK("init tbuf with unmapped page 0", h_nvnTextureInitialize(&tx_head0, &tb));
+        id<MTLTexture> mt3 = tex_mtl_((const tex_t *)&tx_head0, NULL);
+        CHECK("tbuf with unmapped page 0 builds to mapped end (20480 elems)", mt3 != nil && mt3.width == 20480);
+        if (mt3 && mt3.buffer && mt3.buffer.contents) {
+            const uint32_t *u3 = (const uint32_t *)((const uint8_t *)mt3.buffer.contents + mt3.bufferOffset);
+            CHECK("tbuf unmapped head is 0 and tail run matches", u3[0] == 0u && u3[16383] == 0u && u3[16384] == 0x99887766u);
+        }
+        h_nvnTextureFinalize(&tx_head0);
+
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p0);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p1);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p2);
+        mtl_drain(); munmap(pm0, SEG); munmap(pm1, SEG); munmap(pm2, SEG);
+    }
+
+    // 10. Ordinary non-virtual pools fully covered by live block-linear textures are excluded from gmem_map,
+    // while partially covered pools stay admitted (preserving sub-allocated raw buffers such as UE 4.27 GPUScene).
+    {
+        const uint32_t UE_FLAGS = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED |
+                                  NVN_MEMORY_POOL_FLAGS_SHADER_CODE | NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE;
+        uint8_t *m_full = pages(MB), *m_part = pages(2 * MB), *m_late = pages(MB);
+        pool_t p_full, p_part, p_late;
+        pool_init_sz(&p_full, m_full, MB, UE_FLAGS);
+        pool_init_sz(&p_part, m_part, 2 * MB, UE_FLAGS);
+        pool_init_sz(&p_late, m_late, MB, UE_FLAGS);
+        uint64_t va_full = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_full);
+        uint64_t va_part = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_part);
+        uint64_t va_late = (uint64_t)h_nvnMemoryPoolGetBufferAddress((const NVNmemoryPool *)&p_late);
+
+        NVNtextureBuilder tb; NVNtexture t_full, t_part, t_late;
+        h_nvnTextureBuilderSetDefaults(&tb);
+        h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D);
+        h_nvnTextureBuilderSetWidth(&tb, 512); h_nvnTextureBuilderSetHeight(&tb, 512);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);   // 512x512 RGBA8 block-linear = exactly 1 MiB
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_full, 0);
+        CHECK("init full-coverage block-linear tex in ordinary pool", h_nvnTextureInitialize(&t_full, &tb));
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_part, 0);
+        CHECK("init partial-coverage block-linear tex in 2 MiB ordinary pool", h_nvnTextureInitialize(&t_part, &tb));
+
+        CHECK("fully-covered ordinary pool excluded from gmem_map; partial & empty pools admitted",
+              !in_table(va_full + 4096) && in_table(va_part + 4096) && in_table(va_late + 4096));
+        pthread_mutex_lock(&g_mu);
+        int ifull = pool_peek(va_full), ipart = pool_peek(va_part), ilate = pool_peek(va_late);
+        CHECK("fully-covered ordinary pool not resident and marked gmem_skip", ifull >= 0 && !g_pools[ifull].res && g_pools[ifull].gmem_skip);
+        CHECK("partially-covered ordinary pool stays resident in gmem_map", ipart >= 0 && g_pools[ipart].res && !g_pools[ipart].gmem_skip);
+        CHECK("empty ordinary pool wired before late texture init", ilate >= 0 && g_pools[ilate].res && !g_pools[ilate].gmem_skip);
+        pthread_mutex_unlock(&g_mu);
+
+        // Late full-coverage texture init on already-wired ordinary pool reclaims its gmem_map-only buffer
+        h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&p_late, 0);
+        CHECK("init full-coverage tex in already-wired ordinary pool", h_nvnTextureInitialize(&t_late, &tb));
+        CHECK("late full-coverage ordinary pool removed from gmem_map and reclaimed", !in_table(va_late + 4096));
+        pthread_mutex_lock(&g_mu);
+        ilate = pool_peek(va_late);
+        CHECK("late ordinary pool buffer defer-reclaimed", ilate >= 0 && !g_pools[ilate].buf && !g_pools[ilate].res && g_pools[ilate].gmem_skip);
+        pthread_mutex_unlock(&g_mu);
+
+        // Finalizing the texture in p_full immediately re-admits p_full
+        h_nvnTextureFinalize(&t_full);
+        CHECK("finalizing texture re-admits ordinary pool to gmem_map", in_table(va_full + 4096));
+
+        // Adding an NVNbuffer in p_late immediately re-admits p_late
+        NVNbuffer b_late; buf_builder_t bb = {.pool = &p_late, .off = 0, .size = 4096};
+        CHECK("init NVNbuffer in skipped ordinary pool", h_nvnBufferInitialize(&b_late, (const NVNbufferBuilder *)&bb));
+        CHECK("NVNbuffer re-admits ordinary pool to gmem_map", in_table(va_late + 4096));
+
+        h_nvnBufferFinalize(&b_late);
+        h_nvnTextureFinalize(&t_part);
+        h_nvnTextureFinalize(&t_late);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_full);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_part);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&p_late);
+        mtl_drain(); munmap(m_full, MB); munmap(m_part, 2 * MB); munmap(m_late, MB);
+    }
+
     printf("t_sparse_seg: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

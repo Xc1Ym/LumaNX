@@ -608,7 +608,6 @@ t_vbuf: $(OBJ_DIR)/t/t_vbuf.m.o $(MTL_T_OBJ)
 .PHONY: check_t_vbuf
 check_t_vbuf: t_vbuf
 	MTL_DEBUG_LAYER=1 ./t_vbuf
-	DM_NVN_VBUF_CACHE=0 MTL_DEBUG_LAYER=1 ./t_vbuf
 t_geometry: $(OBJ_DIR)/t/t_geometry.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_geometry: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -709,7 +708,6 @@ t_geometry_hazards: $(OBJ_DIR)/t/t_geometry_hazards.m.o $(MTL_T_OBJ)
 check_t_geometry_hazards: t_geometry_hazards
 	DM_NVN_CUT=1 MTL_DEBUG_LAYER=1 ./t_geometry_hazards
 	DM_NVN_CUT=0 MTL_DEBUG_LAYER=1 ./t_geometry_hazards
-	DM_NVN_CUT=1 DM_NVN_GEOMETRY_CUT=0 MTL_DEBUG_LAYER=1 ./t_geometry_hazards
 $(OBJ_DIR)/t/t_geometry_feedback.m.o: t_geometry.m
 t_geometry_feedback: $(OBJ_DIR)/t/t_geometry_feedback.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -917,7 +915,8 @@ t_clear_msaa: $(OBJ_DIR)/t/t_clear_msaa.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_clear_msaa: RUN_ENV = MTL_DEBUG_LAYER=1
 check_t_integer_blend: RUN_ENV = MTL_DEBUG_LAYER=1
-check_t_missing_src1: RUN_ENV = MTL_DEBUG_LAYER=1
+check_t_missing_src1: t_missing_src1
+	@set -e; for m in 1 0; do DM_PSO_MTL4=$$m MTL_DEBUG_LAYER=1 ./t_missing_src1; done
 t_omap_mask: $(OBJ_DIR)/t/t_omap_mask.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_omap_mask: RUN_ENV = MTL_DEBUG_LAYER=1
@@ -1028,7 +1027,6 @@ check_t_storage_pair: t_storage_pair
 	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_storage_pair
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_storage_pair
 	DM_NVN_RT_RECYCLE=0 MTL_DEBUG_LAYER=1 ./t_storage_pair
-	DM_NVN_STORAGE_ALIAS=0 MTL_DEBUG_LAYER=1 ./t_storage_pair
 # A game's upscaler drawn by MetalFX (any profile; the profile's upscaler shaders, from its shader map, when it has some); with and without the switch, and on the encoding thread
 t_mfx_evict: $(OBJ_DIR)/t/t_mfx_evict.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -1045,7 +1043,6 @@ check_t_upscaler_mfx: t_upscaler_mfx
 	DM_NVN_ENC_THREAD=0 DM_UPSCALER=metalfx ./t_upscaler_mfx
 	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx ./t_upscaler_mfx
 	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_BARRIER=game ./t_upscaler_mfx
-	DM_NVN_ENC_THREAD=1 DM_UPSCALER=metalfx DM_NVN_MFX_DIRECT=0 ./t_upscaler_mfx
 	MTL_DEBUG_LAYER=1 ./t_upscaler_mfx
 # NVN2's DLSS on MetalFX's temporal scaler, with and without the encoding thread (MetalFX encodes into the real command buffer; validation stops its Metal 4 scalers, as above)
 $(OBJ_DIR)/t/t_dlss_mfx.m.o: t_mfx_passes.h
@@ -1245,7 +1242,6 @@ t_vis_need: $(OBJ_DIR)/t/t_vis_need.m.o $(MTL_T_NOHLE_OBJ)
 .PHONY: check_t_vis_need
 check_t_vis_need: t_vis_need
 	MTL_DEBUG_LAYER=1 ./$<
-	MTL_DEBUG_LAYER=1 DM_NVN_VIS_NEED=0 ./$<
 
 t_render_counter_overlap: $(OBJ_DIR)/t/t_render_counter_overlap.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
@@ -1386,6 +1382,7 @@ t_alias_scope: $(OBJ_DIR)/t/t_alias_scope.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_alias_scope
 check_t_alias_scope: t_alias_scope
+	MTL_DEBUG_LAYER=1 ./t_alias_scope
 	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=game ./t_alias_scope
 	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=full ./t_alias_scope
 
@@ -1419,13 +1416,14 @@ check_t_sb_snap: t_sb_snap
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_sb_snap
 	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_sb_snap
 
-# InvalidateMappedRange synchronization with pending GPU writes (issue #4049)
+# InvalidateMappedRange synchronization with pending GPU writes (issues #4049, #4146)
 t_invalidate_sync: $(OBJ_DIR)/t/t_invalidate_sync.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_invalidate_sync
 check_t_invalidate_sync: t_invalidate_sync
-	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
-	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_SB_SNAP=0 ./t_invalidate_sync
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=1 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=1 DM_NVN_SB_SNAP=0 ./t_invalidate_sync
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_INVALIDATE_WAIT=0 DM_NVN_SB_SNAP=1 ./t_invalidate_sync
 
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c

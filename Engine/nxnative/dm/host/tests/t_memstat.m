@@ -2,8 +2,6 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include <stdio.h>
-#include <mach/mach.h>
-#include <mach-o/dyld_images.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -11,6 +9,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "../dm.h"
+#include "t_dyld_cache.h"
 
 int dm_memstat_walk_interval(const char *s);
 int dm_memstat_dump_at(const char *s);
@@ -119,15 +118,7 @@ int main(void) { @autoreleasepool {
         FILE *rf = fopen(rpath, "r");
         expect_true("regions file readable", rf != NULL);
         int saw_anon = 0, saw_file = 0;
-        int saw_shared_cache = 0;
-        task_dyld_info_data_t dyld_info = {0};
-        mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
-        uintptr_t cache = 0;
-        if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&dyld_info, &count) == KERN_SUCCESS
-                && dyld_info.all_image_info_addr) {
-            const struct dyld_all_image_infos *images = (const void *)(uintptr_t)dyld_info.all_image_info_addr;
-            cache = images->sharedCacheBaseAddress;
-        }
+        unsigned long long sys_mib = 0;
         char want_anon[32], want_file[32];
         snprintf(want_anon, sizeof want_anon, "%#lx", (unsigned long)(uintptr_t)anon4);
         snprintf(want_file, sizeof want_file, "%#lx", (unsigned long)(uintptr_t)file4);
@@ -139,11 +130,7 @@ int main(void) { @autoreleasepool {
                     char *cols[16];
                     int nc = split_tabs(line, cols, 16);
                     if (nc != 11) continue;
-                    if (cache && strcmp(cols[2], "system") == 0) {
-                        uint64_t start = strtoull(cols[0], NULL, 16);
-                        uint64_t length = strtoull(cols[1], NULL, 10) << 20;
-                        if (start <= cache && cache - start < length) saw_shared_cache = 1;
-                    }
+                    if (strcmp(cols[2], "system") == 0) sys_mib += strtoull(cols[1], NULL, 10);
                     if (strcmp(cols[0], want_anon) == 0 && strcmp(cols[1], "4") == 0 && strcmp(cols[2], "other") == 0 && strcmp(cols[10], "0") == 0) saw_anon = 1;
                     if (strcmp(cols[0], want_file) == 0 && strcmp(cols[1], "4") == 0 && strcmp(cols[2], "file") == 0 && strcmp(cols[10], "1") == 0) saw_file = 1;
                 }
@@ -152,7 +139,10 @@ int main(void) { @autoreleasepool {
         }
         expect_true("regions includes clean 4 MiB anon", saw_anon);
         expect_true("regions includes clean 4 MiB file", saw_file);
-        expect_true("regions classifies dyld shared cache as system", saw_shared_cache);
+        t_dyld_cache_t dc = t_dyld_cache();   // the cache as the kernel maps it here: its size depends on the OS (t_dyld_cache.h)
+        expect_true("dyld shared cache base in a submap", dc.base_in);
+        if (sys_mib < dc.mib_rows) fprintf(stderr, "regions: system %llu MiB, the shared cache's submaps %llu MiB\n", sys_mib, (unsigned long long)dc.mib_rows);
+        expect_true("regions classifies dyld shared cache as system", dc.mib_rows && sys_mib >= dc.mib_rows);
         unlink(rpath);
         if (file4 != MAP_FAILED) munmap(file4, clean_sz);
         if (bf) fclose(bf);

@@ -2,6 +2,13 @@
 
 ## Game packages
 
+### A NUP whose table of contents comes after the data stops at "unsupported NUP header"
+
+- **Symptom:** `pack_nup.py` refuses a NUP before survey or extraction with `unsupported NUP header`.
+- **Cause:** the archive's third-party producer wrote the table of contents after the data instead of at `header_size` (`0x80`, SPEC §2), and stored the file's length and the sum of its files' sizes at superblock offsets `0x38` and `0x40` instead of `blob_offset` and `file_size`. The reader required `toc_offset == header_size`.
+- **Fix:** `Nup._read()` keeps every SPEC v1 check when `toc_offset == header_size`, and when `toc_offset > header_size` requires the TOC to end the file exactly (`toc_offset + toc_size == len(mm)`) to catch truncated or extended copies, bounds file extents and package metadata blocks to `[header_size, toc_offset]` without reading `0x38`/`0x40`, and keeps the TOC and per-file SHA-256 checks unchanged.
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md) (`040012F028BC2000`, content version 196608, LZ4B NUP; [PR #4166](https://github.com/seedds/nxnative/pull/4166)). All 5,682 files (79.54 GB) verified by size and SHA-256. `test_nsp_nup.py` (`TrailingToc`) covers reading, cut/extended copies, extents running into the TOC, and a TOC inside the header.
+
 ### A NUP with LZ4B files stops at codec 2
 
 - **Symptom:** the NUP reader rejects a file with codec 2 before survey or extraction.
@@ -118,6 +125,13 @@
 - **Fix:** `Package.meta()` normalizes a shifted block at read time. NACP and icon payloads determine the numbering when they can, with type 0 or a non-32-byte type 7 as fallback markers ([nup PR #32](https://github.com/a55uka/nup/pull/32)). The same reader omits NACP records whose size differs from `0x4000` before scanning or extraction uses them. Extraction reports these decisions once per package.
 - **Found on:** a sample written with upstream `nup` at `a4840f06` reproduced the swapped files. A Resident Evil 4 archive confirmed shifted numbering. A Super Mario Bros. Wonder archive contained a valid NACP at type 2 alongside shifted records.
 
+### A NUP loses the version and languages in its control.nacp
+
+- **Symptom:** An update has a `control.nacp` file, but the extraction omits it. The derived profile reports `?` for the display version and the language picker offers every language.
+- **Cause:** The NUP stores the file beside `exefs/` and `romfs/` in the update package. The reader looked only in the package's metadata block.
+- **Fix:** When the block has no usable NACP, `Package.meta()` reads the same package's root `control.nacp` after checking its declared size. The file reader verifies the hash and `nacp_like` rejects icons and program descriptors. Scanning and extraction use the same control data.
+- **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md) v720896.
+
 ### Flattened Switch 2 Edition upgrade pack NUPs
 
 - **Symptom:** a single-program Switch 2 Edition NUP that flattens Switch 1's RomFS into program 1's `RomFS.img` and leaves the upgrade add-on apart in `aoc/` crashes at boot. Breath of the Wild – Nintendo Switch 2 Edition crashes on a null pointer reading `Model/TexH.byml` (`main+0x141117c`), and never mounts `conorig:` or `aocup:`. Super Mario Bros. Wonder – Nintendo Switch 2 Edition crashes 0.23 s into `nnMain` on a null `this` in a constructor (`CRASH sig=11 addr=0x8 pc=main+0x866688`), before it mounts a save: its heap manager has no root heap.
@@ -130,9 +144,9 @@
 
 - **Symptom:** a native two-program Switch 2 Edition whose program 0 ships dual-platform shader archives reports `[RED] shader … is not in the shader map` at boot and misses shared shaders (100 of 830 prewarm shaders in Metroid Prime 4: Beyond – Nintendo Switch 2 Edition come from program 0's `MaterialArchive.arc` `NVN2` chunk).
 - **Cause:** `split_shaders` in `scripts/build_ipa_from_nsp.py` passed only program 1's own `RomFS.img` and add-on images (`aoc/*.img`) to `shader_split.py`, omitting native sibling `romfs_programs/*.img` images.
-- **Fix:** `split_shaders` collects native sibling `romfs_programs/*.img` images (skipping `.staged` clones from `stage_upgrade_split`), fingerprints them, and passes them via `--sibling-roms` to `shader_split.py`. When targeting a Switch 2 SDK (`spec: Ounce`), `shader_split.py` scans sibling images under `program/<stem>` and filters sibling hits strictly to NVN2 control sections (`nvn2_ctl`), keeping program 1's own files at higher precedence and dropping Switch 1's unused NVN1 shaders.
-- **Check:** `dm/tools/tests/test_snvn_records.py` covers `_filter_sibling_nvn2`; on Metroid Prime 4: Beyond – Nintendo Switch 2 Edition, all 3,445 `NVN2` shaders in program 0's `MaterialArchive.arc` and all 830 prewarm manifest keys match `shader_map.tsv` with 0 Switch 1 `SNVN` shaders pulled in.
-- **Found on:** [Metroid Prime 4: Beyond – Nintendo Switch 2 Edition](../../dm/games/040019A01E2F2001/README.md#found-on-this-game).
+- **Fix:** `split_shaders` collects native sibling `romfs_programs/*.img` images (skipping `.staged` clones from `stage_upgrade_split`), fingerprints them, and passes them via `--sibling-roms` to `shader_split.py`. `sdk_target_nvn2` inspects `sdk` / `subsdk*` beside `main` to identify Switch 2 (`spec: Ounce` → `True`), Switch 1 (non-Ounce `sdk` → `False`), or unknown (`None`), and `_filter_target_nvn2` keeps only shaders matching that target architecture (`nvn2_ctl`) across RomFS, add-ons (`aoc/`), sibling `program/` images and `main` (while scanning sibling images only for Switch 2 targets). This recovers shared NVN2 shaders from program 0 on Switch 2 Editions while dropping unused Switch 1 NVN1 shaders in program 1's own RomFS (25,447 `.nx.bea` shaders in Jamboree TV) and unused Switch 2 NVN2 shaders in `aoc/` when packing program 0 (23,709 `.ounce.bea` shaders).
+- **Check:** `dm/tools/tests/test_snvn_records.py` covers `_filter_sibling_nvn2` and `_filter_target_nvn2` (`True`, `False`, `None`); on Metroid Prime 4: Beyond – Nintendo Switch 2 Edition, all 3,445 `NVN2` shaders in program 0's `MaterialArchive.arc` and all 830 prewarm manifest keys match `shader_map.tsv` with 0 Switch 1 `SNVN` shaders pulled in; on Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV, Program 1 splits cleanly to 24,090 NVN2 shaders (0 `.nx.bea` NVN1 shaders; all 1,501 `pso_manifest.tsv.gz` rows matched) and Program 0 splits cleanly to 25,693 NVN1 shaders (0 `aoc/1.img` `.ounce.bea` NVN2 shaders).
+- **Found on:** [Metroid Prime 4: Beyond – Nintendo Switch 2 Edition](../../dm/games/040019A01E2F2001/README.md#found-on-this-game); [Super Mario Party Jamboree – Nintendo Switch 2 Edition + Jamboree TV](../../dm/games/0400965017338001/README.md#found-on-this-game).
 
 ### A Switch 2 Edition NUP stops at "2 base packages" or "is not a base title ID"
 
@@ -321,6 +335,13 @@
 - **Fix:** read layout -12 with 64-bit path hashes and preserve all offset bits. The existing bounded RFPK decoder reads its compressed shader members.
 - **Found on:** [The LEGO NINJAGO Movie Video Game](../../dm/games/01007FC00206E000/README.md) 1.0.2. The five indices identify 2,166 RFPK shader members. All decoded and the split rose from 431 to 7,716 unique stages with no unreadable archives.
 
+### TT Games CC4 index rejects a non-shader duplicate file hash
+
+- **Symptom:** the shader split stops with `duplicate CC4 file hash` on a TT Games `.DAT` archive even though no `.nnx_shaders` member collides.
+- **Cause:** `ttdat.py` rejected any repeated hash anywhere in the CC4 index. Non-shader entries can share a hash (particularly in 32-bit layout -11 indices), and the reader only resolves `.nnx_shaders` members.
+- **Fix:** record repeated hashes while scanning the index and raise (`its CC4 file hash is shared by several files`) only when a `.nnx_shaders` member looks up a shared hash.
+- **Found on:** [LEGO CITY UNDERCOVER](../../dm/games/01003A30012C0000/README.md) (`01003A30012C0000`, `v196608`, `GAME0.DAT`, [PR #4077](https://github.com/seedds/nxnative/pull/4077)). With the fix, the reporter built all 24,063 of 24,063 iOS shaders.
+
 ### TT Games / Double Eleven .DATNX gameplay shaders are missing
 
 - **Symptom:** a provisional build of LEGO Harry Potter Collection renders the launcher and UI/HUD, but 3D characters and environments are invisible in gameplay with hundreds of `[RED] shader <key> is not in the shader map` lines (only 385 shaders extracted from the NROs and `launcher.pkdswitch`).
@@ -334,6 +355,13 @@
 - **Cause:** The executable links EGL and names `glShaderSource` alongside its NVN loader. The packer used the OpenGL names as renderer evidence without looking for the compiled NVN programs in the extracted RomFS.
 - **Fix:** When both loaders are present and there are no recognized OpenGL sources, GLSLC file headers in the RomFS or in ZIP members select the existing NVN shader build. The survey sees the outer archive headers, so the packer resolves this ambiguity after extraction.
 - **Found on:** [DOOM + DOOM II](../../dm/games/01008CB01E52E000/README.md) 1.0.6. The Mac boot uses NVN 55.15. The existing ZIP splitter reads 101 GLSLC outputs from `switch.kpf` and builds all 63 distinct shaders.
+
+### An OpenGL launcher hands off to NVN
+
+- **Symptom:** The chapter selector renders, then choosing a chapter aborts with `FATAL cannot read the shader map` on the first NVN submit.
+- **Cause:** The launcher compiles GLSL through EGL. The same executable switches to NVN for gameplay. Classifying the entire program as OpenGL left out the shader map and NVN libraries.
+- **Fix:** For a profile with a recorded GL capture, `profile_guess.py` selects the NVN split when the EGL program also imports the NVN loader, names `nvnQueuePresentTexture` and contains a GLSLC output with a control signature inside its declared bounds. The packer already builds the recorded GL stages alongside the NVN libraries. The loader alone can serve a movie helper.
+- **Found on:** [The Journey Down Trilogy](../../dm/games/01008EF00C900000/README.md). All three chapter menus require the switch.
 
 ### The shader package and the shader map come from different splits
 
@@ -428,6 +456,14 @@
 - **Check:** `dm/gfx/tests/t_missing_keys.m` (the real `shader_load` and `prog_get` on an empty library: both red lines, once per key across runs and four threads, the routes, a half line, unset); `dm/tools/tests/test_nsp_mac_app.py` `test_missing_shader_outlives_the_logs` (the packed launcher over three starts, with a stand-in host), `test_keys_from_the_hosts_lists`, `test_prebuild_keeps_no_missing_keys`.
 - **Found on:** reported in [GitHub issue #1519](https://github.com/seedds/nxnative/issues/1519), from two `--seen-shaders` sessions that asked for 2,614 keys their partial library lacked. Shown with the packed launcher, the host's loader and synthetic tests; not run on a game.
 
+### Recording missing shader keys stalled replay
+
+- **Symptom:** in a partial Mac run, a burst of missing shaders near a long frame with nearly all the time in submission, very little submit CPU time and no new pipelines or libraries.
+- **Cause:** shader prefetch and replay can both report a missing key. `want_note` held the key table mutex while appending a line. Even a duplicate on the NVN replay thread waited for a background write to finish.
+- **Fix:** insert the key under the table mutex, then release it before appending. Only new keys take the separate file mutex, which also protects the repair of a torn last line. The initial read still precedes all insertions. A thread recording a new key still writes it synchronously.
+- **Check:** `dm/gfx/tests/t_missing_keys.m` holds the file mutex and verifies that replay can report a known key. It also checks concurrent inserts and recovery of a partial line.
+- **Found on:** [Plants vs. Zombies: Battle for Neighborville](../../dm/games/0100C56010FD8000/README.md#mac-testing), at the first Sundrop Hills spawn.
+
 ### The free-space check stops a build on a Mac that has the space
 
 - **Symptom:** the NSP script stops with `[RED] less than N GB free on the volume of <build folder>` before extraction (or `less than 5 GB free` before the IPA), while Finder and the Storage settings show far more available. The Mac app step can stop with `the app needs … GB on the volume of …`, and `pso_offline.py` with `GB free on the volume of …, metal-tt needs about …` or `GB free before merging`.
@@ -475,6 +511,14 @@
 - **Fix:** `dm/tools/decomp.py` adds `yaz0_decompress` (using `dm/gfx/tools/yaz0.c` when available, with a bounded Python fallback). `dm/tools/nro_collect.py` accepts repeatable `--extra <RomFS>` roots, scans them alongside the base RomFS, and decompresses `.snro` / `.nro.szs` files. `scripts/build_ipa_from_nsp.py` passes `dlc_roms` to `collect_nros` (and its cache fingerprint) and sets `DM_AOC_DIR` in `capture_nro`.
 - **Check:** `dm/tools/tests/test_decomp.py` (`Yaz0Tests`) covers Yaz0 round-trips, native/Python parity, ratio bombs and truncation; `dm/tools/tests/test_nro_collect.py` (`test_yaz0_snro_in_extra_dlc_root_is_collected`) covers `.snro` collection from an `--extra` DLC RomFS image.
 - **Found on:** [The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition](../../dm/games/04007EF00011E001/README.md#found-on-this-game), collecting `.nro/libPorterDll.Nin_Ounce_NVN2.snro` (7,286,784 bytes decoded, SHA-256 `b31cf200…e0a0`) from `aoc/3.img` in under a second.
+
+### Launch-format Smash ARC file system tables
+
+- **Symptom:** `nro_collect.py` stops in `smash_arc.files` with `ZstdError: Unable to decompress Zstandard data: Unknown frame descriptor` on `data.arc`.
+- **Cause:** the launch archive has an uncompressed table whose first word is its size; newer archives start with a `0x10` compression wrapper. The launch table also uses 40-byte file records pointing directly to directory and data records, rather than the newer separate path/index/info-to-data tables. Trying to decompress the launch table's counts is not a damaged zstd frame.
+- **Fix:** `smash_arc.files` distinguishes the wrapper from the raw table before decompression; `v1_files` follows the launch directory/data graph, redirects and regional variants. Data records with bit 27 set refer to the appended shared-data array by their low 24 bits; shared-directory ranges locate their real offsets. Using the original directory instead can read only a prefix of an unrelated zstd frame. The reader bounds tables and file ranges and rejects redirect cycles. The basic structural layout was cross-checked with [ArcCross's launch-format reader](https://github.com/Ploaj/ArcCross/blob/master/ArcCross/ARC.cs); the shared-data references were verified against the archive. No game build addresses select it. Both NRO collection and shader splitting use the same reader.
+- **Check:** `dm/tools/tests/test_smash_arc.py` covers launch regional files, redirect deduplication, shared-data resolution, invalid shared/redirect/bounds/region rejections, compressed current-table parity, and end-to-end `nro_collect.py` collection. On base game 1.0.0 ([PR #4141](https://github.com/seedds/nxnative/pull/4141), M4 Pro, macOS 27.2.1): rewrote `main`, `subsdk0`, `sdk` and 84 NROs, prepared 27,689/27,689 Mac shaders, and completed a 2:30 match on Mac.
+- **Found on:** [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md#found-on-this-game), base game 1.0.0.
 
 ## Diagnostic reports
 
@@ -951,7 +995,7 @@
 
 - **Symptom:** `decompress NSZ` stops immediately with `nsz: error: unrecognized arguments: --keys …`.
 - **Cause:** `nsz` 4.6.1 has no `--keys` argument. It loads `keys.txt` beside `sys.argv[0]`, or falls back to `~/.switch/prod.keys`, while importing its modules, before parsing arguments ([4.6.1 key loader](https://github.com/nicoboss/nsz/blob/4.6.1/nsz/nut/Keys.py)). Version 5.0 supports `--keys` ([argument parser](https://github.com/nicoboss/nsz/blob/5.0.0/nsz/ParseArguments.py)); staging `keys.txt` also supports 4.6.1.
-- **Fix:** `scripts/build_ipa_from_nsp.py` `decompress_nsz` prefers the current Python's module: it links the file selected by `-k` as `keys.txt` in the conversion's temporary folder and runs `nsz -D` there, with `sys.argv[0]` set to `nsz` before import. Without the module, `nsz_command` probes `nsz` and `nsz-cli-macos-arm64` on the build's PATH and passes `--keys` to the first whose successful help lists that option. An unsupported or failed candidate does not hide the next one; when none works, the error lists the reasons and installation options. Executable, input and output paths are absolute because conversion changes directories. The temporary folder and link are removed on success or failure; the user's default keys are untouched.
+- **Fix:** `scripts/build_ipa_from_nsp.py` `NszDecompressor` prefers the current Python's module: it links the file selected by `-k` as `keys.txt` in the conversion's temporary folder and runs `nsz -D` there, with `sys.argv[0]` set to `nsz` before import. Without the module, `nsz_command` probes `nsz` and `nsz-cli-macos-arm64` on the build's PATH and passes `--keys` to the first whose successful help lists that option. An unsupported or failed candidate does not hide the next one; when none works, the error lists the reasons and installation options. Executable, input and output paths are absolute because conversion changes directories. The temporary folder and link are removed on success or failure; the user's default keys are untouched.
 - **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md), converting its v0 NSZ. Applies to NSZ and XCZ inputs for every game. Synthetic tests during [PR #327](https://github.com/seedds/nxnative/pull/327) also reproduce an older console script hiding the release binary, a failed help probe containing `--keys`, and a relative PATH executable failing after the directory change; no game files are needed for those cases.
 
 ### ZBIC-compressed NSO segments
@@ -1165,3 +1209,11 @@
 - **Fix:** `uepak.py` tries 20-byte hashes first and switches to 8 only if the tables fail to parse with matching counts and consume the whole chunk. The version 2 archive stores each 8-byte hash with 12 zero bytes appended. Version 12 follows version 11's footer rules. For untagged Switch records, `raw_record` looks for a unique control section with matching code lengths and a `0x880`-byte control length. `shader_split.ue_shaders` takes the stage from the archive's frequency for those records.
 - **Check:** `test_uepak_iostore.py` covers both hash widths, a wrong-width parse that reaches the chunk's end, valid and legacy-position version 12 footers, and untagged records with code or control length mismatches or a copy of the control magic inside shader code. The [PR author](https://github.com/seedds/nxnative/pull/3022) built 6,878 Mac shaders for update 131072.
 - **Found on:** Godzilla: Destroy All Monsters Melee Remastered (`0100A00026D70000`).
+
+### Explicit graphics API for multi-backend binaries
+
+- **Symptom:** A game whose `main` imports `nvnBootstrapLoader` alongside Vulkan (`vkGetInstanceProcAddr` + `SDLGPU`) and ships both NVN (`shaders/nvn/*.bnsh`) and SPIR-V (`shaders/spirv/*`) shaders is packed as an NVN game, then fails at runtime with `[vk] [RED] cannot open .../vk/vk_shaders.tsv` because the game selects Vulkan at startup.
+- **Cause:** `profile_guess.py`'s `build_sources()` / `shader_sources()` gives `nvnBootstrapLoader` precedence over dynamic Vulkan and skips scanning SPIR-V files whenever `nvnBootstrapLoader` is imported. When a binary links multiple complete graphics backends and ships both shader directories, static file inspection cannot tell which backend game code requests at runtime.
+- **Fix:** An optional `graphics` key in `game.tsv` (`vulkan`, `nvn`, or `gl`; omitted = auto-detect) is passed through `build_ipa_from_nsp.py` `build_sources()` (included in the `RomFS.img.sources` memo key) into `profile_guess.py` `build_sources()` / `shader_sources()`. When `graphics vulkan` is set, `build_sources()` scans SPIR-V inputs even if `nvnBootstrapLoader` is imported, and `build_ipa_from_nsp.py` runs `vk_shaders.py`.
+- **Check:** `test_explicit_graphics_override` in `dm/tools/tests/test_profile_guess.py`.
+- **Found on:** [Mewgenics](../../dm/games/04009B802881A000/README.md#found-on-this-game) (`v0` / `1.1.21220`, SDL3 linking both `SDL_GPU NVN2` and `SDL_GPU Vulkan` with both `shaders/nvn` and `shaders/spirv` in RomFS).

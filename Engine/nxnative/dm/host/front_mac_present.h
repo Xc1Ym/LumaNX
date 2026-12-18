@@ -9,6 +9,16 @@
 #include <stdlib.h>
 #include <string.h>
 
+// Scaled HiDPI modes can back a fullscreen view with more pixels than the display has.
+// Fit the view uniformly, including when the menu bar or a notch takes part of the screen.
+// Unscaled 1x modes keep their backing size so a display whose EDID marks a smaller native mode is not downgraded.
+static inline double front_mac_drawable_scale(int fullscreen, int hidpi, double w, double h, double native_w, double native_h) {
+    if (!fullscreen || !hidpi || w <= 0 || h <= 0 || native_w <= 0 || native_h <= 0) return 1;
+    double sx = native_w / w, sy = native_h / h;
+    double scale = sx < sy ? sx : sy;
+    return scale < 1 ? scale : 1;
+}
+
 enum {
     FRONT_MAC_COMP_AUTO = 0,
     FRONT_MAC_COMP_OFF = -1,
@@ -58,15 +68,22 @@ static inline int front_mac_keep_vrr(int mode, int vrr, int want, int pick_hz, i
     return mode == FRONT_MAC_MATCH_AUTO && vrr && want > 0 && want <= 60 && pick_hz < 120 && link;
 }
 
-// Floating top-window mode (DM_WINDOW_TOP=1, front_mac.m): keeps a background-launched Mac game window above other apps'
-// windows and on every Space (CanJoinAllSpaces | FullScreenAuxiliary) so macOS keeps its display link running at full rate.
-// AppKit forbids combining CanJoinAllSpaces with FullScreenPrimary, so DM_WINDOW_TOP suppresses startup DM_FULLSCREEN.
+// Floating top-window modes (DM_WINDOW_TOP, front_mac.m):
+// - Any nonzero number (1): keeps the Mac game window above other apps' windows (NSFloatingWindowLevel) on its own Space,
+//   keeping FullScreenPrimary so startup DM_FULLSCREEN, the green button, and ⌃⌘F still work (toggled live via Window › Keep on Top).
+// - "spaces" (scripts/regress.py): also joins every Space (CanJoinAllSpaces | FullScreenAuxiliary) so macOS keeps a
+//   background-launched or off-Space window's display link running at full rate. AppKit forbids combining CanJoinAllSpaces
+//   with FullScreenPrimary, so this mode suppresses startup DM_FULLSCREEN and cannot enter fullscreen.
+enum { FRONT_MAC_TOP_OFF = 0, FRONT_MAC_TOP_FLOAT = 1, FRONT_MAC_TOP_SPACES = 2 };
+
 static inline int front_mac_window_top(const char *env) {
-    return env && atoi(env) != 0;
+    if (!env || !*env) return FRONT_MAC_TOP_OFF;
+    if (!strcmp(env, "spaces")) return FRONT_MAC_TOP_SPACES;
+    return atoi(env) != 0 ? FRONT_MAC_TOP_FLOAT : FRONT_MAC_TOP_OFF;
 }
 
 static inline int front_mac_want_fullscreen(const char *fs_env, int window_top) {
-    return !window_top && fs_env && strcmp(fs_env, "0") != 0;
+    return window_top != FRONT_MAC_TOP_SPACES && fs_env && strcmp(fs_env, "0") != 0;
 }
 
 // Dedicated Metal 4 present queue policy (nvn_mtl.m DM_PRESENT_QUEUE, GitHub issue #2362):

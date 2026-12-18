@@ -36,7 +36,7 @@ class JobSelection(unittest.TestCase):
 
         env_plan = check_ci.select_tool_tests(['docs/env_switches.tsv'])
         self.assertEqual(env_plan.mode, 'focused')
-        self.assertEqual(env_plan.files, ['dm/tools/tests/test_env_switches.py', 'dm/tools/tests/test_launcher_settings.py'])
+        self.assertEqual(env_plan.files, ['dm/tools/tests/test_env_switches.py', 'dm/tools/tests/test_launcher_settings.py', 'dm/tools/tests/test_player_env.py'])
 
         schema_plan = check_ci.select_tool_tests(['docs/launcher.schema.json'])
         self.assertEqual(schema_plan.files, ['dm/tools/tests/test_launcher_settings.py'])
@@ -397,6 +397,8 @@ class WorkflowParsing(unittest.TestCase):
             use_ccache=True,
         )
         gfx_compile = next(s for s in build_steps if 'gfx tests' in s.label)
+        self.assertEqual(build_steps[0].cmd[-2:], ['dm/gfx/tools/own_compilers.py', '--check-metal'])
+        self.assertNotIn('--strict', build_steps[0].cmd)
         self.assertIn('DEBUG=', gfx_compile.cmd)
         self.assertIn('CCACHE=ccache', gfx_compile.cmd)
         self.assertIn('t_nvn', gfx_compile.cmd)
