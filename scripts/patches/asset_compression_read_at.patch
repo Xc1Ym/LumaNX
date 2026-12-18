@@ -60,9 +60,7 @@ diff --git a/dm/host/hle_fs.c b/dm/host/hle_fs.c
 +            Result e = read_at(g->fd, p->compressed, (int64_t)(g->src + (pos - g->at)), (uint8_t *)buf + got, n, &r, &reprep);
              if (e != RES_OK) return e;
          }
-@@ -2089,8 +2096,10 @@
-     if (!h) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
-     size_t got = 0; int reprep = 0, fd = (int)h; int64_t base = 0;
+@@ -2091,6 +2098,8 @@
 +    ax_image *compressed = NULL;
      vf_pair_t *vfp = NULL; int vf_is_arh = 0; char vf_lpath[600] = "";
      if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end

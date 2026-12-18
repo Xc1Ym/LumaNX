@@ -65,6 +65,22 @@ class EngineSyncTests(unittest.TestCase):
         self.assertFalse((self.source/COMPRESSION_FILES[0]).exists())
         verify_bundle(self.target)
 
+    def test_compression_is_independent_of_readfile_fd_initialization(self):
+        # nxnative moved from raw descriptors to checked handles. The patch
+        # must leave this adjacent line alone with either snapshot bundled.
+        name = 'dm/host/hle_fs.c'
+        fs = self.source/name
+        original = fs.read_text()
+        raw = 'int reprep = 0, fd = (int)h; int64_t base = 0;'
+        checked = 'int reprep = 0, fd = -1; int64_t base = 0;'
+        old, new = (raw, checked) if raw in original else (checked, raw)
+        self.assertEqual(original.count(old), 1)
+        fs.write_text(original.replace(old, new))
+        self.commit()
+        sync(self.source, self.target)
+        bundled = (ROOT/'Engine/nxnative'/name).read_text()
+        self.assertEqual((self.target/name).read_text(), bundled.replace(old, new))
+
     def test_asset_compression_drift_preserves_previous_snapshot(self):
         sync(self.source, self.target)
         before = inventory(self.target)
