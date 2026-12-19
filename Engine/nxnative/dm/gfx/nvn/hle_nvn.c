@@ -310,7 +310,7 @@ static uint8_t *reback_take(const uint8_t *mem, size_t *alen_out) {
 }
 NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBuilder *b) {
     const pool_builder_t *s = (const pool_builder_t *)b; pool_t *o = (pool_t *)p;
-    o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size; o->vp = NULL; o->vmode = 0; o->asked = 0;
+    o->magic = MAGIC('P', 'O', 'O', 'L'); o->flags = s->flags; o->mem = s->mem; o->size = s->size; o->vp = NULL; o->vmode = 0; o->asked = 0; o->addr_whole = 0; o->has_buf = 0;
     uint8_t *share_mem = o->mem;
     // Physical pool the CPU cannot access, starting inside a host page (4 KB Switch alignment under a 16 KB host page): back with host-page-aligned storage so vm_remap into sparse virtual pools is zero-copy
     if (o->mem && (o->flags & NVN_MEMORY_POOL_FLAGS_PHYSICAL) && (o->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS)) {
@@ -337,7 +337,8 @@ NVN(nvnMemoryPoolFinalize, void, NVNmemoryPool *p) {
     ft_drop_pool(p);
     o->magic = 0;
     mtl_alias_drop_pool(p);
-    mtl_vbuf_drop_pool(p); mtl_vtex_drop_pool(p);
+    if (o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) mtl_vbuf_drop_pool(p);
+    mtl_vtex_drop_pool(p);
     if (o->flags & 0x200 && o->vp) vpool_release(o);
     if (o->mem && !(o->flags & 0x200)) {   // A virtual pool's storage is borrowed from a physical pool; do not unregister it
         vshadow_drop_phys(o->mem, o->size);
@@ -357,6 +358,13 @@ NVN(nvnMemoryPoolFlushMappedRange, void, const NVNmemoryPool *p, ptrdiff_t off, 
 // A GPU address exists only once the driver has given one: here, by a buffer (nvnBufferInitialize) or by a texture (nvnTextureGetTextureAddress). Raw global memory can reach only what these name (mtl_pool_addressed)
 static _Atomic uint64_t g_unaddr_gen;   // bumped when a virtual reservation is munmapped and removed from g_addr, so reused VA space is never skipped by the per-thread cache below
 static void pool_mark_addressed(const pool_t *o) {
+    if (!(o->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL)) {
+        if (__atomic_load_n(&o->addr_whole, __ATOMIC_ACQUIRE)) return;
+        __atomic_store_n(&((pool_t *)o)->asked, 1, __ATOMIC_RELAXED);
+        if (o->mem) mtl_pool_addressed(o->mem, o->size);
+        __atomic_store_n(&((pool_t *)o)->addr_whole, 1, __ATOMIC_RELEASE);
+        return;
+    }
     vpool_taken(o); ((pool_t *)o)->asked = 1;
     uint64_t gen = atomic_load_explicit(&g_unaddr_gen, memory_order_relaxed);
     static __thread const uint8_t *last; static __thread uint64_t last_gen;
@@ -781,9 +789,7 @@ static void ft_add(const tex_t *t) {
         t->d.samples > 1 || (t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
         (t->d.format >= 0x31 && t->d.format <= 0x36) ||
         (t->d.flags & (NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET | NVN_TEXTURE_FLAGS_DISPLAY | NVN_TEXTURE_FLAGS_VIDEO_DECODE))) return;
-    int bw = 0, bh = 0;
-    int bc = nvn_fmt_bpb(t->d.format, &bw, &bh) && (bw > 1 || bh > 1);
-    if ((t->d.flags & NVN_TEXTURE_FLAGS_IMAGE) && !bc) return;   // uncompressed shader images keep GPU ownership
+    // An uncompressed IMAGE texture is registered too: the CPU may fill one that is only sampled. Whether the GPU owns it is asked when its pages were written (mtl_tex_cpu_rewritten).
     flush_tex *f = calloc(1, sizeof *f);
     if (!f) die("flush_tex allocation failed");
     f->mem = t->mem; f->size = t->L.size; f->t = *t; f->stamp = nvn_dirty_now();
@@ -4196,7 +4202,8 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
 typedef struct { NVNdevice *dev; const pool_t *pool; int64_t off; uint64_t size; } buf_builder_t;   FITS(buf_builder_t, NVNbufferBuilder);
 // Guest ring allocators write offset/size directly at +0x18/+0x20 (issue #723).
 // The intervening driver bytes have no host meaning; keep them reserved.
-typedef struct { uint32_t magic; const pool_t *pool; uint8_t reserved[8]; int64_t off; uint64_t size; } buf_t; FITS(buf_t, NVNbuffer);
+typedef struct { uint32_t magic; uint8_t in_vbuf; const pool_t *pool; uint8_t reserved[8]; int64_t off; uint64_t size; } buf_t; FITS(buf_t, NVNbuffer);
+_Static_assert(offsetof(buf_t, pool) == 0x08, "NVNbuffer host pool");
 _Static_assert(offsetof(buf_t, off) == 0x18, "NVNbuffer guest offset");
 _Static_assert(offsetof(buf_t, size) == 0x20, "NVNbuffer guest size");
 #define BB(b) ((buf_builder_t *)(b))
@@ -4215,17 +4222,24 @@ NVN(nvnBufferInitialize, NVNboolean, NVNbuffer *buf, const NVNbufferBuilder *b) 
     // in the pool's memory and reports a range that leaves the pool as its own red line). Breath of the Wild creates a 256 KB buffer over a 144 KB pool for a screen readback that feeds a
     // compressing encoder (when the pause menu opens, and near a save commit): the buffer's one use is a texture-to-buffer copy of the picture's own extent, which lies inside the pool. Not an error by itself: one line.
     if ((uint64_t)bb->off + bb->size > bb->pool->size) ONCE_LOG("BufferInitialize: a buffer reaches past the end of its pool (offset %#llx size %#llx pool %#llx); only an access that leaves the pool is an error, and it is reported where it happens", (unsigned long long)bb->off, (unsigned long long)bb->size, (unsigned long long)bb->pool->size);
-    *(buf_t *)buf = (buf_t){.magic = MAGIC('B', 'U', 'F', 0), .pool = bb->pool, .off = bb->off, .size = bb->size};
-    if (bb->size)
+    uint8_t in_vbuf = (bb->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) && bb->size ? 1 : 0;
+    *(buf_t *)buf = (buf_t){.magic = MAGIC('B', 'U', 'F', 0), .in_vbuf = in_vbuf, .pool = bb->pool, .off = bb->off, .size = bb->size};
+    if (in_vbuf) {
         mtl_vbuf_add(buf, bb->pool, bb->pool->mem + bb->off, bb->size);
+    } else if (bb->size && !__atomic_load_n(&bb->pool->has_buf, __ATOMIC_ACQUIRE)) {
+        // Ordinary pools never consult g_vbuf for MTL_LEN_UNKNOWN bounds; mark the pool once in g_vtouch so gmem_map stops skipping it without locking g_mu on every buffer init/finalize (issue #4217).
+        mtl_vtouch_add(bb->pool->mem, bb->pool->size);
+        __atomic_store_n(&((pool_t *)bb->pool)->has_buf, 1, __ATOMIC_RELEASE);
+    }
     pool_mark_addressed(bb->pool);
     OLOG("BufferInitialize %p pool=%p off=%#llx size=%#llx", (void *)buf, (const void *)bb->pool, (unsigned long long)bb->off, (unsigned long long)bb->size);
     return 1;
 }
 NVN(nvnBufferFinalize, void, NVNbuffer *buf) {
     buf_t *o = (buf_t *)buf;
-    if (o->magic == MAGIC('B', 'U', 'F', 0)) mtl_vbuf_del(buf);   // do not dereference o->pool: a game may finalize a buffer after its pool was freed
+    if (o->magic == MAGIC('B', 'U', 'F', 0) && o->in_vbuf) mtl_vbuf_del(buf);   // do not dereference o->pool: a game may finalize a buffer after its pool was freed
     o->magic = 0;
+    o->in_vbuf = 0;
 }
 NVN(nvnBufferSetDebugLabel, void, NVNbuffer *buf, const char *s) { (void)buf; (void)s; }
 NVN(nvnBufferGetAddress, NVNbufferAddress, const NVNbuffer *buf) { vpool_taken(BF(buf)->pool); return (NVNbufferAddress)(BF(buf)->pool->mem + BF(buf)->off); }
@@ -4291,7 +4305,7 @@ _Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
 // mapping) and the later mappings were refused (`[RED] MapVirtual: non-contiguous mapping`). A pool larger than the application pool is sparse from the start
 enum { VPT_LEAF = 512 };   // a page-table leaf covers 2 MB
 typedef struct { const uint8_t *phys; uint64_t gen; uint32_t live, shadow; uint64_t wst; } vpte;   // live: may still be under a live GPU buffer (vunmap_defer); shadow: per-run copy in reservation (vshadow_map); wst: last copy-change stamp
-struct vshadow { uint64_t voff, size; const uint8_t *src; const void *span; uint8_t *alias_base, *alias; uint64_t alias_len, stamp; uint8_t **snap; uint32_t np; uint8_t untracked; };   // misaligned physical mapping kept as a per-run copy; span: cached dirty-tracker range for src; alias: host RW vm_remap of physical pages (0 SIGSEGV writebacks); snap: lazy per-host-page snapshot allocated only on GPU-written pages
+struct vshadow { uint64_t voff, size; const uint8_t *src; const void *span; uint8_t *alias_base, *alias; uint64_t alias_len, stamp; uint8_t **snap; uint32_t np, snap_n; uint64_t snap_fence, snap_sub; uint8_t untracked; };   // misaligned physical mapping kept as a per-run copy; span: cached dirty-tracker range for src; alias: host RW vm_remap of physical pages (0 SIGSEGV writebacks); snap: lazy per-host-page snapshot allocated only while GPU-written, reclaimed once idle behind g_done
 struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top, page_top; int nrun, taken, alias_reg; struct vrun { uint64_t lo, hi; } *run; vpte **pt; struct vlog_ent *log; _Atomic uint64_t nlog; struct vshadow *sh; size_t nsh, csh; };   // top: highest registered run end; page_top includes mappings kept only in the guest page table
 struct vlog_ent { uint64_t off, len; };   // a mapping request: the pool's change log (nvn_sparse_log_read), kept once a placement sparse texture asks for it
 enum { VLOG_N = 4096 };
@@ -4392,6 +4406,9 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
 }
 static void vshadow_free(struct vshadow *e);
 static _Atomic uint64_t g_sh_bytes;
+static _Atomic uint64_t g_sh_snap_bytes;
+static _Atomic uint64_t g_sh_snap_gen = 1;
+static _Atomic uint64_t g_sh_cur_fence, g_sh_cur_sub;
 static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     struct vpool *v = o->vp; if (!v) return;
     for (int k = 0; k < v->nrun; k++) mtl_pool_del(v->base + v->run[k].lo);
@@ -4411,6 +4428,7 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     if (v->size > v->len && g_nvp_oversized > 0) g_nvp_oversized--;
     atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     for (size_t k = 0; k < v->nsh; k++) { atomic_fetch_sub(&g_sh_bytes, v->sh[k].size); vshadow_free(&v->sh[k]); }
+    if (v->nsh) atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
     free(v->pt); free(v->log); free(v->run); free(v->sh); free(v); o->vp = NULL;
 }
 static void vunmap_run(int all); static int g_nvun;   // the deferred unmaps (below)
@@ -4475,7 +4493,7 @@ static void vrun_set(struct vpool *v, uint64_t lo, uint64_t hi, int mapped) {
 static const vpte *vpt_get(const struct vpool *v, uint64_t o) { const vpte *l = v->pt[o >> 21]; return l ? &l[(o >> 12) & (VPT_LEAF - 1)] : NULL; }
 static const uint8_t *vpte_mem(const struct vpool *v, const vpte *e, uint64_t o) { return !e || !e->phys ? NULL : e->shadow ? v->base + (o & ~0xFFFull) : e->phys; }
 static void vshadow_written(struct vpool *v, uint64_t lo, uint64_t hi) {   // the shadow copy changed over [lo, hi): textures over it upload again (nvn_sparse_since)
-    nvn_dirty_touch(); uint64_t st = nvn_dirty_now();
+    nvn_dirty_touch(); nvn_dirty_note_sparse_write(); uint64_t st = nvn_dirty_now();
     for (uint64_t o = lo & ~0xFFFull; o < hi && o < v->size; o += 0x1000) { vpte *e = (vpte *)vpt_get(v, o); if (e && e->shadow) e->wst = st; }
 }
 // For the address notes (nvn_mtl.m dm_gfx_addr_note, DM_CTL "addr", the crash dump): the sparse pool an address is in, whether its page is mapped, and the mapped run holding it.
@@ -4574,9 +4592,17 @@ static uint32_t vshadow_npages(const uint8_t *src, uint64_t size) {
     return (uint32_t)((hi - lo) / pg);
 }
 static _Atomic uint32_t g_sh_untracked;
+static void vshadow_snap_drop(struct vshadow *e, uint64_t pg) {   // caller holds g_vp_mu
+    if (!e->snap) return;
+    uint64_t bytes = (uint64_t)e->np * sizeof *e->snap + (uint64_t)e->snap_n * pg;
+    for (uint32_t p = 0; p < e->np; p++) free(e->snap[p]);
+    free(e->snap); e->snap = NULL; e->snap_n = 0; e->snap_fence = 0; e->snap_sub = 0;
+    atomic_fetch_sub_explicit(&g_sh_snap_bytes, bytes, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
+}
 static void vshadow_free(struct vshadow *e) {
     if (e->untracked) { atomic_fetch_sub(&g_sh_untracked, 1); e->untracked = 0; }
-    if (e->snap) { for (uint32_t p = 0; p < e->np; p++) free(e->snap[p]); free(e->snap); e->snap = NULL; }
+    vshadow_snap_drop(e, (uint64_t)getpagesize());
     if (e->alias_base) { munmap(e->alias_base, e->alias_len); e->alias_base = NULL; e->alias_len = 0; }
 }
 static struct vshadow vshadow_slice(const struct vshadow *orig, uint64_t voff, uint64_t size) {
@@ -4584,7 +4610,7 @@ static struct vshadow vshadow_slice(const struct vshadow *orig, uint64_t voff, u
     const uint8_t *src = orig->src + (voff - orig->voff);
     uint8_t *abase = NULL; uint64_t alen = 0;
     uint8_t *alias = vshadow_phys_alias(src, size, &abase, &alen);
-    uint32_t np = vshadow_npages(src, size);
+    uint32_t np = vshadow_npages(src, size), snap_n = 0;
     uint8_t **snap = NULL;
     if (orig->snap) {
         uintptr_t obase = (uintptr_t)orig->src & ~(uintptr_t)(pg - 1), nbase = (uintptr_t)src & ~(uintptr_t)(pg - 1);
@@ -4594,11 +4620,13 @@ static struct vshadow vshadow_slice(const struct vshadow *orig, uint64_t voff, u
                 if (!snap && !(snap = calloc(np, sizeof *snap))) die("sparse pool shadow snapshot table allocation failed");
                 if (!(snap[p] = malloc(pg))) die("sparse pool shadow snapshot page allocation failed");
                 memcpy(snap[p], orig->snap[op], pg);
+                snap_n++;
             }
         }
+        if (snap) atomic_fetch_add_explicit(&g_sh_snap_bytes, (uint64_t)np * sizeof *snap + (uint64_t)snap_n * pg, memory_order_relaxed);
     }
     if (orig->untracked) atomic_fetch_add(&g_sh_untracked, 1);
-    return (struct vshadow){voff, size, src, orig->span, abase, alias, alen, orig->stamp, snap, np, orig->untracked};
+    return (struct vshadow){voff, size, src, orig->span, abase, alias, alen, orig->stamp, snap, np, snap_n, snap ? orig->snap_fence : 0, snap ? orig->snap_sub : 0, orig->untracked};
 }
 // Shadows are disjoint and sorted by virtual offset. Start at the first one
 // ending past lo so a small GPU write need not scan the whole pool.
@@ -4649,10 +4677,12 @@ static void vshadow_cut(struct vpool *v, uint64_t lo, uint64_t hi) {   // drop o
     if (keep_tail) v->sh[first + keep_head] = right;
     v->nsh = v->nsh - (end - first) + np;
     atomic_fetch_sub(&g_sh_bytes, removed - left.size - right.size);
+    atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
 }
 static void vshadow_drop_phys(const uint8_t *mem, uint64_t size) {   // physical pool Finalize: release any shadow entries still pointing into [mem, mem + size)
     if (!atomic_load_explicit(&g_sh_bytes, memory_order_relaxed) || !size) return;
     uintptr_t plo = (uintptr_t)mem, phi = plo + size;
+    int dropped = 0;
     pthread_mutex_lock(&g_vp_mu);
     for (int i = 0; i < g_nvp; i++) { struct vpool *v = g_vp[i];
         size_t kept = 0;
@@ -4660,10 +4690,11 @@ static void vshadow_drop_phys(const uint8_t *mem, uint64_t size) {   // physical
             if ((uintptr_t)e.src + e.size <= plo || (uintptr_t)e.src >= phi) { v->sh[kept++] = e; continue; }
             atomic_fetch_sub(&g_sh_bytes, e.size);
             for (uint64_t o = 0; o < e.size; o += 0x1000) { vpte *pt = (vpte *)vpt_get(v, e.voff + o); if (pt) pt->shadow = 0; }
-            vshadow_free(&e);
+            vshadow_free(&e); dropped = 1;
         }
         v->nsh = kept;
     }
+    if (dropped) atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
     pthread_mutex_unlock(&g_vp_mu);
 }
 static _Atomic uint64_t g_sh_sync, g_sh_wb;
@@ -4694,7 +4725,8 @@ static int vshadow_map(struct vpool *v, const map_req *r, const uint8_t *src) { 
     memcpy(to, src, r->size);
     uint8_t *abase = NULL; uint64_t alen = 0;
     uint8_t *alias = vshadow_phys_alias(src, r->size, &abase, &alen);
-    vshadow_add(v, (struct vshadow){(uint64_t)r->voff, r->size, src, span, abase, alias, alen, stamp, NULL, vshadow_npages(src, r->size), untracked});
+    vshadow_add(v, (struct vshadow){(uint64_t)r->voff, r->size, src, span, abase, alias, alen, stamp, NULL, vshadow_npages(src, r->size), 0, 0, 0, untracked});
+    atomic_fetch_add_explicit(&g_sh_snap_gen, 1, memory_order_release);
     for (uint64_t o = 0; o < r->size; o += 0x1000) { vpte *e = (vpte *)vpt_get(v, (uint64_t)r->voff + o); if (e) e->shadow = 1; }
     vshadow_written(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size);
     if (!reuse) vrun_set(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size, 1);
@@ -4706,15 +4738,40 @@ static int vshadow_map(struct vpool *v, const map_req *r, const uint8_t *src) { 
             (const void *)v->pool, (unsigned long long)r->voff, (unsigned long long)r->size, (const void *)src, (unsigned long long)(tot >> 20), v->nrun);
     return 1;
 }
+void nvn_shadow_sub_begin(uint64_t fence, uint64_t sub) {
+    atomic_store_explicit(&g_sh_cur_fence, fence, memory_order_relaxed);
+    atomic_store_explicit(&g_sh_cur_sub, sub, memory_order_relaxed);
+}
+void nvn_shadow_sub_end(void) { atomic_store_explicit(&g_sh_cur_fence, 0, memory_order_relaxed); }
+uint64_t nvn_shadow_gen(void) { return atomic_load_explicit(&g_sh_snap_gen, memory_order_acquire); }
+int nvn_shadow_active(void) { return atomic_load_explicit(&g_sh_bytes, memory_order_relaxed) != 0; }
+void nvn_shadow_stats(uint64_t *shadow_bytes, uint64_t *snap_bytes) {
+    if (shadow_bytes) *shadow_bytes = atomic_load_explicit(&g_sh_bytes, memory_order_relaxed);
+    if (snap_bytes) *snap_bytes = atomic_load_explicit(&g_sh_snap_bytes, memory_order_relaxed);
+}
 static void vshadow_arm_entry(const struct vpool *v, struct vshadow *e, uint64_t s0, uint64_t s1) {   // caller holds g_vp_mu: lazily snapshot GPU-written host pages from v->base
+    uint64_t f = atomic_load_explicit(&g_sh_cur_fence, memory_order_relaxed);
+    uint64_t sub = atomic_load_explicit(&g_sh_cur_sub, memory_order_relaxed);
+    if (f) {
+        if (f > e->snap_fence) e->snap_fence = f;
+        if (sub > e->snap_sub) e->snap_sub = sub;
+    } else {
+        e->snap_fence = UINT64_MAX;
+    }
+    if (e->snap_n == e->np) return;   // O(1): every host page of this shadow is already armed
     uint64_t pg = (uint64_t)getpagesize();
     uintptr_t sbase = (uintptr_t)e->src & ~(uintptr_t)(pg - 1);
     uint32_t p0 = (uint32_t)(((uintptr_t)e->src + (s0 - e->voff) - sbase) / pg);
     uint32_t p1 = (uint32_t)(((uintptr_t)e->src + (s1 - 1 - e->voff) - sbase) / pg);
-    if (!e->snap && !(e->snap = calloc(e->np, sizeof *e->snap))) die("sparse pool shadow snapshot table allocation failed");
+    if (!e->snap) {
+        if (!(e->snap = calloc(e->np, sizeof *e->snap))) die("sparse pool shadow snapshot table allocation failed");
+        atomic_fetch_add_explicit(&g_sh_snap_bytes, (uint64_t)e->np * sizeof *e->snap, memory_order_relaxed);
+    }
     for (uint32_t p = p0; p <= p1 && p < e->np; p++) {
         if (e->snap[p]) continue;
         if (!(e->snap[p] = malloc(pg))) die("sparse pool shadow snapshot page allocation failed");
+        e->snap_n++;
+        atomic_fetch_add_explicit(&g_sh_snap_bytes, pg, memory_order_relaxed);
         uintptr_t plo = sbase + (uintptr_t)p * pg, phi = plo + pg;
         memcpy(e->snap[p], e->alias_base ? e->alias_base + (size_t)p * pg : (const uint8_t *)plo, pg);
         uintptr_t ov0 = plo > (uintptr_t)e->src ? plo : (uintptr_t)e->src;
@@ -4739,6 +4796,55 @@ int nvn_shadow_arm(uint64_t a, uint64_t n) {
     }
     pthread_mutex_unlock(&g_vp_mu); return hit;
 }
+// Batched arming for sorted disjoint raw-global-memory intervals: acquires g_vp_mu once and walks vpools in tandem.
+// Only ranges with arm_flags[j] != 0 arm snapshots; cold ranges still report overlap (return 1) so completion inspects their GPU write log.
+int nvn_shadow_arm_gml(const uint64_t *los, const uint64_t *his, const uint8_t *arm_flags, int nr) {
+    if (!atomic_load_explicit(&g_sh_bytes, memory_order_relaxed) || nr <= 0) return 0;
+    int hit = 0, r = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nvp && r < nr; i++) {
+        struct vpool *v = g_vp[i];
+        if (!v->nsh) continue;
+        uint64_t b = (uint64_t)(uintptr_t)v->base, ve = b + v->len;
+        while (r < nr && his[r] <= b) r++;
+        for (int j = r; j < nr && los[j] < ve; j++) {
+            uint64_t lo = los[j] > b ? los[j] - b : 0;
+            uint64_t hi = his[j] < ve ? his[j] - b : v->len;
+            if (!arm_flags[j]) {
+                size_t k = vshadow_first(v, lo);
+                if (k < v->nsh && v->sh[k].voff < hi) hit = 1;
+            } else {
+                for (size_t k = vshadow_first(v, lo); k < v->nsh && v->sh[k].voff < hi; k++) {
+                    struct vshadow *e = &v->sh[k];
+                    uint64_t s0 = lo > e->voff ? lo : e->voff, s1 = hi < e->voff + e->size ? hi : e->voff + e->size;
+                    vshadow_arm_entry(v, e, s0, s1); hit = 1;
+                }
+            }
+            if (his[j] <= ve) r = j + 1;
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return hit;
+}
+// Reclaim per-page snapshots on shadow entries whose latest armed submission has completed (snap_fence <= done) and been idle for idle_subs submissions.
+// After completion, wb_locked has published all GPU writes into physical memory (e->alias == e->src), so future CPU syncs can copy directly and future GPU writes re-arm on demand.
+uint64_t nvn_shadow_trim(uint64_t done, uint64_t cur_sub, uint64_t idle_subs) {
+    if (!atomic_load_explicit(&g_sh_snap_bytes, memory_order_relaxed)) return 0;
+    uint64_t pg = (uint64_t)getpagesize(), before = atomic_load_explicit(&g_sh_snap_bytes, memory_order_relaxed);
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nvp; i++) {
+        struct vpool *v = g_vp[i];
+        for (size_t k = 0; k < v->nsh; k++) {
+            struct vshadow *e = &v->sh[k];
+            if (!e->snap || !e->snap_fence || e->snap_fence > done) continue;
+            if (idle_subs && (cur_sub < e->snap_sub || cur_sub - e->snap_sub < idle_subs)) continue;
+            vshadow_snap_drop(e, pg);
+        }
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    uint64_t after = atomic_load_explicit(&g_sh_snap_bytes, memory_order_relaxed);
+    return before > after ? before - after : 0;
+}
 static void wb_locked(uint64_t a, uint64_t n) {   // caller holds g_vp_mu
     uint64_t pg = (uint64_t)getpagesize(), end = n > UINT64_MAX - a ? UINT64_MAX : a + n;
     int touched = 0;
@@ -4749,18 +4855,19 @@ static void wb_locked(uint64_t a, uint64_t n) {   // caller holds g_vp_mu
         for (size_t k = vshadow_first(v, lo); k < v->nsh && v->sh[k].voff < hi; k++) {
             struct vshadow *e = &v->sh[k];
             uint64_t s0 = lo > e->voff ? lo : e->voff, s1 = hi < e->voff + e->size ? hi : e->voff + e->size;
-            vshadow_arm_entry(v, e, s0, s1);
             uintptr_t sbase = (uintptr_t)e->src & ~(uintptr_t)(pg - 1);
             for (uint64_t c = s0; c < s1; ) {
                 uint64_t off = c - e->voff; uintptr_t pa = (uintptr_t)e->src + off;
                 uint32_t p = (uint32_t)((pa - sbase) / pg);
                 uint64_t in_pg = (uint64_t)(pa - (sbase + (uintptr_t)p * pg));
                 uint64_t span = pg - in_pg < s1 - c ? pg - in_pg : s1 - c;
-                uint8_t *snap = e->snap[p] + in_pg;
+                uint8_t *snap = (e->snap && e->snap[p]) ? e->snap[p] + in_pg : NULL;
+                // An unarmed page (e.g. cold or newly learned raw-global-memory store) diffs against physical memory directly rather than arming post-write from v->base (which would drop the writeback).
+                const uint8_t *base = snap ? snap : e->alias + off;
                 const uint8_t *shadow = v->base + c;
                 // A shader can bind a whole buffer and write only a few pages.
                 // Compare once per page before checking its written chunks.
-                if (span > 64 - (in_pg & 63) && !memcmp(snap, shadow, span)) {
+                if (span > 64 - (in_pg & 63) && !memcmp(base, shadow, span)) {
                     c += span;
                     continue;
                 }
@@ -4768,9 +4875,9 @@ static void wb_locked(uint64_t a, uint64_t n) {   // caller holds g_vp_mu
                     uint64_t chunk = 64 - ((in_pg + pos) & 63);
                     if (chunk > span - pos) chunk = span - pos;
                     // Leave concurrent CPU writes in unchanged chunks intact.
-                    if (memcmp(snap + pos, shadow + pos, chunk)) {
+                    if (memcmp(base + pos, shadow + pos, chunk)) {
                         memcpy(e->alias + off + pos, shadow + pos, chunk);
-                        memcpy(snap + pos, shadow + pos, chunk);
+                        if (snap) memcpy(snap + pos, shadow + pos, chunk);
                         atomic_fetch_add(&g_sh_wb, chunk); touched = 1;
                     }
                     pos += chunk;
@@ -5726,7 +5833,11 @@ void nvn_buffer_write_ranges(uint64_t a, uint64_t n, nvn_buffer_range_fn note) {
 }
 static _Thread_local const void *t_rw_span;   // the dirty tracker's range of the last run (nvn_dirty_since_cached)
 static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp) { return nvn_dirty_since_cached(&t_rw_span, p, n, stamp); }
-static int run_protect(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect(p, n); return 0; }
+static int run_protect(const uint8_t *p, uint64_t n, uint64_t arg) {
+    nvn_dirty_protect_sparse(p, n);
+    if (arg && !nvn_dirty_tracked(p, n)) *(int *)(uintptr_t)arg = 1;
+    return 0;
+}
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp) { return vpt_walk(pool, a, n, gen, run_written, stamp); }
 // Diagnostic-only breakdown of why nvn_sparse_since returned dirty (DM_NVN_REUPLOADS=1): counts 4 KB guest pages mapped, remapped past gen, shadow-written, physically written, or untracked.
 int nvn_sparse_dirty_info(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp, uint32_t out[5]) {
@@ -5753,7 +5864,11 @@ int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n) {   // every pag
     for (uint64_t o = v ? (a - (uint64_t)(uintptr_t)v->base) & ~0xFFFull : 0, end = v ? a - (uint64_t)(uintptr_t)v->base + n : 0; ok && o < end; o += 0x1000) { const vpte *e = o < v->size ? vpt_get(v, o) : NULL; ok = e && e->phys; }
     pthread_mutex_unlock(&g_vp_mu); return ok;
 }
-void nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n) { vpt_walk(pool, a, n, ~0ull, run_protect, 0); }
+int nvn_sparse_protect(const void *pool, uint64_t a, uint64_t n) {
+    int untracked = 0;
+    vpt_walk(pool, a, n, ~0ull, run_protect, (uint64_t)(uintptr_t)&untracked);
+    return !untracked;
+}
 // The physical memory behind each 4 KB page of [a, a + n) of a sparse pool (a and n multiples of 4 KB): out[i] that of the page at a + i * 4 KB, NULL where nothing is mapped. 0 when a
 // is in no sparse pool, else 1. nvn_mtl.m makes it a table of GPU addresses, through which the GPU gathers such a texture for an upload and stores what it writes into one (sp_pages_gpu)
 int nvn_sparse_pages(const void *pool, uint64_t a, uint64_t n, const uint8_t **out) {

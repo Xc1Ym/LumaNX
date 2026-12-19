@@ -161,6 +161,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Core Keeper](010070201D1BA000/README.md) | `010070201D1BA000` | 1.3.0.5 | 20.5.21 | Unity 6000.0.59f2 IL2CPP, FMOD | NVN | [60 fps target](010070201D1BA000/README.md#frame-rate) |
 | [Cozy Land](0100777022394000/README.md) | `0100777022394000` | 1.0.0 (base) | 17.5.8 | Unity 2023.2.20f1 IL2CPP | NVN | — |
 | [Crash Team Racing Nitro-Fueled](0100F9F00C696000/README.md) | `0100F9F00C696000` | 1.0.15 (Mac tested) | 8.2.0 | Beenox's Alchemy engine, Havok, FMOD, Bink | NVN | [60 fps target](0100F9F00C696000/README.md#frame-rate) |
+| [Cricket 24](010026501B4C6000/README.md) | `010026501B4C6000` | 1.2.0 (Mac tested) | 16.2.3 | Big Ant Studios' engine, Wwise | NVN | [60 fps target](010026501B4C6000/README.md#frame-rate) |
 | [CrossCode](01003D90058FC000/README.md) | `01003D90058FC000` | 1.0.19 (Mac opening verified) | 16.2.4 | Haxe / Kha / Kinc (`CrossCrossCode`) | NVN | — |
 | [Crypt of the NecroDancer](0100CEA007D08000/README.md) | `0100CEA007D08000` | 4.2.1-b5668 (Mac opening verified) | 21.4.0 | Brace Yourself Games / Vortex Buffer, bgfx, NintendoSDK_movie | Vulkan | — |
 | [Crysis 2 Remastered](0100582010AE0000/README.md) | `0100582010AE0000` | 1.3.0 (Mac opening verified) | 10.8.0 | Saber's CryEngine port | NVN | <!-- frame-rate-note --> [60 fps patch](0100582010AE0000/README.md#frame-rate) |
@@ -306,6 +307,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Jack Jeanne](010036D01937E000/README.md) | `010036D01937E000` | 1.0.2 (Mac opening verified) | 14.3.0 | Unity 2020.3.36f1 IL2CPP, FMOD | NVN | — |
 | [JoJo's Bizarre Adventure: All-Star Battle R](010017A0128C4000/README.md) | `010017A0128C4000` | 2.3.3 (Mac tested) | 13.3.2 | CyberConnect2, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps patch](010017A0128C4000/README.md#frame-rate) |
 | [JUMP FORCE Deluxe Edition](0100183010F12000/README.md) | `0100183010F12000` | 1.08 (Mac opening verified) | 9.3.1 | Unreal Engine 4.22.3, CRIWARE | NVN | [60 fps target](0100183010F12000/README.md#frame-rate) |
+| [Katana ZERO](010029600D56A000/README.md) | `010029600D56A000` | 1.0.5 (Mac opening verified) | 5.4.0 | GameMaker, NintendoSDK_movie | OpenGL ES | — |
 | [Ken Follett's The Pillars of the Earth](010000C013C42000/README.md) | `010000C013C42000` | 1.2.13170 (Mac tutorial opening verified) | 14.3.0 | Visionaire | NVN | — |
 | [Killer Queen Black](0100F2900B3E2000/README.md) | `0100F2900B3E2000` | 1.67 (Mac tutorial verified) | 10.4.1 | Unity 2019.4.17f1 IL2CPP, FMOD | NVN | — |
 | [King of Tokyo](0100204021538000/README.md) | `0100204021538000` | 1.1.5 | 20.5.19 | Unity 6000.0.60f1 IL2CPP, FMOD | NVN | — |
@@ -460,6 +462,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Pikmin 3 Deluxe](0100F4C009322000/README.md) | `0100F4C009322000` | 1.2.0 | 8.2.0 | Nintendo EPD / Eighting (sead, NintendoWare, ARM32) | NVN | — |
 | [Pikmin 4](0100B7C00933A000/README.md) | `0100B7C00933A000` | 1.1.1 | 10.4.8 | Unreal Engine 4.26.2 | NVN | 60 fps target, [120 fps option](0100B7C00933A000/README.md#frame-rate) |
 | [Pikmin 4 – Nintendo Switch 2 Edition](0400B7C00933A000/README.md) | `0400B7C00933A000` | 2.0.0 (Switch 2) | 21.4.1 (Ounce) | Unreal Engine 4.26 | NVN2 | 60 fps target, [120 fps option](0400B7C00933A000/README.md#frame-rate) |
+| [Pinball FX](0100DA70186D4000/README.md) | `0100DA70186D4000` | 1.7.0.0 (Mac verified) | 14.3.0 | Unreal Engine 4.27.2, PhysX 3.4.0 | NVN | — |
 | [Plants vs. Zombies: Battle for Neighborville](0100C56010FD8000/README.md) | `0100C56010FD8000` | 1.0.4 | 10.4.0 | Frostbite 2018.2 | NVN | [60 fps target](0100C56010FD8000/README.md#frame-rate) |
 | [Plants vs. Zombies: Replanted](01008C50239BE000/README.md) | `01008C50239BE000` | 1.5.1 | 20.5.17 | Unity 6000.0.52f1 IL2CPP, FMOD | NVN | — |
 | [Pokémon Brilliant Diamond](0100000011D90000/README.md) | `0100000011D90000` | 1.3.0 | 11.4.3 | Unity 2019.4.27f1 IL2CPP | NVN | [60 fps target](0100000011D90000/README.md#frame-rate) |
@@ -595,6 +598,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](040015100B514001/README.md) | `040015100B514001` | 1.2.1 (Switch 2) | 21.4.1 (Ounce) | Nintendo EPD (sead / agl) | NVN2 | — |
 | [Super Mario Galaxy](010099C022B96000/README.md) | `010099C022B96000` | 1.3.1 | 18.3.5 | NERD's Hagi Wii layer (recompiled PowerPC) | Vulkan | — |
 | [Super Mario Galaxy 2](0100FD8022DAA000/README.md) | `0100FD8022DAA000` | 1.4.0 | 18.3.5 | NERD's Hagi Wii layer (recompiled PowerPC) | Vulkan | — |
+| [Super Mario Galaxy 2 – Nintendo Switch 2 Edition](0400FD8022DAA000/README.md) | `0400FD8022DAA000` | 1.4.0 (Switch 2, Mac opening stage tested) | 20.5.16 (Ounce) | NERD's Hagi Wii layer (recompiled PowerPC) | Vulkan | — |
 | [Super Mario Maker 2](01009B90006DC000/README.md) | `01009B90006DC000` | 3.0.3 (Mac opening verified) | 7.3.2 | Nintendo EPD (sead / agl / gsys, NintendoWare) | NVN | — |
 | [Super Mario Odyssey](0100000000010000/README.md) | `0100000000010000` | 1.4.1 | 7.3.2 | Nintendo EPD (sead / agl, NintendoWare) | NVN | — |
 | [Super Mario Odyssey](0400000000010000/README.md) | `0400000000010000` | 1.4.1 (Switch 2) | 20.5.4 (Ounce) | Nintendo EPD (sead / agl, NintendoWare) | NVN2 | — |

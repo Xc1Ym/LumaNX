@@ -43,11 +43,11 @@ static _Atomic uint32_t g_hold_type;
 typedef struct { int64_t sampling; uint64_t buttons; int32_t lx, ly, rx, ry; uint32_t attributes, _pad; } NpadState;
 _Static_assert(sizeof(NpadState) == 0x28, "NpadState");
 
-// Front-end publishing: the keyboard / touch path (dm_input_set), the scripted path (script_set: DM_KEYS and DM_CTL) and player 1's physical controller path (dm_pad_set) are ORed;
-// each further player has a controller path of its own (dm_pad_set_player). Press edges are latched until the game's next read so short presses are not lost. Scripted presses have
-// their own path because a connected controller publishes its whole state on every change (a DualShock 4's sticks change all the time), which overwrote them on the shared one;
-// the separate paths also keep scripted input out of DM_REC, which records the physical ones (rec_read)
-static _Atomic uint64_t g_btn, g_axes, g_latch, g_sc_btn, g_sc_axes, g_sc_latch, g_pad_btn[DM_PLAYERS], g_pad_axes[DM_PLAYERS], g_pad_latch[DM_PLAYERS];
+// Front-end publishing: the keyboard / touch path (dm_input_set), player 1's physical controller path (dm_pad_set) and each player's scripted path (script_set_player: DM_KEYS and DM_CTL)
+// are separate; players 2..8 each have a physical controller path (dm_pad_set_player) and scripted path of their own. Press edges are latched until the game's next read so short presses are
+// not lost. Scripted presses have their own path because a connected controller publishes its whole state on every change (a DualShock 4's sticks change all the time), which overwrote them
+// on the shared one; the separate paths also keep scripted input out of DM_REC, which records the physical ones (rec_read)
+static _Atomic uint64_t g_btn, g_axes, g_latch, g_sc_btn[DM_PLAYERS], g_sc_axes[DM_PLAYERS], g_sc_latch[DM_PLAYERS], g_pad_btn[DM_PLAYERS], g_pad_axes[DM_PLAYERS], g_pad_latch[DM_PLAYERS];
 static _Atomic uint64_t g_peek_latch;   // presses since the last dm_input_peek (the applet's reader)
 static _Atomic int g_hold;              // an applet holds the input (dm_input_hold)
 static _Atomic int g_stick_motion_on;
@@ -62,7 +62,7 @@ static const uint64_t SHAKE_CYCLE_NS = (uint64_t)(1e9 / SHAKE_HZ);
 static _Atomic uint64_t g_shake_t0, g_shake_end;   // the current shake's start and end; end = UINT64_MAX while held
 static _Atomic int g_shake_on;
 static void shake_note(void) {
-    int on = ((atomic_load(&g_btn) | atomic_load(&g_sc_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE) != 0;
+    int on = ((atomic_load(&g_btn) | atomic_load(&g_sc_btn[0]) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE) != 0;
     if (atomic_exchange(&g_shake_on, on) == on) return;
     uint64_t t = guest_ns();
     if (on) { if (t >= atomic_load(&g_shake_end)) atomic_store(&g_shake_t0, t); atomic_store(&g_shake_end, UINT64_MAX); }
@@ -81,83 +81,107 @@ static int32_t pick(int32_t a, int32_t b);
 static int32_t ax(uint64_t v, int i);
 void dm_input_hold(int on) {
     if (atomic_exchange(&g_hold, on) == on) return;
-    atomic_store(&g_latch, 0); atomic_store(&g_sc_latch, 0); for (int p = 0; p < DM_PLAYERS; p++) atomic_store(&g_pad_latch[p], 0);   // a press made for the applet is not the game's
+    atomic_store(&g_latch, 0); for (int p = 0; p < DM_PLAYERS; p++) { atomic_store(&g_sc_latch[p], 0); atomic_store(&g_pad_latch[p], 0); }   // a press made for the applet is not the game's
 }
 void dm_input_peek(uint64_t *buttons, int32_t axes[4]) {
-    uint64_t b = atomic_load(&g_btn) | atomic_load(&g_sc_btn) | atomic_exchange(&g_peek_latch, 0), k = atomic_load(&g_axes), c = atomic_load(&g_sc_axes);
-    for (int i = 0; i < 4; i++) axes[i] = pick(ax(k, i), ax(c, i));
-    for (int p = 0; p < DM_PLAYERS; p++) { b |= atomic_load(&g_pad_btn[p]); uint64_t v = atomic_load(&g_pad_axes[p]); for (int i = 0; i < 4; i++) axes[i] = pick(axes[i], ax(v, i)); }
+    uint64_t b = atomic_load(&g_btn) | atomic_exchange(&g_peek_latch, 0), k = atomic_load(&g_axes);
+    for (int i = 0; i < 4; i++) axes[i] = ax(k, i);
+    for (int p = 0; p < DM_PLAYERS; p++) {
+        b |= atomic_load(&g_sc_btn[p]) | atomic_load(&g_pad_btn[p]);
+        uint64_t c = atomic_load(&g_sc_axes[p]), v = atomic_load(&g_pad_axes[p]);
+        for (int i = 0; i < 4; i++) axes[i] = pick(axes[i], pick(ax(c, i), ax(v, i)));
+    }
     *buttons = b & 0xffffull;
 }
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { dm_pad_set_player(0, buttons, lx, ly, rx, ry); }
-static void script_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
-    uint64_t old = atomic_exchange(&g_sc_btn, buttons); atomic_fetch_or(&g_sc_latch, buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_sc_axes, pack(lx, ly, rx, ry));
-    shake_note();
+static void script_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    if (p < 0 || p >= DM_PLAYERS) return;
+    uint64_t old = atomic_exchange(&g_sc_btn[p], buttons); atomic_fetch_or(&g_sc_latch[p], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_sc_axes[p], pack(lx, ly, rx, ry));
+    if (!p) shake_note();
 }
+static void script_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { script_set_player(0, buttons, lx, ly, rx, ry); }
 uint64_t dm_input_samples(void) { return (uint64_t)atomic_load(&g_sampling); }
-// DM_KEYS scripted input (for tests): "seconds:key[+key][~hold seconds][*count/interval seconds],...", e.g. "8:A,12:A,15:Down~0.5,16:A+B,40:A*80/2" (A every 2 s from 40 s on, 80 times). Key names A B X Y LS RS L R ZL ZR (plus the sticks LLeft LUp LRight LDown and RLeft RUp RRight RDown) Plus Minus Left Up Right Down, left stick LLeft LUp LRight LDown,
+// DM_KEYS scripted input (for tests): "[p<1..8>:]seconds:key[+key][~hold seconds][*count/interval seconds],...", e.g. "8:A,12:A,15:Down~0.5,16:A+B,p2:16:A,40:A*80/2" (A every 2 s from 40 s on, 80 times). Key names A B X Y LS RS L R ZL ZR (plus the sticks LLeft LUp LRight LDown and RLeft RUp RRight RDown) Plus Minus Left Up Right Down, left stick LLeft LUp LRight LDown,
 //   L<x>/<y> and R<x>/<y> = a stick tilted part way (each -1 to 1, y up: a cursor that a full tilt sweeps past its target), T<x>x<y> = a touch at normalized picture coordinates (origin top left) for the hold time, and Shake = the controller shaken for the hold time (at least one whole shake);
-//   held 0.15 s by default, at most KEY_STEPS steps (counted after repeats are expanded). Goes through player 1's scripted path (script_set), ORed with keyboard / touch and player 1's controller, none overrides another. Times are counted from host start.
+//   held 0.15 s by default, at most KEY_STEPS steps (counted after repeats are expanded). Goes through each player's scripted path (script_set_player), ORed with that player's physical sources, none overrides another. An optional "p<1..8>:" (or "P<1..8>:") prefix targets that player (default player 1) and marks players > 1 connected (dm_pad_script_player). Times are counted from host start.
 //   An f before the time means a presented frame number ("f7600:A", and the repeat interval counts frames too): when the machine is busy seconds drift from the game's progress, frame numbers do not (used for the Zelda BotW opening route)
 //   An f before the hold counts presented frames too ("f7600:A~f12"): held until 12 frames after the step's frame, and a step that begins by then follows without a release in between (the buttons
 //   go straight to its state, a held touch moves instead of lifting): DM_REC writes a run as such steps, one state after the other, and a list of only such steps is applied at the
-//   game's reads (keys_sync) instead of by keys_main. Whitespace and newlines separate steps as commas do
-typedef struct { double at, hold; uint64_t btn; int32_t lx, ly, rx, ry; int frame, fhold, tap; float tx, ty; } key_step;   // tap: a touch at (tx, ty), normalized; fhold: hold in frames
+//   game's reads (keys_sync) instead of by keys_player_main. Whitespace and newlines separate steps as commas do
+typedef struct { double at, hold; uint64_t btn; int32_t lx, ly, rx, ry; int frame, fhold, tap, player; float tx, ty; } key_step;   // tap: a touch at (tx, ty), normalized; fhold: hold in frames
 #define KEY_STEPS (1 << 20)
 static key_step *g_steps; static int g_nsteps, g_cap_steps;
+static uint32_t g_keys_players;   // bit p: g_steps contains at least one step for player p + 1
+static struct timespec g_keys_t0;   // shared start clock for timed multi-player threads (hid_keys_init)
 static int step_add(const key_step *st) {
     if (g_nsteps >= KEY_STEPS) return 0;
     if (g_nsteps == g_cap_steps) { int cap = g_cap_steps ? g_cap_steps * 2 : 64; key_step *n = realloc(g_steps, (size_t)cap * sizeof *n); if (!n) return 0; g_steps = n; g_cap_steps = cap; }
     g_steps[g_nsteps++] = *st; return 1;
 }
-static void *keys_main(void *arg) {
-    // touching: the previous step handed its finger over to this one; released: the frame the previous step released in (a frame step presses in a later frame, so the game reads the
-    // release between two presses even when the replay runs late and the next step is already due: two taps of A stay two presses, not one long one)
-    (void)arg; struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0); int touching = 0; int64_t released = -1;
+static void *keys_player_main(void *arg) {
+    // touching: the previous step handed its finger over to this one (player 1 only); released: the frame this player's previous step released in (a frame step presses in a later
+    // frame, so the game reads the release between two presses even when the replay runs late and the next step is already due: two taps of A stay two presses, not one long one)
+    int pl = (int)(intptr_t)arg;
+    struct timespec t0 = g_keys_t0; if (!t0.tv_sec && !t0.tv_nsec) clock_gettime(CLOCK_MONOTONIC, &t0);
+    int touching = 0; int64_t released = -1;
     for (int i = 0; i < g_nsteps; i++) {
-        const key_step *s = &g_steps[i];
+        const key_step *s = &g_steps[i]; if (s->player != pl) continue;
         for (;;) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); double el = (t.tv_sec - t0.tv_sec) + (t.tv_nsec - t0.tv_nsec) / 1e9;
                    if (s->frame ? (double)dm_guest_frame() >= s->at && (int64_t)dm_guest_frame() > released : el >= s->at) break; usleep(5000); }
-        LOG("DM_KEYS: %s%.2f press %#llx (hold %.2f %s)", s->frame ? "frame " : "", s->at, (unsigned long long)s->btn, s->hold, s->fhold ? "frames" : "s");
-        if (s->tap) { dm_touch t = {0, s->tx, s->ty}; dm_touch_script(&t, 1); } else if (touching) dm_touch_script(NULL, 0);
-        script_set(s->btn, s->lx, s->ly, s->rx, s->ry);
+        if (pl) LOG("DM_KEYS: p%d %s%.2f press %#llx (hold %.2f %s)", pl + 1, s->frame ? "frame " : "", s->at, (unsigned long long)s->btn, s->hold, s->fhold ? "frames" : "s");
+        else    LOG("DM_KEYS: %s%.2f press %#llx (hold %.2f %s)", s->frame ? "frame " : "", s->at, (unsigned long long)s->btn, s->hold, s->fhold ? "frames" : "s");
+        if (!pl) { if (s->tap) { dm_touch t = {0, s->tx, s->ty}; dm_touch_script(&t, 1); } else if (touching) dm_touch_script(NULL, 0); }
+        script_set_player(pl, s->btn, s->lx, s->ly, s->rx, s->ry);
         uint64_t end = 0;
         if (s->fhold) { end = (s->frame ? (uint64_t)s->at : dm_guest_frame()) + (uint64_t)s->hold; while (dm_guest_frame() < end) usleep(5000); }
         else usleep((useconds_t)(s->hold * 1e6));
-        // Hand over without a release only to a step that begins where this hold ends (DM_REC's consecutive states), not to one that is merely due by now: a gap in the list is a release
-        int next = s->fhold && i + 1 < g_nsteps && g_steps[i + 1].frame && g_steps[i + 1].at <= (double)end;
-        touching = next && s->tap;
-        if (!next) { script_set(0, 0, 0, 0, 0); if (s->tap) dm_touch_script(NULL, 0); released = (int64_t)dm_guest_frame(); }
+        // Hand over without a release only to this player's next step when it begins where this hold ends (DM_REC's consecutive states), not to one that is merely due by now
+        int j = i + 1; while (j < g_nsteps && g_steps[j].player != pl) j++;
+        int next = s->fhold && j < g_nsteps && g_steps[j].frame && g_steps[j].at <= (double)end;
+        touching = !pl && next && s->tap;
+        if (!next) { script_set_player(pl, 0, 0, 0, 0, 0); if (!pl && s->tap) dm_touch_script(NULL, 0); released = (int64_t)dm_guest_frame(); }
     }
     return NULL;
 }
-// A list of frame steps that are all held in frames (what DM_REC writes) is not played by keys_main, whose thread presses within 5 ms after a present, before or after the game's read
-// of that frame: player 1's reads (fill, the touch screen, gestures) call keys_sync first, which applies on the reading thread every step due in the frame the read is in. Every read
-// in frame N then sees the state stamped on frame N, as DM_REC stamps a state with the frame of the reads that saw it (rec_read). A list with a step in seconds goes through keys_main
+static void *keys_main(void *arg) { (void)arg; return keys_player_main((void *)0); }
+// A list of frame steps that are all held in frames (what DM_REC writes) is not played by keys_player_main, whose threads press within 5 ms after a present, before or after the game's
+// read of that frame: controller reads (fill, the touch screen, gestures) call keys_sync first, which applies on the reading thread every step due in the frame the read is in, with an
+// independent cursor per player so overlapping holds never block one another. Every read in frame N then sees the state stamped on frame N, as DM_REC stamps a state with the frame of
+// the reads that saw it (rec_read). A list with a step in seconds goes through keys_player_main (one thread per active player)
 static _Atomic int g_sync_on; static pthread_mutex_t g_sync_mu = PTHREAD_MUTEX_INITIALIZER;
-static int g_sync_next, g_sync_held;   // the next step to press; whether g_steps[g_sync_next - 1] is held
+static int g_sync_next[DM_PLAYERS], g_sync_held[DM_PLAYERS];   // per player: next step index to scan; held step index + 1 (0 if none)
+static void keys_sync_reset(void) { memset(g_sync_next, 0, sizeof g_sync_next); memset(g_sync_held, 0, sizeof g_sync_held); }
 static int keys_framed(void) { for (int i = 0; i < g_nsteps; i++) if (!g_steps[i].frame || !g_steps[i].fhold) return 0; return g_nsteps > 0; }
+static int keys_sync_player(int p, uint64_t f) {
+    for (;;) {
+        if (g_sync_held[p]) {
+            const key_step *s = &g_steps[g_sync_held[p] - 1]; uint64_t end = (uint64_t)s->at + (uint64_t)s->hold;
+            if (end > f) return 1;
+            while (g_sync_next[p] < g_nsteps && g_steps[g_sync_next[p]].player != p) g_sync_next[p]++;
+            if (g_sync_next[p] < g_nsteps && g_steps[g_sync_next[p]].at <= (double)end) {   // the next step begins where this hold ends: no release (buttons go to its state, a finger moves)
+                int idx = g_sync_next[p]++; const key_step *n = &g_steps[idx];
+                if (!p) { if (n->tap) { dm_touch t = {0, n->tx, n->ty}; dm_touch_script(&t, 1); } else if (s->tap) dm_touch_script(NULL, 0); }
+                script_set_player(p, n->btn, n->lx, n->ly, n->rx, n->ry); g_sync_held[p] = idx + 1; continue;
+            }
+            script_set_player(p, 0, 0, 0, 0, 0); if (!p && s->tap) dm_touch_script(NULL, 0);   // let go (a hold of 0 frames is pressed and let go before one read: the press latch hands it to that read)
+            g_sync_held[p] = 0; continue;
+        }
+        while (g_sync_next[p] < g_nsteps && g_steps[g_sync_next[p]].player != p) g_sync_next[p]++;
+        if (g_sync_next[p] >= g_nsteps) return 0;
+        const key_step *s = &g_steps[g_sync_next[p]];
+        if (s->at > (double)f) return 1;
+        int idx = g_sync_next[p]++;
+        if (!p && s->tap) { dm_touch t = {0, s->tx, s->ty}; dm_touch_script(&t, 1); }
+        script_set_player(p, s->btn, s->lx, s->ly, s->rx, s->ry); g_sync_held[p] = idx + 1;
+    }
+}
 static void keys_sync(void) {
     if (!atomic_load_explicit(&g_sync_on, memory_order_acquire)) return;
     pthread_mutex_lock(&g_sync_mu);
-    uint64_t f = dm_guest_frame();
-    for (;;) {
-        if (g_sync_held) {
-            const key_step *s = &g_steps[g_sync_next - 1]; uint64_t end = (uint64_t)s->at + (uint64_t)s->hold;
-            if (end > f) break;
-            if (g_sync_next < g_nsteps && g_steps[g_sync_next].at <= (double)end) {   // the next step begins where this hold ends: no release (buttons go to its state, a finger moves)
-                const key_step *n = &g_steps[g_sync_next++];
-                if (n->tap) { dm_touch t = {0, n->tx, n->ty}; dm_touch_script(&t, 1); } else if (s->tap) dm_touch_script(NULL, 0);
-                script_set(n->btn, n->lx, n->ly, n->rx, n->ry); continue;
-            }
-            script_set(0, 0, 0, 0, 0); if (s->tap) dm_touch_script(NULL, 0);   // let go (a hold of 0 frames is pressed and let go before one read: the press latch hands it to that read)
-            g_sync_held = 0; continue;
-        }
-        if (g_sync_next >= g_nsteps) { atomic_store(&g_sync_on, 0); LOG("DM_KEYS: the %d frame steps were played, the last let go at frame %llu", g_nsteps, (unsigned long long)f); break; }
-        const key_step *s = &g_steps[g_sync_next];
-        if (s->at > (double)f) break;
-        if (s->tap) { dm_touch t = {0, s->tx, s->ty}; dm_touch_script(&t, 1); }
-        script_set(s->btn, s->lx, s->ly, s->rx, s->ry); g_sync_next++; g_sync_held = 1;
+    if (atomic_load_explicit(&g_sync_on, memory_order_relaxed)) {
+        uint64_t f = dm_guest_frame(); int active = 0;
+        for (int p = 0; p < DM_PLAYERS; p++) if (g_keys_players >> p & 1) active |= keys_sync_player(p, f);
+        if (!active) { atomic_store(&g_sync_on, 0); LOG("DM_KEYS: the %d frame steps were played, the last let go at frame %llu", g_nsteps, (unsigned long long)f); }
     }
     pthread_mutex_unlock(&g_sync_mu);
 }
@@ -191,16 +215,26 @@ static void parse_keys(char *spec, key_step *st) {
 static int step_cmp(const void *a, const void *b) { double x = ((const key_step *)a)->at, y = ((const key_step *)b)->at; return (x > y) - (x < y); }
 // A DM_KEYS list into g_steps, in time order
 static void keys_parse(const char *spec) {
+    if (!g_nsteps) g_keys_players = 0;
     char *buf = strdup(spec), *save = NULL; if (!buf) return;
     int full = 0;
     for (char *tok = strtok_r(buf, ", \t\r\n", &save); tok && !full; tok = strtok_r(NULL, ", \t\r\n", &save)) {
+        int pl = 0;
+        if ((tok[0] == 'p' || tok[0] == 'P') && tok[1] >= '0' && tok[1] <= '9' && tok[2] == ':') {
+            if (tok[1] < '1' || tok[1] > '0' + DM_PLAYERS) { LOG("[RED] DM_KEYS player out of range (1..%d): %s", DM_PLAYERS, tok); continue; }
+            pl = tok[1] - '1'; tok += 3;
+        }
         char *c = strchr(tok, ':'); if (!c) { LOG("[RED] DM_KEYS step lacks 'seconds:': %s", tok); continue; }
-        *c = 0; int fr = (tok[0] == 'f' || tok[0] == 'F'); key_step st = {atof(tok + fr), 0.15, 0}; st.frame = fr;
+        *c = 0; int fr = (tok[0] == 'f' || tok[0] == 'F'); key_step st = {atof(tok + fr), 0.15, 0}; st.frame = fr; st.player = pl;
         int rep = 1; double every = 0;
         char *r = strchr(c + 1, '*'); if (r) { *r = 0; rep = atoi(r + 1); char *sl = strchr(r + 1, '/'); every = sl ? atof(sl + 1) : 1; if (rep < 1) rep = 1; }
         char *h = strchr(c + 1, '~'); if (h) { *h = 0; st.fhold = h[1] == 'f' || h[1] == 'F'; st.hold = atof(h + 1 + st.fhold); }
         parse_keys(c + 1, &st);
-        for (int i = 0; i < rep && !full; i++) { key_step one = st; one.at = st.at + i * every; if (!step_add(&one)) { LOG("[RED] DM_KEYS: more than %d steps, the rest is dropped", KEY_STEPS); full = 1; } }
+        for (int i = 0; i < rep && !full; i++) {
+            key_step one = st; one.at = st.at + i * every;
+            if (!step_add(&one)) { LOG("[RED] DM_KEYS: more than %d steps, the rest is dropped", KEY_STEPS); full = 1; }
+            else g_keys_players |= 1u << pl;
+        }
     }
     free(buf);
     // Steps run in time order, so repeated groups interleave ("290:A*200/3,291:Left*200/3,291.5:A*200/3" = A, Left, A every 3 s): they used to run in list order, one group after the
@@ -208,6 +242,10 @@ static void keys_parse(const char *spec) {
     // that mixes them keeps its listed order
     int mixed = 0; for (int i = 1; i < g_nsteps; i++) mixed |= g_steps[i].frame != g_steps[0].frame;
     if (!mixed && g_nsteps > 1) mergesort(g_steps, (size_t)g_nsteps, sizeof *g_steps, step_cmp);   // stable (BSD libc), and not quadratic for long interleaved repeats
+}
+static void keys_connect_players(void) {
+    void dm_pad_script_player(int p);
+    for (int p = 1; p < DM_PLAYERS; p++) if (g_keys_players >> p & 1) dm_pad_script_player(p);
 }
 // DM_KEYS=@<file>: the steps are read from the file (a DM_REC recording as it is). An environment value is capped by ARG_MAX (1 MiB for arguments and environment together on macOS,
 // about 26,000 recorded steps of stick play, 40 bytes each), and iOS's env.txt takes one line per switch; a relative path is from the working directory (Documents on iOS)
@@ -230,8 +268,14 @@ void hid_keys_init(void) {
         char *text = keys_file(e + 1); if (!text) { LOG("[RED] DM_KEYS: cannot read %s", e + 1); return; }
         keys_parse(text); free(text);
     } else keys_parse(e);
-    if (keys_framed()) { atomic_store(&g_sync_on, 1); LOG("DM_KEYS: %d steps, all in frames: applied at the game's input reads of their frames", g_nsteps); return; }
-    pthread_t th; if (g_nsteps && !pthread_create(&th, NULL, keys_main, NULL)) { pthread_detach(th); LOG("DM_KEYS: %d steps", g_nsteps); }
+    keys_connect_players();
+    if (keys_framed()) { keys_sync_reset(); atomic_store(&g_sync_on, 1); LOG("DM_KEYS: %d steps, all in frames: applied at the game's input reads of their frames", g_nsteps); return; }
+    clock_gettime(CLOCK_MONOTONIC, &g_keys_t0);
+    int started = 0;
+    for (int p = 0; p < DM_PLAYERS; p++) if (g_keys_players >> p & 1) {
+        pthread_t th; if (!pthread_create(&th, NULL, keys_player_main, (void *)(intptr_t)p)) { pthread_detach(th); started++; }
+    }
+    if (started) LOG("DM_KEYS: %d steps", g_nsteps);
 }
 
 // DM_CTL=<file> (for driving a game step by step from a shell on the Mac, or on an iPhone by pushing a longer copy over the file in Documents: it is opened again at
@@ -299,7 +343,7 @@ static void *ctl_main(void *arg) {
                     void dm_pad_script_player(int p); int p = line[1] - '1'; dm_pad_script_player(p);
                     parse_keys(line + 3, &st);
                     LOG("DM_CTL: player %d press %#llx (hold %.2f s)", p + 1, (unsigned long long)st.btn, st.hold);
-                    dm_pad_set_player(p, st.btn, st.lx, st.ly, st.rx, st.ry); usleep((useconds_t)(st.hold * 1e6)); dm_pad_set_player(p, 0, 0, 0, 0, 0);
+                    script_set_player(p, st.btn, st.lx, st.ly, st.rx, st.ry); usleep((useconds_t)(st.hold * 1e6)); script_set_player(p, 0, 0, 0, 0, 0);
                     continue;
                 }
                 parse_keys(line, &st);
@@ -321,8 +365,19 @@ static void ctl_start(void) {
 
 static uint32_t connected_id(void) { return dm_opmode() == 0 ? NPAD_HANDHELD : NPAD_NO1; }
 uint32_t hle_hid_connected_npad(void) { return connected_id(); }   // nfp's NFC device sits on player 1's controller (hle_sdk16.c)
-// Player n is on No n in handheld mode too, where No1 stays empty: games take Handheld and No1 both for player 1, so a second controller on No1 would act as player 1 again
-uint32_t dm_player_npad(int p) { return p <= 0 ? connected_id() : (uint32_t)p; }
+// The logical seat (player index 0..7, or a split pair's second half) sitting on each docked npad No1..No8 (one nibble per npad id): player n on No n until the game swaps two
+// (SwapNpadAssignment). Everything else in this file is keyed by logical seat / player, so buttons, sensors, motors, Joy-Con assignment mode and player lights move with the controller.
+// Handheld mode has no swap (its player 1 is on Handheld, No1 stays empty)
+#define SEATS_HOME 0x76543210u
+_Static_assert(DM_PLAYERS == 8, "g_seats stores 8 3-bit player indices in nibbles");
+static _Atomic uint32_t g_seats = SEATS_HOME;
+static int seat_player(uint32_t id) { return (int)(atomic_load(&g_seats) >> (4 * id) & 7u); }   // id < DM_PLAYERS
+static uint32_t player_seat(int p) {
+    uint32_t s = atomic_load(&g_seats);
+    for (uint32_t id = 0; id < DM_PLAYERS; id++) if ((int)(s >> (4 * id) & 7u) == p) return id;
+    return (uint32_t)p;
+}
+uint32_t dm_player_npad(int p) { return p <= 0 && dm_opmode() == 0 ? NPAD_HANDHELD : player_seat(p < 0 ? 0 : p); }
 // The players with a controller (bit p = player p + 1, from the front end's dm_pad_players; player 1 always) and the npads the game supports (bit id for No1..No8, bit 8
 // Handheld, bit 9 Other: all of them until SetSupportedNpadIdType, as the hid service starts)
 static _Atomic uint32_t g_players = 1, g_ids_supported = 0x3ff;
@@ -330,7 +385,10 @@ static _Atomic uint32_t g_players = 1, g_ids_supported = 0x3ff;
 // applet leaves no more controllers connected than the game takes; here such a player is not reported, as one on an npad the game does not support
 static _Atomic uint32_t g_benched, g_bench_one;
 static uint32_t id_bit(uint32_t id) { return id < DM_PLAYERS ? 1u << id : id == NPAD_HANDHELD ? 1u << 8 : id == 0x10 ? 1u << 9 : 0; }
-static int reported(int p) { return p == 0 || (atomic_load(&g_players) >> p & 1 && atomic_load(&g_ids_supported) & id_bit((uint32_t)p) && !(atomic_load(&g_benched) >> p & 1)); }
+static int reported(int p) {
+    if (p == 0) return atomic_load(&g_seats) == SEATS_HOME || (atomic_load(&g_ids_supported) & id_bit(player_seat(0))) != 0;
+    return atomic_load(&g_players) >> p & 1 && atomic_load(&g_ids_supported) & id_bit(player_seat(p)) && !(atomic_load(&g_benched) >> p & 1);
+}
 // Players with a controller that the game does not see: their npad is not supported, or the controller applet left them out. A one-player game (no npad past No1 supported, or
 // an applet opened for one player) gets them as player 1, so any controller plays it; in a game for fewer players than are connected (a fifth controller in a four-player game)
 // they are not used, as on the Switch, where the system does not connect them
@@ -345,32 +403,43 @@ static uint32_t pad_sources(int p) {
     return (unsigned)p < DM_PLAYERS ? 1u << p : 0;
 }
 static int player_of(uint32_t id) {   // the reported player on npad id; -1 when none
-    if (id == connected_id()) return 0;
-    return id > 0 && id < DM_PLAYERS && reported((int)id) ? (int)id : -1;
+    if (id == NPAD_HANDHELD) return dm_opmode() == 0 ? 0 : -1;
+    if (id >= DM_PLAYERS || (id == NPAD_NO1 && dm_opmode() == 0)) return -1;
+    int p = seat_player(id);
+    return reported(p) ? p : -1;
 }
-// Joy-Cons as devices (dm_joy_attach, dm_joy_set): a pad that holds Joy-Cons is shown to the game in the way the game asked for. Docked (console mode): both Joy-Cons of a pad make one dual npad
-// (JoyDual: both buttons and both sticks, two six-axis sensors) unless the game asked for single assignment on that npad (SetNpadJoyAssignmentModeSingle), when the left Joy-Con stays there
-// (JoyLeft) and the right one takes the lowest free supported npad (JoyRight); one Joy-Con alone is JoyLeft or JoyRight. A game that supports none of these styles gets the pad's merged
-// state as a full-key controller, as before. In handheld mode player 1 stays as it was (handheld).
+// Joy-Cons as devices (dm_joy_attach, dm_joy_set): a pad that holds Joy-Cons is shown to the game in the way the game asked for. Docked (console mode):
+// - Physical pair topology (g_pair_split, bit p): whether pad p's L + R pair is split across two npads (pad p's seat and split_target(p)'s seat).
+// - Per-npad assignment mode (g_npad_single, bit seat_player(id)): 0 Dual, 1 Single (NpadJoyAssignmentMode). A single Joy-Con (lone or half of a split pair) in Single mode shows as
+//   JoyLeft / JoyRight when supported; in Dual mode (or when only JoyDual is supported, e.g. Switch Sports Resort's 0x6 lobby) it shows as JoyDual with only its own half connected,
+//   its own stick and rail buttons, and stays Dual when styles widen to include JoyLeft / JoyRight until the game assigns it single (SetNpadJoyAssignmentModeSingle) or opens the
+//   controller applet. A game that supports neither its single style nor JoyDual falls back to KIND_PAD (merged state). In handheld mode player 1 stays Handheld.
 enum { KIND_NONE = 0, KIND_PAD, KIND_DUAL, KIND_LEFT, KIND_RIGHT };
 typedef struct { int pad, kind; } npad_ref;
 static _Atomic uint32_t g_joy_sides[DM_PLAYERS];
 static _Atomic uint32_t g_joy_two[DM_PLAYERS];   // the pad's Joy-Cons are Joy-Con 2s (DM_JOY_2)
-static _Atomic uint32_t g_joy_paired[DM_PLAYERS];   // the pad has held both Joy-Cons since it last held none (six_stream: a half it lost lies flat)
+static _Atomic uint32_t g_joy_color[DM_PLAYERS][2][3];   // each Joy-Con's body, buttons and accent (dm_joy_colors): R | G << 8 | B << 16 | 1 << 24, 0 when not known
+static _Atomic uint32_t g_joy_paired[DM_PLAYERS];   // the pad has held both Joy-Cons since it last held none or an intentional SL+SR split (six_stream: a lost half lies flat)
 static _Atomic uint32_t g_joy_reported[DM_PLAYERS];   // bit side: that Joy-Con has reported its own motion since it was attached (joy_own)
 static _Atomic uint64_t g_joy_btn[DM_PLAYERS][2], g_joy_latch[DM_PLAYERS][2], g_joy_axes[DM_PLAYERS][2];
-static _Atomic uint32_t g_single_mask;               // bit id: the game asked for single assignment on npad No(id + 1)
-static _Atomic uint32_t g_single_keep[DM_PLAYERS];   // 1: the left Joy-Con stays on that npad, 2: the right one, 0: either (the left)
+static _Atomic uint32_t g_pair_split;                // bit p: pad p's L + R pair is split into two npads
+static _Atomic uint32_t g_npad_single;               // bit seat (seat_player(id)): that controller's NpadJoyAssignmentMode is Single (1) vs Dual (0)
+static _Atomic uint32_t g_single_keep[DM_PLAYERS];   // for a split pair on pad p: 1 left stays on pad p's seat, 2 right stays, 0 default (left)
 static _Atomic uint32_t g_styles_supported = 0xffffffffu;   // SetSupportedNpadStyleSet; read by the input threads too (npad_resolve, pad_style)
 // The styles the game supports for pad p's Joy-Cons: a Joy-Con 2 style counts as its plain one
 static uint32_t joy_supported(int p) { uint32_t s = atomic_load(&g_styles_supported); if (p >= 0 && p < DM_PLAYERS && atomic_load(&g_joy_two[p])) s |= (s >> 10 & (STYLE_JOYDUAL | STYLE_JOYLEFT | STYLE_JOYRIGHT)); return s; }
 static int joy_active(int p) { return p >= 0 && p < DM_PLAYERS && atomic_load(&g_joy_sides[p]) && !(p == 0 && dm_opmode() == 0); }
-static int joy_split(int p) { return atomic_load(&g_joy_sides[p]) == 3 && (atomic_load(&g_single_mask) >> p & 1) && (joy_supported(p) & (STYLE_JOYLEFT | STYLE_JOYRIGHT)) == (STYLE_JOYLEFT | STYLE_JOYRIGHT); }
-// The npad the other Joy-Con of pad p takes when the pair is split: the lowest supported npad No2..No8 that has no player of its own and is not another split's; -1 for none
+// A pair the game split stays split into two npads while the game supports JoyLeft + JoyRight or JoyDual (so returning to 0x6 between sports keeps both players apart)
+static int joy_split(int p) {
+    if (atomic_load(&g_joy_sides[p]) != 3 || !(atomic_load(&g_pair_split) >> p & 1)) return 0;
+    uint32_t s = joy_supported(p);
+    return (s & (STYLE_JOYLEFT | STYLE_JOYRIGHT)) == (STYLE_JOYLEFT | STYLE_JOYRIGHT) || (s & STYLE_JOYDUAL) != 0;
+}
+// The logical seat (player_seat gives its npad id) the other Joy-Con of pad p takes when the pair is split: the lowest free seat 1..7 whose npad is supported and not another split's; -1 for none
 static int split_target(int p) {
     uint32_t taken = atomic_load(&g_players) | 1u; int mine = -1;
     for (int q = 0; q <= p && q < DM_PLAYERS; q++) if (joy_active(q) && joy_split(q)) {
-        int t = -1; for (int i = 1; i < DM_PLAYERS; i++) if (!(taken >> i & 1) && (atomic_load(&g_ids_supported) & id_bit((uint32_t)i))) { t = i; break; }
+        int t = -1; for (int i = 1; i < DM_PLAYERS; i++) if (!(taken >> i & 1) && (atomic_load(&g_ids_supported) & id_bit(player_seat(i)))) { t = i; break; }
         if (t >= 0) taken |= 1u << t;
         if (q == p) mine = t;
     }
@@ -382,14 +451,16 @@ static npad_ref npad_resolve(uint32_t id) {
     if (pl >= 0) {
         r.pad = pl; r.kind = KIND_PAD;
         if (joy_active(pl)) {
-            uint32_t s = atomic_load(&g_joy_sides[pl]);
-            if (s == 3) r.kind = joy_split(pl) ? (atomic_load(&g_single_keep[pl]) == 2 ? KIND_RIGHT : KIND_LEFT) : (joy_supported(pl) & STYLE_JOYDUAL ? KIND_DUAL : KIND_PAD);
-            else r.kind = s == 1 ? KIND_LEFT : KIND_RIGHT;
-            if (r.kind == KIND_LEFT && !(joy_supported(pl) & STYLE_JOYLEFT)) r.kind = KIND_PAD;
-            if (r.kind == KIND_RIGHT && !(joy_supported(pl) & STYLE_JOYRIGHT)) r.kind = KIND_PAD;
+            uint32_t s = atomic_load(&g_joy_sides[pl]), sup = joy_supported(pl);
+            if (s == 3) r.kind = joy_split(pl) ? (atomic_load(&g_single_keep[pl]) == 2 ? KIND_RIGHT : KIND_LEFT) : (sup & STYLE_JOYDUAL ? KIND_DUAL : KIND_PAD);
+            else {
+                uint32_t ss = s == 1 ? STYLE_JOYLEFT : STYLE_JOYRIGHT;
+                r.kind = (sup & (ss | STYLE_JOYDUAL)) ? (s == 1 ? KIND_LEFT : KIND_RIGHT) : KIND_PAD;
+            }
         }
-    } else if (id > 0 && id < DM_PLAYERS) {   // the other half of a split pair
-        for (int p = 0; p < DM_PLAYERS; p++) if (joy_active(p) && joy_split(p) && split_target(p) == (int)id) { r.pad = p; r.kind = atomic_load(&g_single_keep[p]) == 2 ? KIND_LEFT : KIND_RIGHT; break; }
+    } else if (id < DM_PLAYERS && !(id == NPAD_NO1 && dm_opmode() == 0)) {   // the other half of a split pair
+        int seat = seat_player(id);
+        for (int p = 0; p < DM_PLAYERS; p++) if (joy_active(p) && joy_split(p) && split_target(p) == seat) { r.pad = p; r.kind = atomic_load(&g_single_keep[p]) == 2 ? KIND_LEFT : KIND_RIGHT; break; }
     }
     return r;
 }
@@ -411,11 +482,17 @@ static uint32_t pad_style(uint32_t id) {
 static int single_joy_style(uint32_t style) { return style == STYLE_JOYLEFT || style == STYLE_JOYRIGHT; }
 static uint32_t kind_style(npad_ref r, uint32_t id) {
     uint32_t two = r.pad >= 0 && r.pad < DM_PLAYERS && atomic_load(&g_joy_two[r.pad]) ? atomic_load(&g_styles_supported) : 0;
+    if (r.kind == KIND_LEFT || r.kind == KIND_RIGHT) {
+        uint32_t sup = joy_supported(r.pad);
+        uint32_t ss = r.kind == KIND_LEFT ? STYLE_JOYLEFT : STYLE_JOYRIGHT;
+        uint32_t ss2 = r.kind == KIND_LEFT ? STYLE_JOYLEFT2 : STYLE_JOYRIGHT2;
+        int single = id < DM_PLAYERS && (atomic_load(&g_npad_single) >> seat_player(id) & 1);
+        if ((sup & ss) && (single || !(sup & STYLE_JOYDUAL))) return ss | (two & ss2);
+        return STYLE_JOYDUAL | (two & STYLE_JOYDUAL2);
+    }
     switch (r.kind) {
     case KIND_PAD: return pad_style(id);
     case KIND_DUAL: return STYLE_JOYDUAL | (two & STYLE_JOYDUAL2);
-    case KIND_LEFT: return STYLE_JOYLEFT | (two & STYLE_JOYLEFT2);
-    case KIND_RIGHT: return STYLE_JOYRIGHT | (two & STYLE_JOYRIGHT2);
     default: return 0;
     }
 }
@@ -457,7 +534,31 @@ static void styles_sync(void) {
 // The console mode changed (dm_set_opmode): player 1 moves between Handheld and No1 (connected_id), as taking the Joy-Cons off the console's rails or putting them back does,
 // and Joy-Cons held as devices stop or start being npads of their own (joy_active). Hades II, sent to Handheld by the controller applet in handheld mode, kept reading that
 // npad, empty once docked, and took no input again (GitHub issue #2143)
-void dm_hid_opmode_changed(void) { styles_sync(); }
+// The npad of one Joy-Con of player p's pad (dm_input.h): follows game splits and SwapNpadAssignment
+uint32_t dm_joy_npad(int p, int side) {
+    if (p >= 0 && p < DM_PLAYERS && joy_active(p) && joy_split(p) && side != (atomic_load(&g_single_keep[p]) == 2)) {
+        int q = split_target(p);
+        if (q >= 0) return player_seat(q);
+    }
+    return dm_player_npad(p);
+}
+// A game that swapped npads and then lost No1's controller (or dropped player 1's swapped npad from supported ids): every player returns home so No1 is never left empty
+static void seats_check(void) {
+    if (atomic_load(&g_seats) != SEATS_HOME && dm_opmode() != 0 && (npad_resolve(NPAD_NO1).kind == KIND_NONE || !reported(0))) {
+        atomic_store(&g_seats, SEATS_HOME);
+        LOG("hid: No1 or player 1's swapped seat was left empty: every player back on their own npad");
+        styles_sync();
+    }
+}
+void dm_hid_opmode_changed(void) { if (dm_opmode() == 0) atomic_store(&g_seats, SEATS_HOME); styles_sync(); }
+// SwapNpadAssignment: the controllers on two docked npads trade places
+static void npad_swap(uint32_t a, uint32_t b) {
+    if (a >= DM_PLAYERS || b >= DM_PLAYERS || a == b || dm_opmode() == 0) return;
+    uint32_t s = atomic_load(&g_seats), n;
+    do { uint32_t d = (s >> (4 * a) ^ s >> (4 * b)) & 0xf; n = s ^ d << (4 * a) ^ d << (4 * b); } while (!atomic_compare_exchange_weak(&g_seats, &s, n));
+    LOG("hid: swap npads %u and %u: seat %u on No%u, seat %u on No%u", a, b, (n >> (4 * a) & 0xf) + 1, a + 1, (n >> (4 * b) & 0xf) + 1, b + 1);
+    styles_sync();
+}
 static int joy_assign(uint32_t id, int single, int keep);
 // A pair the game split (single assignment) joins back when L on its left Joy-Con and R on its right one are held together (without rail buttons): immediately while the game
 // has L/R assignment mode on (StartLrAssignmentMode, when the game supports JoyDual), or after JOY_REJOIN_NS otherwise — the gesture that pairs two single Joy-Cons
@@ -468,15 +569,40 @@ static int joy_assign(uint32_t id, int single, int keep);
 #endif
 static _Atomic uint64_t g_joy_rejoin[DM_PLAYERS];   // since when both have been held (ns); 0 while not
 static _Atomic int g_lr_assign;                     // StartLrAssignmentMode / StopLrAssignmentMode
+void dm_joy_colors(int p, int side, const uint8_t rgb[9]) {
+    if (p < 0 || p >= DM_PLAYERS || (side != 0 && side != 1)) return;
+    for (int i = 0; i < 3; i++) atomic_store(&g_joy_color[p][side][i], rgb ? (uint32_t)rgb[3 * i] | (uint32_t)rgb[3 * i + 1] << 8 | (uint32_t)rgb[3 * i + 2] << 16 | 1u << 24 : 0u);
+}
 // Joy-Cons as devices (dm_input.h): which a pad holds, then each one's buttons and stick. The style events tell the game that its npads changed
 void dm_joy_attach(int p, uint32_t sides) {
     if (p < 0 || p >= DM_PLAYERS) return;
     atomic_store(&g_joy_two[p], (sides & DM_JOY_2) && (sides & 3) ? 1u : 0u);
+    int alone = (sides & DM_JOY_ALONE) != 0;
     sides &= 3;
-    if (sides == 3 || !sides) atomic_store(&g_joy_paired[p], sides == 3);
-    if (sides != 3) atomic_store(&g_joy_rejoin[p], 0);
+    for (int s = 0; s < 2; s++) if (!(sides >> s & 1)) dm_joy_colors(p, s, NULL);
+    int split_q = -1;
+    if (sides != 3) {
+        if (joy_split(p)) split_q = split_target(p);
+        atomic_store(&g_joy_rejoin[p], 0);
+        atomic_fetch_and(&g_pair_split, ~(1u << p));
+        if (split_q >= 0) atomic_fetch_and(&g_npad_single, ~(1u << split_q));
+    }
+    if (sides == 3 || !sides || alone) atomic_store(&g_joy_paired[p], sides == 3);
     atomic_fetch_and(&g_joy_reported[p], sides);   // a Joy-Con taken away has reported nothing yet when it comes back
-    if (atomic_exchange(&g_joy_sides[p], sides) != sides && !sides) for (int s = 0; s < 2; s++) { atomic_store(&g_joy_btn[p][s], 0); atomic_store(&g_joy_axes[p][s], 0); }
+    uint32_t prev = atomic_exchange(&g_joy_sides[p], sides);
+    if (prev != sides) {
+        if (!sides) {
+            atomic_fetch_and(&g_npad_single, ~(1u << p));
+            for (int s = 0; s < 2; s++) { atomic_store(&g_joy_btn[p][s], 0); atomic_store(&g_joy_axes[p][s], 0); }
+        } else if (sides == 3) {
+            atomic_fetch_and(&g_npad_single, ~(1u << p));
+        } else {
+            uint32_t sup = joy_supported(p), ss = sides == 1 ? STYLE_JOYLEFT : STYLE_JOYRIGHT;
+            if (sup & ss) atomic_fetch_or(&g_npad_single, 1u << p);
+            else atomic_fetch_and(&g_npad_single, ~(1u << p));
+        }
+    }
+    if (split_q >= 0) seats_check();
     styles_sync();
 }
 void dm_joy_set(int p, int side, uint64_t buttons, int32_t sx, int32_t sy) {
@@ -489,16 +615,20 @@ void dm_joy_set(int p, int side, uint64_t buttons, int32_t sx, int32_t sy) {
         (r & DM_BTN_R) && !(r & (DM_BTN_RSL | DM_BTN_RSR))) {
         if (atomic_load(&g_lr_assign) && (joy_supported(p) & STYLE_JOYDUAL)) {
             atomic_store(&g_joy_rejoin[p], 0);
-            if (joy_assign((uint32_t)p, 0, 0))
+            if (joy_assign(player_seat(p), 0, 0)) {
                 LOG("hid: player %d's Joy-Cons: L and R in LR assignment mode, the pair is one controller again", p + 1);
+                seats_check();
+            }
             return;
         }
         uint64_t now = now_ns(); if (!now) now = 1;
         uint64_t since = atomic_load(&g_joy_rejoin[p]);
         if (!since) atomic_compare_exchange_strong(&g_joy_rejoin[p], &since, now);
         else if (now >= since && now - since >= JOY_REJOIN_NS && atomic_compare_exchange_strong(&g_joy_rejoin[p], &since, 0)) {
-            if (joy_assign((uint32_t)p, 0, 0))
+            if (joy_assign(player_seat(p), 0, 0)) {
                 LOG("hid: player %d's Joy-Cons: L and R held, the pair the game split is one controller again", p + 1);
+                seats_check();
+            }
         }
     } else atomic_store(&g_joy_rejoin[p], 0);
 }
@@ -506,16 +636,16 @@ static void note_merged(void) {   // logs the players the game does not see, whe
     static _Atomic uint32_t last; uint32_t m = unsupported_players(), one = (uint32_t)one_player(), b = atomic_load(&g_benched) & m, bone = atomic_load(&g_bench_one), key = m | b << 8 | bone << 30 | one << 31;
     if (atomic_exchange(&last, key) == key) return;
     for (int p = 1; p < DM_PLAYERS; p++) if (m >> p & 1) {
-        if (b >> p & 1 && atomic_load(&g_ids_supported) & id_bit((uint32_t)p)) LOG("hid: player %d's controller %s: the controller applet left it out (more players than the game asked for)", p + 1, one || bone ? "feeds player 1" : "is not used");
-        else if (one) LOG("hid: player %d's controller feeds player 1: the game supports one player (no npad %d)", p + 1, p);
-        else LOG("hid: player %d's controller is not used: the game supports no npad %d", p + 1, p);
+        if (b >> p & 1 && atomic_load(&g_ids_supported) & id_bit(player_seat(p))) LOG("hid: player %d's controller %s: the controller applet left it out (more players than the game asked for)", p + 1, one || bone ? "feeds player 1" : "is not used");
+        else if (one) LOG("hid: player %d's controller feeds player 1: the game supports one player (no npad %u)", p + 1, player_seat(p));
+        else LOG("hid: player %d's controller is not used: the game supports no npad %u", p + 1, player_seat(p));
     }
 }
-// Players a DM_CTL "P<n> <keys>" line connected (a scripted controller, kept connected from its first press on): ORed into the front end's mask, so a front end's change does not drop them
+// Players a DM_CTL "P<n> <keys>" line or DM_KEYS "p<n>:" step connected (a scripted controller, kept connected): ORed into the front end's mask, so a front end's change does not drop them
 static _Atomic uint32_t g_script_players, g_front_players = 1;
 void dm_pad_script_player(int p) {
     if (p <= 0 || p >= DM_PLAYERS || atomic_fetch_or(&g_script_players, 1u << p) >> p & 1) return;
-    LOG("DM_CTL: player %d's scripted controller connected", p + 1);
+    LOG("DM_KEYS/DM_CTL: player %d's scripted controller connected", p + 1);
     void dm_pad_players(uint32_t mask); dm_pad_players(atomic_load(&g_front_players));
 }
 void dm_pad_players(uint32_t mask) {
@@ -523,18 +653,23 @@ void dm_pad_players(uint32_t mask) {
     mask = (mask | 1u | atomic_load(&g_script_players)) & ((1u << DM_PLAYERS) - 1);
     uint32_t old = atomic_exchange(&g_players, mask);
     atomic_fetch_and(&g_benched, mask);   // a controller that went away is no longer left out: the next one on its slot is a player until the applet says otherwise
-    for (int p = 1; p < DM_PLAYERS; p++) if ((old ^ mask) >> p & 1 && !(mask >> p & 1)) dm_pad_set_player(p, 0, 0, 0, 0, 0);   // a controller that went away leaves nothing pressed
+    for (int p = 1; p < DM_PLAYERS; p++) if ((old ^ mask) >> p & 1 && !(mask >> p & 1)) {
+        dm_pad_set_player(p, 0, 0, 0, 0, 0);   // a controller that went away leaves nothing pressed
+        atomic_fetch_and(&g_npad_single, ~(1u << p));
+    }
+    if (old & ~mask) seats_check();
     styles_sync();
     note_merged();
 }
 
-// DM_REC=<file>: player 1's physical input (keyboard / touch, its controller and the controllers merged into it, as fill reads them) written as DM_KEYS steps, so a run plays again
-// with DM_KEYS=@<file> from the same save and build: a bug report's path without the game's data, or a regress route recorded instead of written. DM_KEYS and DM_CTL have
-// paths of their own (script_set, dm_touch_script) and are never recorded. Each step is one state of player 1, from the presented frame it began to the frame it ended:
-// "f<frame>:<keys>~f<frames>," on a line of its own, the idle states between them left out. Frames, not seconds: under DM_DETCLOCK the guest clock and the game follow the
-// presents, while seconds from host start drift with load. A state is stamped with the frame of the game's reads that saw it (rec_read, called by fill for player 1), not with the
-// moment it arrived, and the replay applies it at the reads of that frame (keys_sync): frame N of the replay reads what frame N of the recording read. Within one frame the
-// buttons of all its reads are ORed (a press that came and went between two reads reached the game through the press latch) and the sticks and the touch are the last read's.
+// DM_REC=<file>: each active player's physical input (player 1: keyboard / touch, its controller and controllers merged into it; players 2..8: each player's own controller path, as fill
+// reads them) written as DM_KEYS steps, so a run plays again with DM_KEYS=@<file> from the same save and build: a bug report's path without the game's data, or a regress route recorded
+// instead of written. DM_KEYS and DM_CTL have paths of their own (script_set_player, dm_touch_script) and are never recorded. Each step is one state of a player, from the presented
+// frame it began to the frame it ended: "f<frame>:<keys>~f<frames>," for player 1 and "p<n>:f<frame>:<keys>~f<frames>," for players 2..8 on a line of its own, the idle states between
+// them left out. Frames, not seconds: under DM_DETCLOCK the guest clock and the game follow the presents, while seconds from host start drift with load. A state is stamped with the
+// frame of the game's reads that saw it (rec_read, called by fill for each player), not with the moment it arrived, and the replay applies it at the reads of that frame (keys_sync):
+// frame N of the replay reads what frame N of the recording read. Within one frame the buttons of all its reads are ORed (a press that came and went between two reads reached the game
+// through the press latch) and the sticks and the touch are the last read's.
 // Sticks at the controller's full resolution (L<x>/<y>, R<x>/<y> in six decimals of full tilt, which DM_KEYS reads back to the same axis value), recorded again whenever
 // an axis changes, so a replay gives each frame's reads the stick value the recorded frame's last read saw; the touchscreen as its first finger (T<x>x<y> in thousandths of the picture),
 // recorded again when it moves REC_TOUCH_STEP thousandths, taken at player 1's controller reads
@@ -542,10 +677,10 @@ void dm_pad_players(uint32_t mask) {
 // REC_FLUSH_MS (no file I/O on an input or guest thread). Off, a read costs one branch
 enum { REC_TOUCH_STEP = 5, REC_FLUSH_MS = 250 };
 typedef struct { uint64_t btn; int32_t q[4]; int touch; int32_t tx, ty; } rec_state;   // q: the sticks in axis units (±DM_STICK_MAX); tx, ty: thousandths
+typedef struct { rec_state cur, frame; uint64_t from, at; int have; } rec_player;   // per player: open state + start frame, current frame's reads
 static _Atomic int g_rec_on;
 static pthread_mutex_t g_rec_mu = PTHREAD_MUTEX_INITIALIZER, g_rec_io = PTHREAD_MUTEX_INITIALIZER;
-static rec_state g_rec_cur; static uint64_t g_rec_from;   // the open state and the frame it began
-static rec_state g_rec_frame; static uint64_t g_rec_at; static int g_rec_have;   // the state the reads of frame g_rec_at saw so far (g_rec_have: there were reads)
+static rec_player g_rec[DM_PLAYERS];
 static int g_rec_touch, g_rec_tlatch; static float g_rec_tx, g_rec_ty;   // the front end's first finger (rec_touch); tlatch: put down since the last read
 static char *g_rec_buf; static size_t g_rec_len, g_rec_cap;   // text not written yet
 static FILE *g_rec_file;
@@ -569,32 +704,38 @@ static int rec_keys(const rec_state *s, char *out, size_t cap) {
     #undef PUT
     return n;
 }
-static void rec_step(const rec_state *s, uint64_t from, uint64_t to) {   // appends one step to the text buffer (g_rec_mu held)
+static void rec_step(int pl, const rec_state *s, uint64_t from, uint64_t to) {   // appends one step to the text buffer (g_rec_mu held); player 1 has no prefix
     char keys[160], line[200]; rec_keys(s, keys, sizeof keys);
-    int n = snprintf(line, sizeof line, "f%llu:%s~f%llu,\n", (unsigned long long)from, keys, (unsigned long long)(to - from));
+    int n = pl ? snprintf(line, sizeof line, "p%d:f%llu:%s~f%llu,\n", pl + 1, (unsigned long long)from, keys, (unsigned long long)(to - from))
+               : snprintf(line, sizeof line, "f%llu:%s~f%llu,\n", (unsigned long long)from, keys, (unsigned long long)(to - from));
     if (n <= 0 || (size_t)n >= sizeof line) return;
     if (g_rec_len + (size_t)n > g_rec_cap) { size_t cap = g_rec_cap ? g_rec_cap * 2 : 4096; while (cap < g_rec_len + (size_t)n) cap *= 2; char *b = realloc(g_rec_buf, cap); if (!b) return; g_rec_buf = b; g_rec_cap = cap; }
     memcpy(g_rec_buf + g_rec_len, line, (size_t)n); g_rec_len += (size_t)n;
 }
-static void rec_frame_done(void) {   // the reads of frame g_rec_at are over: its state ends the open one when it differs (g_rec_mu held)
-    if (!g_rec_have) return;
-    if (!rec_same(&g_rec_frame, &g_rec_cur)) {
-        if (!rec_idle(&g_rec_cur)) rec_step(&g_rec_cur, g_rec_from, g_rec_at);
-        g_rec_cur = g_rec_frame; g_rec_from = g_rec_at;
+static void rec_frame_done(int pl) {   // the reads of frame g_rec[pl].at are over: its state ends the open one when it differs (g_rec_mu held)
+    rec_player *r = &g_rec[pl];
+    if (!r->have) return;
+    if (!rec_same(&r->frame, &r->cur)) {
+        if (!rec_idle(&r->cur)) rec_step(pl, &r->cur, r->from, r->at);
+        r->cur = r->frame; r->from = r->at;
     }
-    g_rec_have = 0;
+    r->have = 0;
 }
-// A read of player 1 (fill): btn and a are what it composed from the physical sources, before the scripted path joins
-static void rec_read(uint64_t btn, const int32_t a[4]) {
+// A read of player pl + 1 (fill): btn and a are what it composed from the physical sources, before the scripted path joins
+static void rec_read(int pl, uint64_t btn, const int32_t a[4]) {
+    if (pl < 0 || pl >= DM_PLAYERS) return;
     rec_state s = {btn};
     for (int i = 0; i < 4; i++) s.q[i] = a[i] < -DM_STICK_MAX ? -DM_STICK_MAX : a[i] > DM_STICK_MAX ? DM_STICK_MAX : a[i];
     pthread_mutex_lock(&g_rec_mu);
+    rec_player *r = &g_rec[pl];
     uint64_t f = dm_guest_frame();
-    if (g_rec_have && f != g_rec_at) rec_frame_done();
-    if ((s.touch = g_rec_touch || g_rec_tlatch)) { s.tx = (int32_t)lrintf(g_rec_tx * 1000); s.ty = (int32_t)lrintf(g_rec_ty * 1000); }
-    g_rec_tlatch = 0;
-    if (!g_rec_have) { g_rec_frame = s; g_rec_at = f; g_rec_have = 1; }
-    else { s.btn |= g_rec_frame.btn; g_rec_frame = s; }   // buttons over all the frame's reads, the sticks and the touch as the last read saw them
+    if (r->have && f != r->at) rec_frame_done(pl);
+    if (!pl) {
+        if ((s.touch = g_rec_touch || g_rec_tlatch)) { s.tx = (int32_t)lrintf(g_rec_tx * 1000); s.ty = (int32_t)lrintf(g_rec_ty * 1000); }
+        g_rec_tlatch = 0;
+    }
+    if (!r->have) { r->frame = s; r->at = f; r->have = 1; }
+    else { s.btn |= r->frame.btn; r->frame = s; }   // buttons over all the frame's reads, the sticks and the touch as the last read saw them
     pthread_mutex_unlock(&g_rec_mu);
 }
 static void rec_touch(const dm_touch *t, int n) {
@@ -607,21 +748,26 @@ static void rec_flush(void) {   // the text so far to the file, outside the inpu
     free(b);
     pthread_mutex_unlock(&g_rec_io);
 }
-// At exit (exit, SIGTERM through dm_host_shutdown): the open state ends at the current frame, or after the last frame read when that is later (a state its reads saw lasts through
-// them), and everything goes to the file. A kill loses at most the last REC_FLUSH_MS
+// At exit (exit, SIGTERM through dm_host_shutdown): each player's open state ends at the current frame, or after its last frame read when that is later (a state its reads saw lasts
+// through them), and everything goes to the file. A kill loses at most the last REC_FLUSH_MS
 void dm_rec_finish(void) {
     if (!atomic_load(&g_rec_on)) return;
     pthread_mutex_lock(&g_rec_mu);
-    uint64_t last = g_rec_have ? g_rec_at + 1 : 0; rec_frame_done();
-    uint64_t f = dm_guest_frame(); if (f < last) f = last;
-    if (!rec_idle(&g_rec_cur)) rec_step(&g_rec_cur, g_rec_from, f);
-    g_rec_cur = (rec_state){0}; g_rec_from = f;
+    uint64_t now_f = dm_guest_frame();
+    for (int p = 0; p < DM_PLAYERS; p++) {
+        rec_player *r = &g_rec[p];
+        uint64_t last = r->have ? r->at + 1 : 0; rec_frame_done(p);
+        uint64_t f = now_f < last ? last : now_f;
+        if (!rec_idle(&r->cur)) rec_step(p, &r->cur, r->from, f);
+        r->cur = (rec_state){0}; r->from = f;
+    }
     pthread_mutex_unlock(&g_rec_mu);
     rec_flush();
 }
 static void *rec_main(void *arg) { (void)arg; for (;;) { usleep(REC_FLUSH_MS * 1000); rec_flush(); } return NULL; }
 static int rec_open(const char *path) {   // a new recording (the file starts empty: one file, one run's timeline)
     if (!(g_rec_file = fopen(path, "w"))) { LOG("[RED] DM_REC: cannot write %s", path); return 0; }
+    pthread_mutex_lock(&g_rec_mu); memset(g_rec, 0, sizeof g_rec); g_rec_touch = g_rec_tlatch = 0; pthread_mutex_unlock(&g_rec_mu);
     atomic_store(&dm_touch_observer, rec_touch);
     atomic_store(&g_rec_on, 1);
     return 1;
@@ -630,7 +776,7 @@ static void rec_start(void) {
     const char *e = getenv("DM_REC"); if (!e || !*e || !rec_open(e)) return;
     pthread_t th; if (!pthread_create(&th, NULL, rec_main, NULL)) pthread_detach(th);
     atexit(dm_rec_finish);
-    LOG("DM_REC: recording player 1's input to %s as DM_KEYS steps in presented frames", e);
+    LOG("DM_REC: recording input to %s as DM_KEYS steps in presented frames", e);
 }
 
 // Each stick held inside the circle of radius DM_STICK_MAX, as Horizon's hid reports it: a Switch stick's calibrated value never leaves that
@@ -721,11 +867,11 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     if (!(shown & style) || ref.pad < 0 || ref.pad >= DM_PLAYERS) return;   // no controller of this id / style: attributes = 0
     if (ref.kind >= KIND_DUAL) { fill_joy(s, ref); return; }
     int pl = ref.pad;
-    // Player 1: keyboard / touch, script, its controller and the players merged into it; another player: its own controller path
+    // Player 1: keyboard / touch, its controller, the players merged into it and its scripted path; another player: its own controller and scripted paths
     uint32_t src = pad_sources(pl);
     uint64_t b = 0; int32_t a[4] = {0};
+    keys_sync();   // DM_KEYS frame steps due in this frame, before the read
     if (!pl) {
-        keys_sync();   // DM_KEYS frame steps due in this frame, before the read
         b = atomic_load(&g_btn) | atomic_exchange(&g_latch, 0);
         uint64_t k = atomic_load(&g_axes); for (int i = 0; i < 4; i++) a[i] = ax(k, i);
     }
@@ -733,11 +879,11 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
         b |= atomic_load(&g_pad_btn[p]) | atomic_exchange(&g_pad_latch[p], 0);
         uint64_t v = atomic_load(&g_pad_axes[p]); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(v, i));
     }
-    if (!pl) {   // the physical sources so far (DM_REC records them, DM_BTN_SHAKE only from player 1's own controller and the keyboard, as shake_note), then the scripted path
-        if (atomic_load_explicit(&g_rec_on, memory_order_relaxed)) rec_read((b & (0xffffull | DM_BTN_RSL | DM_BTN_RSR)) | ((atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE), a);
-        b |= atomic_load(&g_sc_btn) | atomic_exchange(&g_sc_latch, 0);
-        uint64_t c = atomic_load(&g_sc_axes); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(c, i));
-    }
+    // The physical sources so far (DM_REC records them, DM_BTN_SHAKE only from player 1's own controller and the keyboard, as shake_note), then the scripted path
+    if (atomic_load_explicit(&g_rec_on, memory_order_relaxed))
+        rec_read(pl, (b & (0xffffull | DM_BTN_RSL | DM_BTN_RSR)) | (!pl ? ((atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE) : 0), a);
+    b |= atomic_load(&g_sc_btn[pl]) | atomic_exchange(&g_sc_latch[pl], 0);
+    uint64_t c = atomic_load(&g_sc_axes[pl]); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(c, i));
     if (atomic_load(&g_hold)) { b = 0; memset(a, 0, sizeof a); }   // an applet is in front: the game reads nothing (the latches were taken all the same)
     if (!pl && dm_stick_motion_enabled()) a[2] = a[3] = 0;
     uint32_t halves = ATTR_LEFT_CONN | ATTR_RIGHT_CONN;
@@ -786,12 +932,32 @@ HLE_FORCE("_ZN2nn3hid22SetSupportedNpadIdTypeEPKjm", "supported controller ids; 
     atomic_store(&g_benched, 0);   // the game names its npads anew: whoever the controller applet left out counts again
     for (int p = 0; p < DM_PLAYERS; p++) dm_haptics_clear(p);
     LOG("hid supported controller ids %#x (bit n: No n+1, bit 8 Handheld, bit 9 Other)", m);
+    seats_check();
     styles_sync();
     note_merged();
 }
 HLE_FORCE("_ZN2nn3hid24SetSupportedNpadStyleSetENS_4util10BitFlagSetILi32ENS0_12NpadStyleTagEEE", "supported controller styles; the host records them and picks the reported style from them", void, h_hid_SetStyles, uint32_t styles) {
     if (styles == atomic_load(&g_styles_supported)) return;
     LOG("hid supported controller styles %#x", styles); atomic_store(&g_styles_supported, styles);
+    // Align per-npad assignment mode when the new style set cannot express the previous mode:
+    // - JoyDual only (single styles dropped): single Joy-Cons enter Dual mode (keeping split pairs apart).
+    // - Single styles without JoyDual (or neither, e.g. FullKey): single Joy-Cons enter Single mode so they appear as JoyLeft / JoyRight when single styles are supported.
+    // - Widening 0x6 -> 0x1e (JoyDual kept while single styles added): Dual-mode single Joy-Cons stay Dual until the game calls SetNpadJoyAssignmentModeSingle or opens the applet.
+    for (int p = 0; p < DM_PLAYERS; p++) if (joy_active(p)) {
+        uint32_t sup = joy_supported(p), s = atomic_load(&g_joy_sides[p]);
+        if (s == 3) {
+            if (joy_split(p)) {
+                int q = split_target(p);
+                uint32_t bits = (1u << p) | (q >= 0 ? 1u << q : 0);
+                if ((sup & (STYLE_JOYLEFT | STYLE_JOYRIGHT)) != (STYLE_JOYLEFT | STYLE_JOYRIGHT)) atomic_fetch_and(&g_npad_single, ~bits);
+                else if (!(sup & STYLE_JOYDUAL)) atomic_fetch_or(&g_npad_single, bits);
+            }
+        } else {
+            uint32_t ss = s == 1 ? STYLE_JOYLEFT : STYLE_JOYRIGHT;
+            if (!(sup & ss) && (sup & STYLE_JOYDUAL)) atomic_fetch_and(&g_npad_single, ~(1u << p));
+            else if (!(sup & STYLE_JOYDUAL)) atomic_fetch_or(&g_npad_single, 1u << p);
+        }
+    }
     styles_sync();   // Joy-Cons show as the styles the game supports (npad_resolve), a controller in another style (pad_style) as the hid service reports it
 }
 HLE_FORCE("_ZN2nn3hid15GetNpadStyleSetERKj", "controller style query; follows DM_OPMODE", uint32_t, h_hid_GetStyle, const uint32_t *id) { return style_of(*id); }
@@ -804,38 +970,103 @@ HLE_FORCE("_ZN2nn3hid14DisconnectNpadERKj", "disconnect a controller; ignored by
 HLE_FORCE("_ZN2nn3hid18SetNpadJoyHoldTypeENS0_15NpadJoyHoldTypeE", "Joy-Con hold orientation used by the single Joy-Con fallback", void, h_hid_HoldType, int t) {
     if (atomic_exchange(&g_hold_type, (uint32_t)t) != (uint32_t)t) LOG("hid Joy-Con hold type %d", t);
 }
-// The game's choice of how the Joy-Cons of a pad are used (npad_resolve): single, left or right staying on the npad, or dual. NpadJoyDeviceType: Left 0, Right 1; NpadJoyAssignmentMode: Dual 0, Single 1
+// The game's choice of Joy-Con assignment mode (NpadJoyDeviceType: Left 0, Right 1; NpadJoyAssignmentMode: Dual 0, Single 1).
+// Single on an intact pair splits it across two seats and marks both Single; single on an already-split half or lone Joy-Con marks only that seat Single.
+// Dual on either half of a split pair rejoins the pair and clears Single on both seats; otherwise clears Single on that seat.
 static int joy_assign(uint32_t id, int single, int keep) {
     if (id >= DM_PLAYERS) return 0;
-    uint32_t bit = 1u << id;
-    atomic_store(&g_single_keep[id], (uint32_t)keep);
-    uint32_t was = single ? atomic_fetch_or(&g_single_mask, bit) : atomic_fetch_and(&g_single_mask, ~bit);
-    if (((was & bit) != 0) != (single != 0)) {
+    int seat = seat_player(id);
+    if (seat < 0 || seat >= DM_PLAYERS) return 0;
+    npad_ref r = npad_resolve(id);
+    int changed = 0;
+    if (single) {
+        if (r.pad >= 0 && joy_active(r.pad) && atomic_load(&g_joy_sides[r.pad]) == 3) {
+            int p = r.pad;
+            if (!(atomic_load(&g_pair_split) >> p & 1)) {
+                atomic_store(&g_single_keep[p], (uint32_t)keep);
+                atomic_fetch_or(&g_pair_split, 1u << p);
+                int q = joy_split(p) ? split_target(p) : -1;
+                atomic_fetch_or(&g_npad_single, (1u << p) | (q >= 0 ? 1u << q : 0));
+                changed = 1;
+            } else if (!(atomic_fetch_or(&g_npad_single, 1u << seat) >> seat & 1)) {
+                changed = 1;
+            }
+        } else {
+            if (r.pad == seat) atomic_store(&g_single_keep[seat], (uint32_t)keep);
+            if (!(atomic_fetch_or(&g_npad_single, 1u << seat) >> seat & 1)) changed = 1;
+        }
+    } else {
+        if (r.pad >= 0 && joy_active(r.pad) && (atomic_load(&g_pair_split) >> r.pad & 1)) {
+            int p = r.pad, q = joy_split(p) ? split_target(p) : -1;
+            atomic_fetch_and(&g_pair_split, ~(1u << p));
+            atomic_store(&g_single_keep[p], 0);
+            atomic_fetch_and(&g_npad_single, ~((1u << p) | (q >= 0 ? 1u << q : 0)));
+            changed = 1;
+        } else {
+            if (r.pad == seat) atomic_store(&g_single_keep[seat], 0);
+            if (atomic_fetch_and(&g_npad_single, ~(1u << seat)) >> seat & 1) changed = 1;
+        }
+    }
+    if (changed) {
         LOG("hid: npad %u: %s Joy-Con assignment%s", id, single ? "single" : "dual", single && keep ? (keep == 1 ? " (left)" : " (right)") : "");
         styles_sync();
         return 1;
     }
     return 0;
 }
-HLE_FORCE("_ZN2nn3hid20GetNpadJoyAssignmentERKj", "Joy-Con assignment: what the game set (dual by default)", int, h_hid_GetJoyAssign, const uint32_t *id) { return *id < DM_PLAYERS && (atomic_load(&g_single_mask) >> *id & 1); }
+// An npad shown as JoyLeft / JoyRight is in single assignment, whoever split it (the game, the controller applet, or SL + SR); otherwise its seat's assignment mode (dual by default)
+static int joy_assignment(uint32_t id) {
+    if (id >= DM_PLAYERS) return 0;
+    uint32_t st = style_of(id);
+    if (st & (STYLE_JOYLEFT | STYLE_JOYRIGHT | STYLE_JOYLEFT2 | STYLE_JOYRIGHT2)) return 1;
+    return (atomic_load(&g_npad_single) >> seat_player(id) & 1) != 0;
+}
+HLE_FORCE("_ZN2nn3hid20GetNpadJoyAssignmentERKj", "Joy-Con assignment: single for an npad shown as JoyLeft / JoyRight or in single mode, else dual", int, h_hid_GetJoyAssign, const uint32_t *id) { return joy_assignment(*id); }
 HLE_FORCE("_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKj", "Joy-Con single assignment: the pair splits, the left Joy-Con stays", void, h_hid_JoySingle, const uint32_t *id) { joy_assign(*id, 1, 0); }
-HLE_FORCE("_ZN2nn3hid18SwapNpadAssignmentERKjS2_", "swap controller ids; ignored by the host", void, h_hid_Swap, const uint32_t *a, const uint32_t *b) { (void)a; (void)b; }
+HLE_FORCE("_ZN2nn3hid18SwapNpadAssignmentERKjS2_", "swap controller ids: the controllers of two docked npads trade places", void, h_hid_Swap, const uint32_t *a, const uint32_t *b) { if (a && b) npad_swap(*a, *b); }
 // The npad ids the SDK's own checks accept (No1..No8, Other, Handheld), as an index 0..9; -1 otherwise
 static int npad_id_slot(uint32_t id) { return id < 8 ? (int)id : id == 0x10 ? 8 : id == 0x20 ? 9 : -1; }
 // Joy-Con icon decoration colour (Switch 2 SDKs; a 12-byte NpadJoyIconDecorationColor). Unhooked, the SDK read the npad's internal state from hid shared memory the host does not fill,
-// found none and answered 0x58cca, which its wrapper aborts on (Nintendo Switch Sports Resort, sdk+0x6cab6c, once it draws). For an npad whose controller is no decorated Joy-Con the SDK
-// answers 0x4b6ca without writing the colour (sdk+0x6be204), and its wrapper hands that to the game; no controller of the host is one. An id that is no npad aborts in the SDK (0x58aca)
+// found none and answered 0x58cca, which its wrapper aborts on (Nintendo Switch Sports Resort, sdk+0x6cab6c, once it draws). For an npad whose controller is no decorated Joy-Con (or whose
+// active style does not match the overload: JoyLeft/2 or JoyRight/2 for the 1-arg call, Handheld or JoyDual/2 for the 2-arg call, SDK 22.2.8 detail::GetNpadJoyIconDecorationColor) the SDK
+// answers 0x4b6ca without writing the colour (sdk+0x6be204), and its wrapper hands that to the game. An id that is no npad aborts in the SDK (0x58aca)
 #define RES_NO_ICON_DECORATION 0x4b6cau
 #define RES_INVALID_NPAD_ID 0x58acau
-static Result icon_decoration(const uint32_t *id) {
-    if (npad_id_slot(*id) >= 0) return RES_NO_ICON_DECORATION;
-    LOG("[RED] hid GetNpadJoyIconDecorationColor: %#x is no npad id", *id);
-    return RES_INVALID_NPAD_ID;
+// The colour is three RGBA values: body, buttons, accent (confirmed in Super Mario Party Jamboree – Switch 2 Edition, main+0x18011c..0x1801e0). Nintendo Switch Sports Resort
+// (main+0x3a467c, main+0x3a4dbc) never looks at the Result and paints its Joy-Con icons with the 12 bytes from its stack, so unwritten they were whatever lay there and the icons changed
+// colour from draw to draw: the colour is always written (workaround for that game's unchecked read). A Joy-Con 2 in a matching Joy-Con style answers success with its own colours, as its
+// front end read them from the controller (dm_joy_colors), or those of the black retail pair where it has none; any other controller or style gets the game's own colours for an absent
+// half (main+0x3a4ecc) and the SDK's "not decorated"
+static void icon_color(uint8_t *out, int p, int two, int side) {
+    static const uint8_t plain[9] = {0x82, 0x82, 0x82, 0x0f, 0x0f, 0x0f, 0xff, 0xff, 0xff},
+                         retail[2][9] = {{0x32, 0x32, 0x32, 0xaa, 0xaa, 0xaa, 0x9b, 0xe1, 0xe6}, {0x32, 0x32, 0x32, 0xaa, 0xaa, 0xaa, 0xff, 0x8c, 0x5f}};
+    if (!out) return;
+    const uint8_t *def = two ? retail[side] : plain;
+    for (int i = 0; i < 3; i++) {
+        uint32_t own = two ? atomic_load(&g_joy_color[p][side][i]) : 0;
+        for (int k = 0; k < 3; k++) out[4 * i + k] = own ? (uint8_t)(own >> (8 * k)) : def[3 * i + k];
+        out[4 * i + 3] = 0xff;
+    }
 }
-HLE_FORCE("_ZN2nn3hid29GetNpadJoyIconDecorationColorEPNS0_26NpadJoyIconDecorationColorERKj", "Joy-Con icon decoration: none, no host controller is a decorated Joy-Con",
-          Result, h_hid_IconColor, void *out, const uint32_t *id) { (void)out; return icon_decoration(id); }
-HLE_FORCE("_ZN2nn3hid29GetNpadJoyIconDecorationColorEPNS0_26NpadJoyIconDecorationColorES2_RKj", "Joy-Con icon decoration of both halves: none, no host controller is a decorated Joy-Con",
-          Result, h_hid_IconColors, void *left, void *right, const uint32_t *id) { (void)left; (void)right; return icon_decoration(id); }
+static Result icon_decoration(uint8_t *one, uint8_t *left, uint8_t *right, const uint32_t *id) {
+    if (npad_id_slot(*id) < 0) {
+        LOG("[RED] hid GetNpadJoyIconDecorationColor: %#x is no npad id", *id);
+        return RES_INVALID_NPAD_ID;
+    }
+    npad_ref r = npad_resolve(*id);
+    uint32_t st = kind_style(r, *id);
+    int joy = r.pad >= 0 && r.pad < DM_PLAYERS && r.kind != KIND_PAD && joy_active(r.pad);
+    int two = joy && atomic_load(&g_joy_two[r.pad]);
+    int match = two && (one ? (st & (STYLE_JOYLEFT | STYLE_JOYLEFT2 | STYLE_JOYRIGHT | STYLE_JOYRIGHT2)) != 0
+                            : (st & (STYLE_HANDHELD | STYLE_JOYDUAL | STYLE_JOYDUAL2)) != 0);
+    icon_color(one, r.pad, match, (st & (STYLE_JOYRIGHT | STYLE_JOYRIGHT2)) != 0);
+    icon_color(left, r.pad, match, 0); icon_color(right, r.pad, match, 1);
+    return match ? RES_OK : RES_NO_ICON_DECORATION;
+}
+HLE_FORCE("_ZN2nn3hid29GetNpadJoyIconDecorationColorEPNS0_26NpadJoyIconDecorationColorERKj", "Joy-Con icon colours: a Joy-Con 2's own, else plain grey and 'not decorated'",
+          Result, h_hid_IconColor, void *out, const uint32_t *id) { return icon_decoration(out, NULL, NULL, id); }
+HLE_FORCE("_ZN2nn3hid29GetNpadJoyIconDecorationColorEPNS0_26NpadJoyIconDecorationColorES2_RKj", "Joy-Con icon colours of both halves: a Joy-Con 2's own, else plain grey and 'not decorated'",
+          Result, h_hid_IconColors, void *left, void *right, const uint32_t *id) { return icon_decoration(NULL, left, right, id); }
 HLE_FORCE("_ZN2nn3hid21StartLrAssignmentModeEv", "L/R assignment mode on: L + R rejoins a split Joy-Con pair at once when JoyDual is supported", void, h_hid_LrStart, void) {
     if (!atomic_exchange(&g_lr_assign, 1)) LOG("hid: L/R assignment mode on");
 }
@@ -865,14 +1096,29 @@ int dm_players_reported(void) {   // a pair of Joy-Cons split into two npads is 
 static Result ctrl_support(int32_t *info, const int8_t *arg) {
     int count = dm_players_reported(), canceled = 0;
     uint32_t bench_was = atomic_load(&g_benched);
+    // The controller applet assigns controllers anew in the styles the game supports now: any single Joy-Con whose single style is supported enters Single mode
+    uint32_t single_sync = 0;
+    for (int p = 0; p < DM_PLAYERS; p++) if (joy_active(p)) {
+        uint32_t s = atomic_load(&g_joy_sides[p]), sup = joy_supported(p);
+        if (s != 3) {
+            uint32_t ss = s == 1 ? STYLE_JOYLEFT : STYLE_JOYRIGHT;
+            if ((sup & ss) && !(atomic_fetch_or(&g_npad_single, 1u << p) >> p & 1)) single_sync = 1;
+        } else if (joy_split(p) && (sup & (STYLE_JOYLEFT | STYLE_JOYRIGHT)) == (STYLE_JOYLEFT | STYLE_JOYRIGHT)) {
+            int q = split_target(p);
+            uint32_t bits = (1u << p) | (q >= 0 ? 1u << q : 0);
+            if ((atomic_fetch_or(&g_npad_single, bits) & bits) != bits) single_sync = 1;
+        }
+    }
+    if (arg && arg[1] == 1 && atomic_exchange(&g_seats, SEATS_HOME) != SEATS_HOME) single_sync = 1;
+    if (single_sync) styles_sync();
     // The game takes more players than it sees: those left out before count again, the lowest first
     for (int p = 1; arg && p < DM_PLAYERS && (arg[1] <= 0 || count < arg[1]); p++)
         if (atomic_load(&g_benched) >> p & 1) { atomic_fetch_and(&g_benched, ~(1u << p)); count = dm_players_reported(); }
     // Too few players, but a pair of Joy-Cons is two when each is held sideways (single assignment): the applet splits the pair, as the player does on a Switch, to reach the minimum
     for (int p = 0; arg && count < arg[0] && p < DM_PLAYERS; p++)
-        if (reported(p) && joy_active(p) && atomic_load(&g_joy_sides[p]) == 3 && !(atomic_load(&g_single_mask) >> p & 1)) {
-            joy_assign((uint32_t)p, 1, 0);
-            if (joy_split(p) && split_target(p) >= 0) count++; else joy_assign((uint32_t)p, 0, 0);
+        if (reported(p) && joy_active(p) && atomic_load(&g_joy_sides[p]) == 3 && !(atomic_load(&g_pair_split) >> p & 1)) {
+            joy_assign(player_seat(p), 1, 0);
+            if (joy_split(p) && split_target(p) >= 0) count++; else joy_assign(player_seat(p), 0, 0);
         }
     if (arg && arg[0] > count) {
         const char *keys = getenv("DM_KEYS"), *ctl = getenv("DM_CTL");
@@ -886,6 +1132,10 @@ static Result ctrl_support(int32_t *info, const int8_t *arg) {
     } else if (arg) LOG("hid controller applet: %d to %d players wanted, %d connected", arg[0], arg[1], count);
     for (int p = DM_PLAYERS - 1; arg && arg[1] > 0 && p > 0 && count > arg[1]; p--)
         if (reported(p)) { atomic_fetch_or(&g_benched, 1u << p); count = dm_players_reported(); }
+    // Still too many: a split pair becomes one dual controller again when the game supports JoyDual
+    for (int p = DM_PLAYERS - 1; arg && arg[1] > 0 && p >= 0 && count > arg[1]; p--)
+        if (reported(p) && joy_active(p) && joy_split(p) && (joy_supported(p) & STYLE_JOYDUAL)) { joy_assign(player_seat(p), 0, 0); count = dm_players_reported(); }
+    seats_check();
     // The lowest players stay: one left out before takes the place of a higher player that connected since
     for (int q = 1; arg && q < DM_PLAYERS; q++) if (atomic_load(&g_benched) >> q & 1)
         for (int p = DM_PLAYERS - 1; p > q; p--) if (reported(p)) { atomic_store(&g_benched, (atomic_load(&g_benched) | 1u << p) & ~(1u << q)); break; }
@@ -895,6 +1145,7 @@ static Result ctrl_support(int32_t *info, const int8_t *arg) {
     }
     if (arg && arg[1] > 0 && count > arg[1]) count = arg[1];   // a split pair of Joy-Cons on player 1 can still be one too many
     if (info) { info[0] = count; info[1] = (int32_t)connected_id(); }
+    for (uint32_t id = 0; id < DM_PLAYERS; id++) { uint32_t st = style_of(id); if (st) LOG("hid controller applet: No%u: seat %d, style %#x, %s assignment", id + 1, seat_player(id) + 1, st, joy_assignment(id) ? "single" : "dual"); }
     return canceled ? RES_CTRL_CANCELED : RES_OK;
 }
 HLE_FORCE("_ZN2nn3hid21ShowControllerSupportEPNS0_27ControllerSupportResultInfoERKNS0_20ControllerSupportArgE", "controller applet; the host reports the connected players (fewer than the minimum: the front end's prompt waits for more, canceled without a window; more than the maximum: the highest are left out)",
@@ -968,7 +1219,7 @@ static live_motion *stick_motion_sample(motion_state *out) {
     if (!dm_stick_motion_enabled()) { pthread_mutex_unlock(&m->mu); return NULL; }
     uint64_t now = now_ns();
     if (!m->last_ns || now > m->last_ns) {
-        uint64_t keys = atomic_load(&g_axes), script = atomic_load(&g_sc_axes);
+        uint64_t keys = atomic_load(&g_axes), script = atomic_load(&g_sc_axes[0]);
         int32_t x = pick(ax(keys, 2), ax(script, 2)), y = pick(ax(keys, 3), ax(script, 3));
         uint32_t players = pad_sources(0);
         for (int p = 0; p < DM_PLAYERS; p++) if (players >> p & 1) {
@@ -1262,7 +1513,11 @@ static pthread_once_t g_imu_once; static void imu_env_read(void);   // DM_IMU_DE
 // gone, rather than taking the other half's stream mid-game (a jump to another controller's frame)
 static live_motion *six_stream(uint32_t h, npad_ref ref, int pl) {
     int dev = (int)(h >> 16 & 1);
-    if (ref.kind >= KIND_DUAL) return motion_joy_pick(ref.pad, ref.kind == KIND_LEFT ? 0 : ref.kind == KIND_RIGHT ? 1 : dev, NULL);
+    if (ref.kind >= KIND_DUAL) {
+        int side = ref.kind == KIND_LEFT ? 0 : ref.kind == KIND_RIGHT ? 1 : dev;
+        if (ref.kind != KIND_DUAL && side != dev && atomic_load(&g_joy_sides[ref.pad]) != 3 && atomic_load(&g_joy_paired[ref.pad])) return NULL;
+        return motion_joy_pick(ref.pad, side, NULL);
+    }
     if (pl >= 0 && pl < DM_PLAYERS && kind_style(ref, h >> 8 & 0xff) == STYLE_JOYDUAL) {
         uint32_t src = 1u << pl | (pl ? 0 : merged_players());
         pthread_once(&g_motion_once, motion_env);
@@ -1732,8 +1987,16 @@ static uint32_t vib_valid(uint32_t h, int *motor) {
         return pad_sources(r.pad);
     }
     if (type >= 5) {
-        if (r.kind != (type == 5 ? KIND_DUAL : type == 6 ? KIND_LEFT : KIND_RIGHT)) return 0;
-        return 1u << r.pad;
+        uint32_t st = kind_style(r, id);
+        if (type == 5) {
+            if (!(st & STYLE_JOYDUAL)) return 0;
+            if (r.kind == KIND_LEFT && dev) return 0;
+            if (r.kind == KIND_RIGHT && !dev) return 0;
+            return 1u << r.pad;
+        }
+        if (type == 6 && (st & STYLE_JOYLEFT)) return 1u << r.pad;
+        if (type == 7 && (st & STYLE_JOYRIGHT)) return 1u << r.pad;
+        return 0;
     }
     // A full-key handle on an npad that now holds Joy-Cons still reaches them: a game keeps the handles it got before the Joy-Cons connected (Super Mario Odyssey asks for the
     // JoyDual handles when the pair connects, but keeps sending to its full-key ones). Its motor is the Joy-Con of that side; a single Joy-Con takes the handle of its side
@@ -1851,25 +2114,34 @@ HLE_FORCE("_ZN2nn3hid24GetNpadCommunicationModeEv", "wireless communication mode
 HLE_FORCE("_ZN2nn3hid24SetNpadCommunicationModeENS0_21NpadCommunicationModeE", "wireless communication mode; the host only records it", void, h_hid_SetComm, int m) { g_comm_mode = (uint32_t)m; }
 HLE_FORCE("_ZN2nn3hid29GetNpadHandheldActivationModeEv", "handheld activation mode: returns the value that was set", int, h_hid_GetHh, void) { return (int)g_hh_mode; }
 HLE_FORCE("_ZN2nn3hid29SetNpadHandheldActivationModeENS0_26NpadHandheldActivationModeE", "handheld activation mode; the host only records it", void, h_hid_SetHh, int m) { g_hh_mode = (uint32_t)m; }
-HLE_FORCE("_ZN2nn3hid28SetNpadJoyAssignmentModeDualERKj", "Joy-Con dual assignment: the Joy-Cons of the npad are one controller", void, h_hid_JoyDual, const uint32_t *id) { joy_assign(*id, 0, 0); }
+HLE_FORCE("_ZN2nn3hid28SetNpadJoyAssignmentModeDualERKj", "Joy-Con dual assignment: the Joy-Cons of the npad are one controller", void, h_hid_JoyDual, const uint32_t *id) { joy_assign(*id, 0, 0); seats_check(); }
 HLE_FORCE("_ZN2nn3hid30SetNpadJoyAssignmentModeSingleERKjNS0_17NpadJoyDeviceTypeE", "Joy-Con single assignment (left or right given): that Joy-Con stays on the npad", void, h_hid_JoySingleT, const uint32_t *id, int t) { joy_assign(*id, 1, t == 1 ? 2 : 1); }
 HLE_FORCE("_ZN2nn3hid30SetNpadJoyAssignmentModeSingleEPjRKjNS0_17NpadJoyDeviceTypeE", "Joy-Con single assignment (returning the other half's npad)", int, h_hid_JoySingleOut, uint32_t *out, const uint32_t *id, int t) {
     joy_assign(*id, 1, t == 1 ? 2 : 1);
-    int q = *id < DM_PLAYERS && joy_active((int)*id) && joy_split((int)*id) ? split_target((int)*id) : -1;
-    if (out) *out = q >= 0 ? (uint32_t)q : *id;
+    npad_ref r = *id < DM_PLAYERS ? npad_resolve(*id) : (npad_ref){-1, KIND_NONE};
+    int p = r.pad, q = p >= 0 && joy_active(p) && joy_split(p) ? split_target(p) : -1;
+    if (out) *out = q >= 0 ? player_seat(q) : *id;
     return q >= 0; }
 // Merging two single Joy-Cons: when they are the two halves of a pair the game split (single assignment on the pad's npad, the other half on its split target), the pair is one dual
-// npad again on the pad's own npad. Two Joy-Cons of different pads (split on the controllers, SL + SR) are joined there (s2_gesture / jc1_gesture), not here: left as they are,
-// reported as merged
+// npad again on the first npad named. Two Joy-Cons of different pads (split on the controllers, SL + SR) are joined there (s2_gesture / jc1_gesture), not here: left as they are,
+// reported as merged. An npad without a controller returns the Switch's not-connected error (on which Switch Sports Resort swaps the other npad's controller in, main+0x3360f90)
+#define RES_NPAD_NOT_CONNECTED 0x58ccau
 HLE_FORCE("_ZN2nn3hid23MergeSingleJoyAsDualJoyERKjS2_", "merge single Joy-Cons: a pair the game split joins back into one dual npad", Result, h_hid_Merge, const uint32_t *a, const uint32_t *b) {
     if (!a || !b) return RES_OK;
     for (int p = 0; p < DM_PLAYERS; p++) if (joy_active(p) && joy_split(p)) {
         int q = split_target(p);
-        if (q >= 0 && (((uint32_t)p == *a && (uint32_t)q == *b) || ((uint32_t)p == *b && (uint32_t)q == *a))) {
-            LOG("hid: merge npads %u and %u: player %d's Joy-Cons are one controller again (npad %d)", *a, *b, p + 1, p);
-            joy_assign((uint32_t)p, 0, 0);
+        uint32_t ps = player_seat(p), qs = q >= 0 ? player_seat(q) : 0;
+        if (q >= 0 && ((ps == *a && qs == *b) || (ps == *b && qs == *a))) {
+            LOG("hid: merge npads %u and %u: player %d's Joy-Cons are one controller again (npad %u)", *a, *b, p + 1, *a);
+            joy_assign(ps, 0, 0);
+            if (ps != *a) npad_swap(*a, *b);   // the pair sits on the first npad named, as the game continues with that one
             return RES_OK;
         }
+    }
+    npad_ref ra = npad_resolve(*a), rb = npad_resolve(*b);
+    if (ra.kind == KIND_NONE || rb.kind == KIND_NONE) {
+        LOG("hid: merge npads %u and %u: no controller on npad %#x", *a, *b, ra.kind == KIND_NONE ? *a : *b);
+        return RES_NPAD_NOT_CONNECTED;
     }
     LOG("hid: merge npads %u and %u: not the two halves of one split pair here: left as they are", *a, *b);
     return RES_OK;

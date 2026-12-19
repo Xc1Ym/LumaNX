@@ -114,6 +114,13 @@ dm/third_party/ryujinx/*/InstEmitSurface.cs	shader:image_atomic*	surface instruc
 dm/third_party/ryujinx/*/InstEmitSurface.cs	shader:texture_write	surface instructions: image loads, stores and atomics
 dm/third_party/ryujinx/*/InstEmitSurface.cs	shader:binding:img	surface instructions: image loads, stores and atomics
 dm/third_party/ryujinx/*/BindlessElimination.cs	shader:note:texture handle*	bindless texture handles
+dm/third_party/ryujinx/*/GlobalToStorage.cs	shader:binding:sbuf*	global-memory to storage-buffer lowering
+dm/third_party/ryujinx/*/GlobalToStorage.cs	shader:binding:ubo_ptr	global-memory to storage-buffer lowering
+dm/third_party/ryujinx/*/GlobalToStorage.cs	shader:binding:gmem_map	raw global-memory fallback lowering
+dm/third_party/ryujinx/*/Utils.cs	shader:binding:sbuf*	shared SSA optimizer queries (GlobalToStorage, BindlessElimination, BindlessToArray)
+dm/third_party/ryujinx/*/Utils.cs	shader:binding:ubo_ptr	shared SSA optimizer queries (GlobalToStorage, BindlessElimination, BindlessToArray)
+dm/third_party/ryujinx/*/Utils.cs	shader:binding:gmem_map	shared SSA optimizer queries (GlobalToStorage, BindlessElimination, BindlessToArray)
+dm/third_party/ryujinx/*/Utils.cs	shader:note:texture handle*	shared SSA optimizer queries (GlobalToStorage, BindlessElimination, BindlessToArray)
 dm/third_party/ryujinx/*/InstEmitTexture*.cs	shader:binding:tex	texture instructions
 dm/third_party/ryujinx/*/InstEmitMemory.cs	shader:buffer_atomic	global and shared memory, buffer atomics
 dm/third_party/ryujinx/*	shader:stage:*	fallback: any other translator change
@@ -205,6 +212,7 @@ dm/host/pad_apple.h	hle:*hid*	controller face buttons and player lights from Gam
 dm/host/pad_hid.h	hle:*hid*	raw HID gamepad button and stick maps
 dm/host/pad_hid_mac.h	hle:*hid*	raw HID gamepads on the Mac: discovery, reports, players
 dm/host/pad_steam.h	hle:*hid*	Valve's Steam Controller: its reports and commands over USB, its receiver and Bluetooth LE
+dm/host/pad_ds3.h	hle:*hid*	Sony's DualShock 3 over USB: operational mode, report 0x01 decoder, and player lights output report
 dm/host/pad_gip.h	hle:*hid*	wired Xbox One (GIP) USB controller protocol and button maps
 dm/host/pad_gip_mac.h	hle:*hid*	wired Xbox One and Xbox 360 USB controllers on the Mac
 dm/host/pad_xusb.h	hle:*hid*	wired Xbox 360 (XUSB) USB controller protocol and button maps
