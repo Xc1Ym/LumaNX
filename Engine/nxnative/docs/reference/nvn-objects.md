@@ -220,6 +220,14 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Check:** `check_t_vpool_first_map` (a 4,000-entry pool, IDs 4095 and 300). In the game, Super Mario Party's opening, `sampler ID 4095 outside the pool (capacity 4000)`, no red line.
 - **Found on:** Super Mario Party (`010036B0034E4000`, no profile yet), [#2513](https://github.com/seedds/nxnative/issues/2513): one sampler pool of 4,000 entries.
 
+### All-ones sentinel texture and sampler IDs in full-capacity pools
+
+- **Symptom:** `[RED] texture ID 1048575 not registered` and `[RED] sampler ID 4095 not registered` logged once when entering 3D scenes, with no missing geometry or visual defects.
+- **Cause:** a game allocates full-capacity NVN descriptor pools (`n = 1,048,576` textures, `n = 4,096` samplers) and binds the all-ones sentinel combined handle `0xFFFFFFFF` (`tid = 0xFFFFF = 1,048,575`, `sid = 0xFFF = 4,095`) to unused slots without registering them. Because `1,048,575 < g_tpool_n` and `4,095 < g_spool_n`, the out-of-pool check in `tex_by_id_ref` and `samp_by_id` did not catch them, even though those sentinel slots were unregistered.
+- **Fix:** general (`host`), in `tex_by_id_ref` and `samp_by_id` (`dm/gfx/nvn/nvn_mtl.m`): when `tid == 0xfffff` or `sid == 0xfff` is unregistered, treat it as an empty slot and log once without raising `[RED]` (registered descriptors at those slots still resolve normally, and any other unregistered ID inside the pool still reports `[RED]`).
+- **Check:** `check_t_vpool_first_map` verifies full-capacity pools (`1048576` textures, `4096` samplers) treat unregistered `1048575` / `4095` as empty slots without `[RED]` while keeping unregistered ID `300` red.
+- **Found on:** [GOD EATER™ 3](../../dm/games/01001C700873E000/README.md#found-on-this-game) (`v720896` / `2.5.1`): allocates `n = 1,048,576` texture and `n = 4,096` sampler pools; zero `[RED]` lines after the fix.
+
 ### The reserved sampler at pool slot zero
 
 - **Symptom:** thin strokes disappear from UI text. Fragment shader `bfd75fb65cc56ac0` samples a 1024×1024 glyph atlas with sampler ID 0. A Mac comparison in [#3049](https://github.com/seedds/nxnative/issues/3049) restored the strokes with linear filtering.
@@ -1725,3 +1733,35 @@ The MKW NSP folder's `0400C3F00006E000-work/analysis/dirty-range-cache-20261117/
 - **Cause:** Switch 2 NVN2 exposes fast-clear index registration hints, a `max_entries` getter/setter on `NVNdlssNetworkBuilder` (default 1), and the 13 `NVNdirtyTileMapParameters` setters/getters plus `ComputeDirtyTileMap[Ex]` for UI/compositor dirty-tile tracking (verified against `sdk` v20.5.15 and Snowdrop's `MR_NVN_RenderContext::CalculateDirtyTileMask`).
 - **Fix:** general, in `dm/gfx/nvn/nvn_obj.h` and `dm/gfx/nvn/hle_nvn.c`: implement all 5 `nvnDeviceRegisterFastClear*Index` hints returning `0`, store `max_entries` (default `1`) on `dlss_builder_t` with `nvnDlssNetworkBuilderGetMaxEvaluationEntries`, and implement all 13 `nvnDirtyTileMapParameters*` functions plus `nvnCommandBufferComputeDirtyTileMap[Ex]` emitting conservative all-dirty `OP_CLEAR_BUF` fills on the destination mask and stats buffers.
 - **Found on:** [Star Wars Outlaws](../../dm/games/0400FED0215A4000/README.md#found-on-this-game) (`v0` / `1.0.6`).
+
+### NVN2 Ampere bindless UBO handles and `MultiDrawMeshTasks3DIndirect`
+
+- **Symptom:** Switch 2 NVN2 games that bind uniform buffers via `nvnDeviceGetUniformBufferHandle` render solid white (broken bindless CB reads), or log `[RED] nvnCommandBufferMultiDrawMeshTasks3DIndirect` / `nvnCommandBufferMultiDrawMeshTasksIndirect` unimplemented.
+- **Cause:** `nvnDeviceGetUniformBufferHandle(d, addr, size)` did not pack the Ampere bindless CB descriptor format expected by NVN2 shaders, and the indirect multi-draw mesh-task entry points were still routed to the red-reporting stub.
+- **Fix:** general (`host`), in `dm/gfx/nvn/hle_nvn.c`: pack the Ampere bindless CB descriptor handle in `nvnDeviceGetUniformBufferHandle`, and implement `nvnCommandBufferMultiDrawMeshTasksIndirect` and `nvnCommandBufferMultiDrawMeshTasks3DIndirect`.
+- **Check:** verified live on [Assassin's Creed Shadows](../../dm/games/04008150213A2000/README.md#found-on-this-game) (resolved solid-white output and zero unimplemented mesh-task `[RED]` lines).
+- **Found on:** [Assassin's Creed Shadows](../../dm/games/04008150213A2000/README.md#found-on-this-game) (`v0` / `1.0.21`).
+
+### `nvnCommandBufferFenceSync` and `nvnCommandBufferWaitSync` belong in control memory
+
+- **Symptom:** `CRASH sig=10` (guest stack overflow) in `pthread_once` ← `dm_bigstack_enter_n` with a repeating backtrace `cmd_alloc_slow` ← `h_nvnCommandBufferFenceSync` ← game's `OUT_OF_COMMAND_MEMORY` callback (`main+0x556ec` in Cars 3: Driven to Win) when loading a level.
+- **Cause:** `h_nvnCommandBufferFenceSync` and `h_nvnCommandBufferWaitSync` allocated 16-byte records from command memory via `cmd_alloc`. In real NVN (verified in SDK 1.6.0 `subsdk1` at `0x7c3ec` and `0x7c668`), both functions write 16-byte control-memory tokens (opcodes `5` and `6`) and never touch command memory. When a game's `OUT_OF_COMMAND_MEMORY` callback fences the overflowing command buffer before calling `nvnCommandBufferAddCommandMemory`, allocating from command memory re-entered the callback in infinite recursion.
+- **Fix:** general (`host`, `runtime`) in `dm/gfx/nvn/nvn_obj.h`, `dm/gfx/nvn/hle_nvn.c`, and `dm/gfx/nvn/nvn_queue.inc`: encode `FenceSync` and `WaitSync` as `CTL_SYNC` (kind `2`, `CTL_SYNC_FENCE` / `CTL_SYNC_WAIT`) control-list entries (`cmd_emit_sync`) after closing any open command chunk, preserve them across `ctl_next`, `CallCommands`, `CopyCommands`, and `nvn_rec_linear`, and expand them into `OP_FENCE_SYNC` / `OP_WAIT_SYNC` nodes in `nq_flatten`.
+- **Check:** `dm/gfx/tests/t_nvn.c` verifies `FenceSync` inside an `OUT_OF_COMMAND_MEMORY` callback before `AddCommandMemory`, plus `WaitSync`, `CallCommands`, `CopyCommands`, and `nvn_rec_linear`.
+- **Found on:** [Cars 3: Driven to Win](../../dm/games/0100744001588000/README.md#found-on-this-game) (`v131072` / `1.0.2`).
+
+### Large `nvnCommandBufferUpdateUniformBuffer` calls split to `MIN_COMMAND_SIZE`
+
+- **Symptom:** `[nvn] command memory: the game's callback did not add enough (..., need 1880 bytes), using a host-lent segment` followed by `[RED] NVN command memory: a recording ran short at the very end of the game's memory with no byte of its own there; the segment the host lends it is never reclaimed`, leaking 256 KB host-lent segments continuously during gameplay.
+- **Cause:** `h_nvnCommandBufferUpdateUniformBuffer` allocated `24 + n` bytes as one contiguous command record. Real Tegra NVN splits inline pushbuffer updates across command-memory segments so no single allocation exceeds `NVN_DEVICE_INFO_COMMAND_BUFFER_MIN_COMMAND_SIZE` (`512` B). A ring-buffer callback that wraps to offset `0` only when `remaining < minCommandSize` (`main+0x55764` in Cars 3: Driven to Win) re-grants a `512..1879` B tail instead of wrapping when asked for `1880` B; the host then lent a 256 KB segment whose `used` count exceeded the tail length and underflowed the ring's `capacity - write_pos` calculation.
+- **Fix:** general (`host`, `runtime`) in `dm/gfx/nvn/hle_nvn.c`: when an `nvnCommandBufferUpdateUniformBuffer` payload does not fit in the current segment and `n > 480`, split it into chunks so each `cmd_alloc` either fills the remaining segment (when `avail >= 512`) or requests at most `504` B (`<= 512` B `MIN_COMMAND_SIZE`), keeping the single-record fast path whenever the full update fits.
+- **Check:** `dm/gfx/tests/t_nvn.c` exercises an overflowing 1,856 B `UpdateUniformBuffer` against an 832 B ring tail with a `remaining < 512`-wrapping callback, verifying zero host-lent segments and intact uniform contents after GPU replay.
+- **Found on:** [Cars 3: Driven to Win](../../dm/games/0100744001588000/README.md#found-on-this-game) (`v131072` / `1.0.2`).
+
+### NVN2 DLSS builder getters (`nvnDlssNetworkBuilderGetMethod` and `nvnDlssNetworkBuilderGetFlags`)
+
+- **Symptom:** `[RED] NVN unimplemented function called: nvnDlssNetworkBuilderGetMethod` and `nvnDlssNetworkBuilderGetFlags` at boot when a Switch 2 game queries its `NVNdlssNetworkBuilder` before initializing the DLSS network.
+- **Cause:** `dm/gfx/nvn/hle_nvn.c` already stored `method` and `flags` on `dlss_builder_t` via `SetMethod` and `SetFlags`, but had not registered the corresponding getters (`GetMethod`, `GetFlags`).
+- **Fix:** general (`host`, `runtime`) in `dm/gfx/nvn/hle_nvn.c`: implement `nvnDlssNetworkBuilderGetMethod` (returning `b->method`) and `nvnDlssNetworkBuilderGetFlags` (returning `b->flags`).
+- **Check:** `dm/gfx/tests/t_dlss_scaler.m` verifies `SetMethod`/`GetMethod` and `SetFlags`/`GetFlags` round-trips, and live boot on [FATAL FRAME II: Crimson Butterfly REMAKE](../../dm/games/04005550254B8000/README.md#found-on-this-game) clears both `[RED]` lines.
+- **Found on:** [FATAL FRAME II: Crimson Butterfly REMAKE](../../dm/games/04005550254B8000/README.md#found-on-this-game) (`v524288` / `1.04.00`).

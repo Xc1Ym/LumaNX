@@ -15,9 +15,9 @@ _Static_assert(sizeof(pvm_block) == 48, "pvm_block: dmsh_pvm.py dm_pv_draw's lay
 typedef struct {
     int on, miss;
     uint32_t prims, groups_x, instances;
-    uint64_t block, ind_grid, mdx_cnt;
+    uint64_t ind_grid, mdx_cnt, ib_guest, ib_len, ib_pgen;
     int mdx_i;
-    pvm_block tpl;   // template for fast multi-draw chaining (pvm_mdx_next)
+    pvm_block tpl;   // draw descriptor template (written to arena in pv_mesh_encode, also reused by pv_mdx_next)
     __unsafe_unretained id<MTLFunction> mfn;
     __unsafe_unretained id<MTLRenderPipelineState> ps;
 } pvm_state;
@@ -253,14 +253,18 @@ static uint32_t pv_mdx_extra_bst(const prog_t *const bst[5], const p_draw *dw, c
 }
 
 // Fast multi-draw chaining for consecutive indirect-count pv_mesh draws in the same open pass.
-static struct { const uint8_t *next; const void *enc; uint64_t cnt, pass; int i; uint32_t prims, extra; pvm_block tpl; } g_pvm_mdxc;
+static struct { const uint8_t *next; const void *enc; uint64_t cnt, pass, ibuf; int i; uint32_t prims, words; pvm_block tpl; } g_pvm_mdxc;
 
 static int pv_mdx_next(const p_draw *dw, const p_draw_idx *di) {
     uint64_t cnt = dw ? dw->mdi_cnt : di->mdi_cnt; int i = dw ? dw->mdi_i : di->mdi_i;
+    int prim = dw ? dw->prim : di->prim;
+    uint32_t isz = di ? (1u << di->itype) : 0u;
+    uint64_t ibuf = di ? di->ibuf : 0;
     if (!g_pvm_mdxc.next || g_pvm_mdxc.next != g_exec_cur || !g_enc || g_pvm_mdxc.enc != (__bridge const void *)g_enc
-        || g_pvm_mdxc.pass != g_stat_pass || g_pvm_mdxc.cnt != cnt || g_pvm_mdxc.i + 1 != i || passdump()) return 0;
+        || g_pvm_mdxc.pass != g_stat_pass || g_pvm_mdxc.cnt != cnt || g_pvm_mdxc.i + 1 != i
+        || g_pvm_mdxc.tpl.prim != (uint32_t)prim || g_pvm_mdxc.tpl.itype != isz || g_pvm_mdxc.ibuf != ibuf || passdump()) return 0;
     uint64_t out = 0;
-    if (!mdx_find_ex(dw ? dw->ind : di->ind, cnt, g_pvm_mdxc.extra, &out) || !out) return 0;
+    if (!mdx_find_ex(dw ? dw->ind : di->ind, cnt, g_pvm_mdxc.words, &out) || !out) return 0;
     pvm_block blk = g_pvm_mdxc.tpl; blk.ind = out;
     __unsafe_unretained id<MTLBuffer> bb; arena_at at = arena_take_u(sizeof blk, &bb); (void)bb;
     memcpy(at.cpu, &blk, sizeof blk);
@@ -285,84 +289,86 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     uint32_t P = vs->rf.pvm_prims;
     int prim = dw ? dw->prim : di->prim;
     uint32_t isz = di ? (1u << di->itype) : 0u;
-    int restart = di && S.restart.on;
-    // Indexed triangle strip with primitive restart needs strip-parity reset at restarts: split on CPU via tri_restart_active when direct.
-    if (di && prim == 5 && restart && !di->ind) {
-        if (tri_restart_active(di)) {
+    int restart = di && S.restart.on && (uint64_t)S.restart.index < (1ull << (8u * isz));
+    // Indexed triangle strip with primitive restart needs strip-parity reset at restarts: split on CPU when direct and host-readable.
+    if (di && prim == 5 && restart && !di->ind && !di->mdi_cnt && di->count > 0) {
+        if (g_nubd) ubd_land();
+        const uint8_t *raw = index_cpu_view_(di, 1);
+        if (raw && tri_restart_present(di, raw, (int)isz, S.restart.index)) {
             // Re-run each restart-free sub-strip cleanly through pv_mesh_draw with restart off
-            const uint32_t ri_mask = isz == 1 ? UINT8_MAX : isz == 2 ? UINT16_MAX : UINT32_MAX;
-            const uint32_t ri_val = S.restart.index & ri_mask;
-            uint64_t ib_bytes = (uint64_t)di->count * isz;
-            if (nvn_host_readable(di->ibuf, ib_bytes)) {
-                const uint8_t *raw = (const uint8_t *)(uintptr_t)di->ibuf;
-                int save_r = S.restart.on; S.restart.on = 0;
-                int run0 = 0;
-                for (int k = 0; k <= di->count; k++) {
-                    uint32_t v = k < di->count ? (isz == 1 ? raw[k] : isz == 2 ? ((const uint16_t *)raw)[k] : ((const uint32_t *)raw)[k]) : ri_val;
-                    if (v == ri_val) {
-                        if (k - run0 >= 3) { p_draw_idx sub = *di; sub.ibuf = di->ibuf + (uint64_t)run0 * isz; sub.count = k - run0; pv_mesh_draw(pr, NULL, &sub); }
-                        run0 = k + 1;
-                    }
+            const uint32_t ri_val = S.restart.index;
+            int save_r = S.restart.on; S.restart.on = 0;
+            int run0 = 0;
+            for (int k = 0; k <= di->count; k++) {
+                uint32_t v = k < di->count ? (isz == 1 ? raw[k] : isz == 2 ? ((const uint16_t *)raw)[k] : ((const uint32_t *)raw)[k]) : ri_val;
+                if (v == ri_val) {
+                    if (k - run0 >= 3) { p_draw_idx sub = *di; sub.ibuf = di->ibuf + (uint64_t)run0 * isz; sub.count = k - run0; pv_mesh_draw(pr, NULL, &sub); }
+                    run0 = k + 1;
                 }
-                S.restart.on = save_r;
-                return 1;
             }
+            S.restart.on = save_r;
+            return 1;
         }
     }
+    if (g_enc && g_pass_vbar) rp_end();   // an in-pass vertex barrier does not order mesh stages
     uint64_t ia = dw ? dw->ind : di->ind;
     uint64_t mdx_cnt = dw ? dw->mdi_cnt : di->mdi_cnt;
     uint32_t extra = ((uint32_t)prim << 4) | (P << 8) | (mdx_cnt ? 0u : 8u);
     if (ia && mdx_cnt && pv_mdx_next(dw, di)) return 1;
     g_pvm_mdxc.next = NULL;
 
-    uint64_t ib_gpu = 0;
-    if (di) {
-        void *mb; uint64_t mo;
-        uint64_t ib_len = ia ? 0 : (uint64_t)di->count * isz;
-        if (ia) {
-            // Indirect indexed draw: resolve the pool containing di->ibuf (firstIndex is added in dm_pvm).
-            if (!mtl_gpu_addr(di->ibuf, isz, &mb, &mo, &ib_gpu)) PVM_NO("indirect index buffer not in GPU memory");
-        } else {
-            if (!mtl_gpu_addr(di->ibuf, ib_len, &mb, &mo, &ib_gpu)) PVM_NO("index buffer not in GPU memory");
-        }
+    uint32_t draw_cnt = (uint32_t)(dw ? dw->count : di->count);
+    uint32_t groups_x = 0, instances = 0;
+    if (!ia) {
+        uint32_t nprims = pvm_nprims(prim, draw_cnt);
+        instances = (uint32_t)(dw ? dw->instances : di->instances);
+        if (!nprims || !instances) return 1;
+        groups_x = (nprims + P - 1u) / P;
     }
-    uint32_t ri_mask = isz == 1 ? UINT8_MAX : isz == 2 ? UINT16_MAX : UINT32_MAX;
+    if (__builtin_expect(atomic_load_explicit(&g_big_chunked_n, memory_order_relaxed) != 0, 0)) big_prepare_draw(pr, di);
+
+    uint64_t ib_gpu = 0, ib_guest = di ? di->ibuf : 0, ib_len = 0, ib_pgen = 0;
+    if (di) {
+        if (ia) {
+            // Indirect indexed draw: firstIndex/count live on GPU, so resolve with MTL_LEN_UNKNOWN (matching draw_issue)
+            // to build a contiguous sparse REACH_SPAN or promote a chunked big pool instead of clamping to one segment/chunk.
+            ib_len = MTL_LEN_UNKNOWN;
+            if (!ib_gpu_addr_why(di->ibuf, MTL_LEN_UNKNOWN, &ib_gpu, NULL, "indirect index buffer")) PVM_NO("indirect index buffer not in GPU memory");
+        } else {
+            ib_len = (uint64_t)di->count * isz;
+            if (!ib_gpu_addr(di->ibuf, ib_len, &ib_gpu, NULL)) PVM_NO("index buffer not in GPU memory");
+        }
+        ib_pgen = pool_gen_cur();
+    }
     pvm_block blk = {
         .ib = ib_gpu,
         .ind = 0,
         .itype = isz,
         .prim = (uint32_t)prim,
         .first = dw ? (uint32_t)dw->first : 0u,
-        .count = (uint32_t)(dw ? dw->count : di->count),
+        .count = draw_cnt,
         .base_vertex = di ? di->base_vertex : 0,
         .base_instance = (uint32_t)(dw ? dw->base_instance : di->base_instance),
         .restart = (uint32_t)restart,
-        .ri = S.restart.index & ri_mask,
+        .ri = restart ? S.restart.index : 0u,
     };
     uint64_t ind_grid = 0;
-    uint32_t groups_x = 0, instances = 0;
     if (ia) {
         uint64_t key_cnt = mdx_cnt ? mdx_cnt : ia;
+        uint32_t words = (dw ? 4u : 5u) | extra;
         uint64_t out = 0;
-        if (!mdx_find_ex(ia, key_cnt, extra, &out)) {
+        if (!mdx_find_ex(ia, key_cnt, words, &out)) {
             mdx_run_ex(dw, di, extra);
-            mdx_find_ex(ia, key_cnt, extra, &out);
+            mdx_find_ex(ia, key_cnt, words, &out);
         }
         if (!out) PVM_NO("indirect draw arguments not in GPU memory");
         blk.ind = out;
         ind_grid = out + 32;
-    } else {
-        uint32_t nprims = pvm_nprims(prim, blk.count);
-        instances = (uint32_t)(dw ? dw->instances : di->instances);
-        if (!nprims || !instances) return 1;
-        groups_x = (nprims + P - 1u) / P;
     }
-    __unsafe_unretained id<MTLBuffer> bb; arena_at at = arena_take_u(sizeof blk, &bb); (void)bb;
-    memcpy(at.cpu, &blk, sizeof blk);
     g_pvm = (pvm_state){
         .on = 1, .prims = P, .groups_x = groups_x, .instances = instances,
-        .block = at.gpu, .ind_grid = ind_grid, .mdx_cnt = mdx_cnt, .mdx_i = dw ? dw->mdi_i : di->mdi_i,
-        .tpl = blk, .mfn = mfn,
+        .ind_grid = ind_grid, .mdx_cnt = mdx_cnt, .ib_guest = ib_guest, .ib_len = ib_len, .ib_pgen = ib_pgen,
+        .mdx_i = dw ? dw->mdi_i : di->mdi_i, .tpl = blk, .mfn = mfn,
     };
     draw(dw, di);
     int miss = g_pvm.miss;
@@ -377,16 +383,25 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
 
 static void pv_mesh_encode(id<MTLRenderCommandEncoder> en_) {
     id<MTL4RenderCommandEncoder> en = (id<MTL4RenderCommandEncoder>)en_;
+    if (g_pvm.ib_guest && pool_gen_cur() != g_pvm.ib_pgen) {
+        uint64_t ib_gpu = 0;
+        if (ib_gpu_addr_why(g_pvm.ib_guest, g_pvm.ib_len, &ib_gpu, NULL, g_pvm.ib_len == MTL_LEN_UNKNOWN ? "indirect index buffer" : NULL)) {
+            g_pvm.tpl.ib = ib_gpu;
+            g_pvm.ib_pgen = pool_gen_cur();
+        }
+    }
+    __unsafe_unretained id<MTLBuffer> bb; arena_at at = arena_take_u(sizeof g_pvm.tpl, &bb); (void)bb;
+    memcpy(at.cpu, &g_pvm.tpl, sizeof g_pvm.tpl);
     enc_r_mesh_table(en);
-    enc_r_vbuf(en, DMSH_PVM_DRAW_SLOT, g_pvm.block);
+    enc_r_vbuf(en, DMSH_PVM_DRAW_SLOT, at.gpu);
     MTLSize tm = MTLSizeMake(3u * g_pvm.prims, 1, 1);
     if (g_pvm.ind_grid) {
         za_check(g_pvm.ind_grid, "indirect mesh draw record", -1);
         [en drawMeshThreadgroupsWithIndirectBuffer:g_pvm.ind_grid threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:tm];
         if (g_pvm.mdx_cnt) {
             const uint8_t *next = g_mdx_range ? g_exec_cur : g_exec_next;
-            uint32_t extra = (g_pvm.tpl.prim << 4) | (g_pvm.prims << 8);
-            g_pvm_mdxc = !next ? (typeof(g_pvm_mdxc)){0} : (typeof(g_pvm_mdxc)){next, (__bridge const void *)en, g_pvm.mdx_cnt, g_stat_pass, g_pvm.mdx_i, g_pvm.prims, extra, g_pvm.tpl};
+            uint32_t words = (g_pvm.tpl.itype ? 5u : 4u) | (g_pvm.tpl.prim << 4) | (g_pvm.prims << 8);
+            g_pvm_mdxc = !next ? (typeof(g_pvm_mdxc)){0} : (typeof(g_pvm_mdxc)){next, (__bridge const void *)en, g_pvm.mdx_cnt, g_stat_pass, g_pvm.ib_guest, g_pvm.mdx_i, g_pvm.prims, words, g_pvm.tpl};
         }
     } else {
         [en drawMeshThreadgroups:MTLSizeMake(g_pvm.groups_x, g_pvm.instances, 1) threadsPerObjectThreadgroup:MTLSizeMake(1, 1, 1) threadsPerMeshThreadgroup:tm];
