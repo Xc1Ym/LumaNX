@@ -141,6 +141,13 @@ from fontTools.pens import momentsPen
 from fontTools.feaLib import lexer
 assert calcCubicBounds((0,0),(1,1),(2,1),(3,0)) == (0,0,3,0.75)
 c=Context(dict(schema=1,operation='preflight',resources=str(resources),privateRoot=sys.argv[2]))
+# A Python zstd round trip alone does not exercise dmhost's dlopen path.
+import ctypes
+decoder=c.runtime/'lib/libzstd.1.dylib'
+assert decoder.is_file() and decoder.resolve().is_relative_to(c.runtime.resolve()), decoder
+lib=ctypes.CDLL(str(decoder))
+for symbol in ('ZSTD_createDCtx','ZSTD_freeDCtx','ZSTD_DCtx_setParameter','ZSTD_decompressDCtx','ZSTD_isError'):
+    getattr(lib,symbol)
 paths=[sys.executable,sys.base_prefix,capstone.__file__,lz4.block.__file__,fontTools.__file__,zbic.__file__]
 assert all(Path(p).resolve().is_relative_to(c.runtime.resolve()) for p in paths),paths
 assert lz4.block.decompress(lz4.block.compress(b'portable'))==b'portable'
@@ -164,6 +171,8 @@ for name,args in [('spirv-cross',['--revision']),('zstd',['--version'])]:
 print(json.dumps(dict(python=sys.version.split()[0],paths=paths)))
 '''
         env=dict(os.environ,PATH='/usr/bin:/bin:/usr/sbin:/sbin',PYTHONHOME='/invalid-builder-python',PYTHONPATH='/invalid-builder-modules',PYTHONNOUSERSITE='1',PYTHONDONTWRITEBYTECODE='1')
+        # A developer's local library override must not mask packaging errors.
+        env = {k: v for k, v in env.items() if not k.startswith('DYLD_')}
         result=subprocess.run([resources/'Runtime/python/bin/python3','-B','-I','-c',script,str(resources),str(private)],env=env,text=True,capture_output=True,timeout=100)
         assert result.returncode==0,result.stderr+'\n'+result.stdout
         report=json.loads(result.stdout)
