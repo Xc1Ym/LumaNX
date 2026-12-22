@@ -14,6 +14,20 @@ def python_tool_files(repo, entry, roots):   # transitive repository imports, in
     return sorted(seen)
 
 
+def layer_tool_files(repo, api):   # transitive repo imports of dm/gfx/tools/<api>_shaders.py plus Mac min-OS flags read by dmsh_chain
+    files = python_tool_files(repo, f'dm/gfx/tools/{api}_shaders.py', ('dm/gfx/tools', 'dm/ios/tools', 'dm/tools')) + [repo / 'dm/mac/min_os.mk']
+    if api == 'vk': files.extend(sorted(p for p in (repo / 'dm/gfx/tools/smolv').glob('*') if p.is_file()))
+    return files
+
+
+def rewriter_tool_files(repo, extra_entries=()):   # transitive repo imports of patch_nso.py, shared patch modules, and caller-selected patch files
+    entries = ['dm/tools/patch_nso.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', *extra_entries]
+    seen = set()
+    for entry in entries:
+        seen.update(python_tool_files(repo, entry, ('dm/tools',)))
+    return sorted(seen)
+
+
 def shader_split_files(repo):
     files = python_tool_files(repo, 'dm/gfx/tools/shader_split.py', ('dm/gfx/tools', 'dm/tools', 'dm/games'))
     # The import walker follows flat modules. EASF is a package; Yaz0 and LZHAM compile C/C++ sources on demand.

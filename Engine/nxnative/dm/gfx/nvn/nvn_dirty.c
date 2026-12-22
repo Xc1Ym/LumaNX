@@ -83,8 +83,10 @@ static int live_at(int i) { return atomic_load_explicit(&rg(i)->live, memory_ord
 // registered again over other memory (add_range picks the first free slot, so the one just retired), read the new pool's end with the old start: the page index went past the
 // arrays (the fault hook wrote there), or a dirty check read the old born with the new zeroed generations and called a written page clean (PR #2225 follow-up; t_dirty_reuse).
 // Both sides are seq_cst: the pin is counted before live is read, and nvn_dirty_remove_range clears live before add_range reads the count, so either add_range sees the pin and
-// waits, or this reader sees live clear (or set again, with the new pool's fields complete). Returns 0, unpinned, when the slot is not live. Usable in the signal handler
+// skips/waits on the slot, or this reader sees live clear (or set again, with the new pool's fields complete). A relaxed pre-check skips stale kept handles on retired slots without
+// bouncing pins. Returns 0, unpinned, when the slot is not live. Usable in the signal handler
 static int pin(range_t *r) {
+    if (!atomic_load_explicit(&r->live, memory_order_relaxed)) return 0;
     atomic_fetch_add(&r->pins, 1);
     if (atomic_load(&r->live)) return 1;
     atomic_fetch_sub_explicit(&r->pins, 1, memory_order_release); return 0;
@@ -192,16 +194,21 @@ enum { DLOG_N = 4096, DLOG_MASK = DLOG_N - 1 };
 typedef struct { _Atomic uint64_t seq; _Atomic uintptr_t page; } dlog_ent;
 static dlog_ent g_dlog[DLOG_N];
 static _Atomic uint64_t g_dlog_head;
-static void dlog_record(uintptr_t page) {
+static dlog_ent g_sp_dlog[DLOG_N];
+static _Atomic uint64_t g_sp_dlog_head;
+static void dlog_record_into(dlog_ent *ring, _Atomic uint64_t *head, uintptr_t page) {
     // Release-fetch_add publishes prior r->gen[p] and r->max_gen stores before a reader can observe this ticket in head.
-    uint64_t s = atomic_fetch_add_explicit(&g_dlog_head, 1, memory_order_release);
-    dlog_ent *e = &g_dlog[s & DLOG_MASK];
+    uint64_t s = atomic_fetch_add_explicit(head, 1, memory_order_release);
+    dlog_ent *e = &ring[s & DLOG_MASK];
     atomic_store_explicit(&e->seq, 0, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&e->page, page, memory_order_relaxed);
     atomic_store_explicit(&e->seq, s + 1, memory_order_release);
 }
+static void dlog_record(uintptr_t page) { dlog_record_into(g_dlog, &g_dlog_head, page); }
+static void sp_dlog_record(uintptr_t page) { dlog_record_into(g_sp_dlog, &g_sp_dlog_head, page); }
 uint64_t nvn_dirty_log_now(void) { return atomic_load_explicit(&g_dlog_head, memory_order_acquire); }
+uint64_t nvn_dirty_sparse_log_now(void) { return atomic_load_explicit(&g_sp_dlog_head, memory_order_acquire); }
 uint64_t nvn_dirty_adds(void) { return atomic_load_explicit(&g_adds_total, memory_order_acquire); }
 enum { ADDLOG_N = 64, ADDLOG_MASK = ADDLOG_N - 1 };
 static uintptr_t g_add_log[ADDLOG_N][2];   // under g_slot_mu: [base, end) of each nvn_dirty_add_range
@@ -228,9 +235,9 @@ int nvn_dirty_add_take(uint64_t *cursor, uintptr_t (*ranges)[2], size_t max_rang
     pthread_mutex_unlock(&g_slot_mu);
     return (int)n;
 }
-int nvn_dirty_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
+static int dlog_take_from(const dlog_ent *ring, _Atomic uint64_t *head_p, uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
     uint64_t cur = *cursor;
-    uint64_t head = atomic_load_explicit(&g_dlog_head, memory_order_acquire);
+    uint64_t head = atomic_load_explicit(head_p, memory_order_acquire);
     if (head == cur) return 0;
     if (head - cur > DLOG_N || head - cur > max_pages) {
         *cursor = head;
@@ -238,23 +245,29 @@ int nvn_dirty_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
     }
     size_t n = 0;
     for (uint64_t s = cur; s < head; s++) {
-        const dlog_ent *e = &g_dlog[s & DLOG_MASK];
+        const dlog_ent *e = &ring[s & DLOG_MASK];
         uint64_t g1 = atomic_load_explicit(&e->seq, memory_order_acquire);
         if (g1 != s + 1) {
-            *cursor = g1 > s + 1 ? atomic_load_explicit(&g_dlog_head, memory_order_acquire) : s;
+            *cursor = g1 > s + 1 ? atomic_load_explicit(head_p, memory_order_acquire) : s;
             return -1;
         }
         uintptr_t pg = atomic_load_explicit(&e->page, memory_order_relaxed);
         atomic_thread_fence(memory_order_acquire);
         uint64_t g2 = atomic_load_explicit(&e->seq, memory_order_relaxed);
         if (g2 != s + 1) {
-            *cursor = g2 > s + 1 ? atomic_load_explicit(&g_dlog_head, memory_order_acquire) : s;
+            *cursor = g2 > s + 1 ? atomic_load_explicit(head_p, memory_order_acquire) : s;
             return -1;
         }
         pages[n++] = pg;
     }
     *cursor = head;
     return (int)n;
+}
+int nvn_dirty_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
+    return dlog_take_from(g_dlog, &g_dlog_head, cursor, pages, max_pages);
+}
+int nvn_dirty_sparse_log_take(uint64_t *cursor, uintptr_t *pages, size_t max_pages) {
+    return dlog_take_from(g_sp_dlog, &g_sp_dlog_head, cursor, pages, max_pages);
 }
 static void stamp_page(range_t *r, uintptr_t p) {
     uint64_t g = atomic_fetch_add(&g_now, 1) + 1;
@@ -273,14 +286,20 @@ static _Atomic(pthread_t) g_own; static _Atomic uint64_t g_own_writes;
 static void own_note(void) { pthread_t o = atomic_load_explicit(&g_own, memory_order_relaxed); if (o && pthread_equal(o, pthread_self())) atomic_fetch_add(&g_own_writes, 1); }
 void nvn_dirty_own_thread(void) { atomic_store(&g_own, pthread_self()); }
 uint64_t nvn_dirty_own_writes(void) { return atomic_load(&g_own_writes); }
-static _Atomic uint64_t g_sparse_writes, g_shadow_writes;   // writes to watched pages (WATCH_SPARSE / WATCH_SHADOW)
-static void watch_note(range_t *r, uintptr_t p) {
+static _Atomic uint64_t g_sparse_writes, g_sparse_phys_writes, g_shadow_writes;   // writes to watched pages (WATCH_SPARSE / WATCH_SHADOW)
+static void watch_signal(range_t *r, uintptr_t p, int clear) {
     _Atomic uint8_t *w = atomic_load_explicit(&r->watch, memory_order_acquire);
     if (!w) return;
-    uint8_t prev = atomic_exchange_explicit(&w[p], 0, memory_order_acq_rel);
-    if (prev & WATCH_SPARSE) atomic_fetch_add(&g_sparse_writes, 1);
+    uint8_t prev = clear ? atomic_exchange_explicit(&w[p], 0, memory_order_acq_rel)
+                         : atomic_load_explicit(&w[p], memory_order_acquire);
+    if (prev & WATCH_SPARSE) {
+        sp_dlog_record(rb(r) + (p << g_shift));
+        atomic_fetch_add(&g_sparse_writes, 1);
+        atomic_fetch_add(&g_sparse_phys_writes, 1);
+    }
     if (prev & WATCH_SHADOW) atomic_fetch_add(&g_shadow_writes, 1);
 }
+static void watch_note(range_t *r, uintptr_t p) { watch_signal(r, p, 1); }
 static void unprotect_page(range_t *r, uintptr_t p) {   // The caller has already changed the state from PROT to BUSY
     mp(rb(r) + (p << g_shift), g_pg, PROT_READ | PROT_WRITE);
     stamp_page(r, p); watch_note(r, p); own_note();
@@ -383,8 +402,13 @@ void nvn_dirty_add_range(const void *mem, size_t size) {
     atomic_fetch_add(&g_adds_total, 1);
     pthread_mutex_lock(&g_slot_mu);
     int n = atomic_load(&g_nr);
-    int slot = -1;
-    for (int i = 0; i < n; i++) if (!live_at(i)) { slot = i; break; }
+    int slot = -1, pinned_slot = -1;
+    for (int i = 0; i < n; i++) {
+        if (live_at(i)) continue;
+        if (!atomic_load(&rg(i)->pins)) { slot = i; break; }
+        if (pinned_slot < 0) pinned_slot = i;
+    }
+    if (slot < 0 && n >= MAX_RANGE) slot = pinned_slot;
     if (slot < 0) {
         if (n >= MAX_RANGE) {
             int expected = 0;
@@ -525,7 +549,7 @@ void nvn_dirty_close(void) {
         mp(rb(r) + (g_open[s].p << g_shift), (j - s) << g_shift, PROT_READ);   // protected again first: a write from here on faults as usual, and the bytes stay as hashed below
         for (size_t k = s; k < j; k++) atomic_store(&r->state[g_open[k].p], PG_PROT);
         for (size_t k = s; k < j; k++)
-            if (page_hash((const void *)(rb(r) + (g_open[k].p << g_shift))) != g_open[k].h) { stamp_page(r, g_open[k].p); watch_note(r, g_open[k].p); changed++; }
+            if (page_hash((const void *)(rb(r) + (g_open[k].p << g_shift))) != g_open[k].h) { stamp_page(r, g_open[k].p); watch_signal(r, g_open[k].p, 0); changed++; }
     }
     if (g_nopen) atomic_fetch_add(&g_prot_done, 1);
     atomic_fetch_add(&g_open_changed, changed);
@@ -725,30 +749,43 @@ void nvn_dirty_protect(const void *addr, size_t len) { protect_span(addr, len, 0
 // until one is written (the page table's walk per look is what this replaces; nvn_mtl.m sparse_look)
 void nvn_dirty_protect_sparse(const void *addr, size_t len) { protect_span(addr, len, WATCH_SPARSE); }
 uint64_t nvn_dirty_sparse_writes(void) { return atomic_load(&g_sparse_writes); }
+uint64_t nvn_dirty_sparse_phys_writes(void) { return atomic_load(&g_sparse_phys_writes); }
 void nvn_dirty_note_sparse_write(void) { atomic_fetch_add(&g_sparse_writes, 1); }
 // As nvn_dirty_protect_sparse, for physical pages behind a misaligned sparse shadow copy (hle_nvn.c nvn_shadow_sync): unrelated buffer copies or texture faults do not move nvn_dirty_shadow_writes
 void nvn_dirty_protect_shadow(const void *addr, size_t len) { protect_span(addr, len, WATCH_SHADOW); }
 uint64_t nvn_dirty_shadow_writes(void) { return atomic_load(&g_shadow_writes); }
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
 uint64_t nvn_dirty_span_gen(const void *span) { return span ? atomic_load(&((const range_t *)span)->rgen) + atomic_load(&g_touches) : 0; }
-// A GPU blit does not fault on CPU page protection. Keep the protection in place for the next CPU write.
+// A GPU blit does not fault on CPU page protection. Keep the protection and watch bits in place for later writes.
 void nvn_dirty_gpu_written(uintptr_t addr, size_t len) {
     if (!len) return;
+    uintptr_t end_a = len > UINTPTR_MAX - addr ? UINTPTR_MAX : addr + len;
     pthread_mutex_lock(&g_slot_mu);
     for (int i = 0, n = atomic_load(&g_nr); i < n; i++) {
         range_t *r = rg(i);
         if (!live_at(i)) continue;
         uintptr_t base = rb(r), end = re(r);
-        uintptr_t lo = addr > base ? addr : base, hi = addr + len < end ? addr + len : end;
+        uintptr_t lo = addr > base ? addr : base, hi = end_a < end ? end_a : end;
         if (hi <= lo) continue;
         for (uintptr_t p = (lo - base) >> g_shift; p <= (hi - 1 - base) >> g_shift; p++) {
-            // A writable page has no clean reader. A CPU writer that has taken a protected page
-            // already publishes its stamp. Serialize with it so the generation cannot move back.
-            uint8_t state = PG_PROT;
-            if (atomic_compare_exchange_strong(&r->state[p], &state, PG_BUSY)) {
+            // Serialize with any in-flight unprotect (PG_BUSY) so the generation cannot move back.
+            // Keep PG_PROT and its WATCH_SPARSE / WATCH_SHADOW bits intact for later CPU or GPU writes
+            // on the same host page, and also stamp PG_NONE pages so readers stamped while writable see it.
+            for (;;) {
+                uint8_t state = PG_PROT;
+                if (atomic_compare_exchange_strong(&r->state[p], &state, PG_BUSY)) {
+                    stamp_page(r, p);
+                    watch_signal(r, p, 0);
+                    atomic_store(&r->state[p], PG_PROT);
+                    break;
+                }
+                if (state == PG_BUSY) {
+                    if (busy_wait(r, p)) continue;
+                    break;
+                }
                 stamp_page(r, p);
-                watch_note(r, p);
-                atomic_store(&r->state[p], PG_PROT);
+                watch_signal(r, p, 0);
+                break;
             }
         }
     }

@@ -21,8 +21,10 @@ class NroPack(unittest.TestCase):
         self.repo = self.tmp / 'repo'; self.exe = self.tmp / 'game/ExeFS'; self.rom = self.exe.parent / 'RomFS'
         self.exe.mkdir(parents=True); self.rom.mkdir(); (self.exe / 'main').write_bytes(b'NSO0' + bytes(0x50))
         (self.rom / 'game.nrr').write_bytes(b'registered')
-        for f in ('dm/tools/nro_collect.py', 'dm/tools/decomp.py', 'dm/tools/nso_syms.py', 'dm/tools/patch_nso.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/gfx/tools/smash_arc.py'):
-            p = self.repo / f; p.parent.mkdir(parents=True, exist_ok=True); p.write_text('v1')
+        for f in ('dm/tools/nro_collect.py', 'dm/tools/decomp.py', 'dm/tools/nso.py', 'dm/tools/nso_syms.py', 'dm/tools/patch_nso.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/gfx/tools/smash_arc.py'):
+            p = self.repo / f; p.parent.mkdir(parents=True, exist_ok=True); p.write_text('v1\n')
+        (self.repo / 'dm/tools/patch_nso.py').write_text('import nso, nso_syms, nso_match\n')
+        (self.repo / 'dm/tools/nso.py').write_text('import decomp\n')
         self.out = self.tmp / 'patched_test'; self.logs = self.tmp / 'logs'; self.logs.mkdir()
         self.g = types.SimpleNamespace(words=lambda k: ['main'], modules_in=lambda folder: ['main'])
         self.row = 'refused\t' + 'ab' * 32 + '\t128\tgame.nrr\tloose sdk.nro\n'
@@ -59,10 +61,10 @@ class NroPack(unittest.TestCase):
         self.build()
         (self.repo / 'dm/gfx/tools/smash_arc.py').write_text('v2'); self.build()
         self.assertEqual((self.collections, self.rewrites), (2, 1))   # identical collected bytes can reuse the rewrite
-        (self.repo / 'dm/tools/decomp.py').write_text('v2'); self.build()
-        self.assertEqual((self.collections, self.rewrites), (3, 1))
-        (self.repo / 'dm/tools/nso_syms.py').write_text('v2'); self.build()
-        self.assertEqual((self.collections, self.rewrites), (4, 2))   # the rewriter also reads symbols directly
+        (self.repo / 'dm/tools/decomp.py').write_text('v2\n'); self.build()
+        self.assertEqual((self.collections, self.rewrites), (3, 2))   # nso.py imports decomp.py for LZ4 NSO segments
+        (self.repo / 'dm/tools/nso_syms.py').write_text('v2\n'); self.build()
+        self.assertEqual((self.collections, self.rewrites), (4, 3))   # the rewriter also reads symbols directly
 
     def test_removed_registration_drops_stale_manifest(self):
         self.build(); (self.rom / 'game.nrr').unlink(); self.build()
@@ -101,7 +103,7 @@ class NroPack(unittest.TestCase):
         build(); self.assertEqual(self.rewrites, 1)
         selected.write_text('MATCH_CUTS = {} # selected change')
         build(); self.assertEqual(self.rewrites, 2)
-        (self.repo / 'dm/tools/nso_match.py').write_text('matcher changed')
+        (self.repo / 'dm/tools/nso_match.py').write_text('# matcher changed\n')
         build(); self.assertEqual(self.rewrites, 3)
         env['DM_GAME'] = foreign.parent.name
         build(); self.assertEqual(self.rewrites, 4)
@@ -261,6 +263,44 @@ class CaptureNro(unittest.TestCase):
               mock.patch.object(nsp, 'run', side_effect=fake_run)):
             nsp.capture_jit(sys.executable, self.tmp, game_dir, self.out, work, {}, self.logs, g)
         self.assertEqual(seen, [(shmap, True), (shmap, True)])
+
+    def test_prepare_jit_capture_preserves_play_across_mac_first_and_route_changes(self):
+        class FakeProfile:
+            def __init__(self, route='', boot_route='', key_data='4:0-7'):
+                self.vals = {'jit_route': route, 'jit_boot_route': boot_route, 'jit_key_data': key_data, 'jit_out_code': '4:entries=4,count=0x20004,size=0x20000'}
+            def get(self, k, default=''): return self.vals.get(k, default)
+
+        patched = self.tmp / 'patched'; patched.mkdir()
+        (patched / 'main.patched.bin').write_bytes(b'aaaa')
+        caps = self.tmp / 'jit_capture'
+        g1 = FakeProfile(route='10:A', boot_route='4:A')
+        with mock.patch.object(nsp, 'say') as say:
+            # Mac build initializes stamp.json before play captures arrive
+            nsp.prepare_jit_capture(caps, patched, g1)
+            for d in ('boot1', 'boot2', 'route', 'play'):
+                (caps / d).mkdir(parents=True, exist_ok=True)
+                (caps / d / 'k.jit').write_bytes(b'x')
+            # Subsequent iOS build with identical modules & keys keeps play/
+            nsp.prepare_jit_capture(caps, patched, g1)
+            self.assertTrue((caps / 'play/k.jit').is_file())
+            self.assertEqual(say.call_count, 0)
+            # Changing jit_route clears only route/
+            nsp.prepare_jit_capture(caps, patched, FakeProfile(route='20:B', boot_route='4:A'))
+            self.assertFalse((caps / 'route').exists())
+            self.assertTrue((caps / 'boot1/k.jit').is_file())
+            self.assertTrue((caps / 'play/k.jit').is_file())
+            # Changing jit_boot_route clears only boot1/ and boot2/
+            (caps / 'route').mkdir(); (caps / 'route/k.jit').write_bytes(b'x')
+            nsp.prepare_jit_capture(caps, patched, FakeProfile(route='20:B', boot_route='6:A'))
+            self.assertFalse((caps / 'boot1').exists())
+            self.assertFalse((caps / 'boot2').exists())
+            self.assertTrue((caps / 'route/k.jit').is_file())
+            self.assertTrue((caps / 'play/k.jit').is_file())
+            # Changing module size clears everything with [RED]
+            (patched / 'main.patched.bin').write_bytes(b'aaaaaaaa')
+            nsp.prepare_jit_capture(caps, patched, FakeProfile(route='20:B', boot_route='6:A'))
+            self.assertFalse((caps / 'play').exists())
+            self.assertTrue(any('[RED]' in str(c.args[0]) for c in say.call_args_list))
 
     def test_provisional_main_runs_heap_check_before_capture_nro_and_region_check_after(self):
         import os
