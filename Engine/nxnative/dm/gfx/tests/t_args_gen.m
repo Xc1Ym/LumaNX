@@ -206,20 +206,31 @@ int main(void) { @autoreleasepool {
         id<MTLComputePipelineState> pvp2 = [g_dev newComputePipelineStateWithFunction:vp2->fn error:&e];
         CHECK(pvp && pvp2, "bindless-pool pipelines");
 
-        // Verify SAMPP, IMGP, and TEXQUERY are also accepted by args_cbuf_only while TEXH/TEXU remain rejected
-        static const uint8_t ok_kinds[] = {NVN_RB_TEXP, NVN_RB_SAMPP, NVN_RB_IMGP, NVN_RB_TEXQUERY};
+        // Verify SAMPP, IMGP, TEXQUERY, and TEXMETA are accepted with empty ab_hu_mask, while handle tables / push / RW bindless kinds stay excluded
+        static const uint8_t ok_kinds[] = {NVN_RB_TEXP, NVN_RB_SAMPP, NVN_RB_IMGP, NVN_RB_TEXQUERY, NVN_RB_TEXMETA};
         for (size_t k = 0; k < sizeof ok_kinds / sizeof ok_kinds[0]; k++) {
             NvShader *s = [NvShader new]; s->rf.nb = 2;
             s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
             s->rf.b[1] = (nvn_rbind){.kind = ok_kinds[k], .aid = 1};
-            CHECK(args_cbuf_only(s) == 1, "bindless pool/query kind allows CBUF-only patching");
+            CHECK(args_cbuf_only(s) == 1 && s->ab_hu_mask == 0, "bindless pool/query kind allows CBUF-only patching");
         }
-        static const uint8_t no_kinds[] = {NVN_RB_TEXH, NVN_RB_SAMPH, NVN_RB_TEXU, NVN_RB_IMGU, NVN_RB_IMGQ};
-        for (size_t k = 0; k < sizeof no_kinds / sizeof no_kinds[0]; k++) {
+        static const nvn_rbind no_binds[] = {
+            {.kind = NVN_RB_TEXH, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_SAMPH, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_IMGQ, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_SBUFQ, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_UBOP, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_SBUFU, .rw = 1, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_IMGU, .rw = 1, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_IMGU, .atom = 1, .reg = 1, .aid = 1},
+            {.kind = NVN_RB_TEXU, .reg = 16, .aid = 1},
+            {.kind = NVN_RB_TEXU, .reg = 1, .soff = 1, .sreg = 16, .aid = 1},
+        };
+        for (size_t k = 0; k < sizeof no_binds / sizeof no_binds[0]; k++) {
             NvShader *s = [NvShader new]; s->rf.nb = 2;
             s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
-            s->rf.b[1] = (nvn_rbind){.kind = no_kinds[k], .aid = 1};
-            CHECK(args_cbuf_only(s) == 0, "UBO-handle kind stays excluded from CBUF-only patching");
+            s->rf.b[1] = no_binds[k];
+            CHECK(args_cbuf_only(s) == 0, "disallowed bindless/UBO kind stays excluded from patching");
         }
 
         mtl_sub_begin(); state_reset();
@@ -258,6 +269,199 @@ int main(void) { @autoreleasepool {
         enc_c_end(en4);
         CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "bindless pool patch submission completed"); mtl_drain();
         serial_del(p1.serial); serial_del(p2.serial); serial_del(pc.serial);
+    }
+    // Bindless UBO-handle patching (ab_hu_mask) and replay-thread ubo_read base-pointer cache (g_ubo_rc).
+    {
+        // 1. ab_hu_mask exactness, including SAMPU/DMSH_SREG_C2 tracking b->reg when !raw_id
+        {
+            NvShader *s = [NvShader new]; s->rf.nb = 8;
+            s->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0};
+            s->rf.b[1] = (nvn_rbind){.kind = NVN_RB_TEXU, .reg = 1, .soff = 1, .sreg = 2, .aid = 1};
+            s->rf.b[2] = (nvn_rbind){.kind = NVN_RB_SAMPU, .reg = 3, .soff = 1, .sreg = DMSH_SREG_C2, .raw_id = 0, .aid = 2};
+            s->rf.b[3] = (nvn_rbind){.kind = NVN_RB_SAMPU, .reg = 7, .soff = 1, .sreg = DMSH_SREG_C2, .raw_id = 1, .aid = 3};
+            s->rf.b[4] = (nvn_rbind){.kind = NVN_RB_SAMPU, .reg = 20, .soff = 1, .sreg = DMSH_SREG_C2, .raw_id = 0, .aid = 4};
+            s->rf.b[5] = (nvn_rbind){.kind = NVN_RB_TBUFU, .reg = 4, .aid = 5};
+            s->rf.b[6] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 0, .reg = 5, .aid = 6};
+            s->rf.b[7] = (nvn_rbind){.kind = NVN_RB_IMGU, .rw = 0, .atom = 0, .reg = 6, .aid = 7};
+            uint16_t want = (uint16_t)((1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6));
+            CHECK(args_cbuf_only(s) == 1 && s->ab_hu_mask == want, "ab_hu_mask tracks TEXU/SAMPU(C2 !raw_id)/TBUFU/RO-SBUFU/RO-IMGU");
+        }
+        // 2. End-to-end GPU dispatch test: CBUF reg 0 changes patch cleanly while RO SBUFU in UBO reg 1 is unchanged;
+        //    changing reg 1, sbw_note, pool_gen_cur() bump, or overlapping deferred OP_UPDATE_UB forces full encode.
+        id<MTLLibrary> lib5 = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct Args5 { device uint *out [[id(0)]]; constant uint *cb0 [[id(1)]]; device const uint *sbufu [[id(2)]]; };\n"
+            "kernel void vbl(constant Args5 &a [[buffer(0)]]) { a.out[0] += a.cb0[0] + a.sbufu[0]; }\n" options:nil error:&error];
+        CHECK(lib5 != nil, "bindless SBUFU shader compiles");
+        NvShader *vbl = [NvShader new]; vbl->stage = 2; vbl->fn = [lib5 newFunctionWithName:@"vbl"]; vbl->rf.nb = 3;
+        snprintf(vbl->key, sizeof vbl->key, "72000000000000fb_u");
+        vbl->ae = [vbl->fn newArgumentEncoderWithBufferIndex:0]; vbl->arg_len = vbl->ae.encodedLength;
+        vbl->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .rw = 1, .reg = 0, .aid = 0};
+        vbl->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
+        vbl->rf.b[2] = (nvn_rbind){.kind = NVN_RB_SBUFU, .rw = 0, .reg = 1, .off = 0, .aid = 2};
+        id<MTLComputePipelineState> pvbl = [g_dev newComputePipelineStateWithFunction:vbl->fn error:&e];
+        CHECK(pvbl != nil, "bindless SBUFU pipeline");
+
+        uint32_t *sb1 = (uint32_t *)(data + 20480), *sb2 = (uint32_t *)(data + 24576);
+        uint64_t *h1 = (uint64_t *)(data + 28672), *h2 = (uint64_t *)(data + 28928);
+        sb1[0] = 100; sb2[0] = 1000;
+        h1[0] = (uint64_t)(uintptr_t)sb1; h2[0] = (uint64_t)(uintptr_t)sb2;
+        u1[0] = 1; u2[0] = 2; u3[0] = 5; x[0] = 0;
+
+        mtl_pc_claim();
+        mtl_sub_begin(); state_reset();
+        id<MTL4ComputeCommandEncoder> en5 = enc_c_begin(); args_dirty_all();
+        bind_ssbo(x);
+        p_bind_buf bu0 = {.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)u1, .size = 16};
+        p_bind_buf bu1 = {.stage = 2, .index = 1, .addr = (uint64_t)(uintptr_t)h1, .size = 16};
+        state_op(OP_BIND_UBO, &bu0); state_op(OP_BIND_UBO, &bu1);
+
+        #define RUN5(sh, ps) do { CHECK(encode_args((id<MTLCommandEncoder>)en5, sh, 2, 0), #sh " encoded"); enc_c_pso(en5, ps); enc_c_dispatch(en5, MTLSizeMake(1,1,1), MTLSizeMake(1,1,1)); \
+                                  [en5 barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice]; } while (0)
+        uint64_t e5 = enc_n(), p5 = patch_n(), r5 = reuse_n();
+        RUN5(vbl, pvbl);   // full encode: x[0] += 1 + 100 (= 101)
+        CHECK(enc_n() == e5 + 1, "bindless shader first draw full-encodes");
+
+        bu0.addr = (uint64_t)(uintptr_t)u2; state_op(OP_BIND_UBO, &bu0);
+        RUN5(vbl, pvbl);   // patch hit (only cb0 changed): x[0] += 2 + 100 (= 203)
+        CHECK(enc_n() == e5 + 1 && patch_n() == p5 + 1, "changing plain CBUF slot patches bindless shader");
+
+        RUN5(vbl, pvbl);   // exact reuse: x[0] += 2 + 100 (= 305)
+        CHECK(enc_n() == e5 + 1 && reuse_n() == r5 + 1, "unchanged bindings reuse patched bindless block");
+
+        bu1.addr = (uint64_t)(uintptr_t)h2; state_op(OP_BIND_UBO, &bu1);
+        RUN5(vbl, pvbl);   // handle UBO changed -> full encode: x[0] += 2 + 1000 (= 1307)
+        CHECK(enc_n() == e5 + 2 && patch_n() == p5 + 1, "changing handle UBO reg forces full encode");
+
+        // Unrelated deferred OP_UPDATE_UB (on u3, disjoint from h2) leaves bindless patch eligible when cb0 changes
+        ubd_dirty((uint64_t)(uintptr_t)u3, (uint64_t)(uintptr_t)u3 + 16);
+        bu0.addr = (uint64_t)(uintptr_t)u1; state_op(OP_BIND_UBO, &bu0);
+        RUN5(vbl, pvbl);   // patch hit: x[0] += 1 + 1000 (= 2308)
+        CHECK(enc_n() == e5 + 2 && patch_n() == p5 + 2, "unrelated ubd_dirty keeps bindless shader patchable");
+
+        // Overlapping ubd_dirty on handle UBO reg 1 forces full encode
+        h2[0] = (uint64_t)(uintptr_t)sb1;
+        ubd_dirty((uint64_t)(uintptr_t)h2, (uint64_t)(uintptr_t)h2 + 16);
+        RUN5(vbl, pvbl);   // full encode: x[0] += 1 + 100 (= 2409)
+        CHECK(enc_n() == e5 + 3 && patch_n() == p5 + 2, "overlapping ubd_dirty on handle UBO forces full encode");
+
+        // sbw_note invalidates bindless patch epoch
+        sbw_note((uint64_t)(uintptr_t)y, 64, SBW_GPU);
+        bu0.addr = (uint64_t)(uintptr_t)u2; state_op(OP_BIND_UBO, &bu0);
+        RUN5(vbl, pvbl);   // full encode: x[0] += 2 + 100 (= 2511)
+        CHECK(enc_n() == e5 + 4 && patch_n() == p5 + 2, "sbw_note forces full encode on bindless shader");
+
+        // pool_gen_cur() bump invalidates bindless patch epoch
+        uint8_t *tmp_pool = NULL;
+        if (posix_memalign((void **)&tmp_pool, getpagesize(), 4096) == 0) {
+            mtl_pool_add(tmp_pool, 4096);
+            bu0.addr = (uint64_t)(uintptr_t)u1; state_op(OP_BIND_UBO, &bu0);
+            RUN5(vbl, pvbl);   // full encode: x[0] += 1 + 100 (= 2612)
+            CHECK(enc_n() == e5 + 5 && patch_n() == p5 + 2, "pool_gen bump forces full encode on bindless shader");
+            mtl_pool_del(tmp_pool);
+            free(tmp_pool);
+        } else {
+            x[0] += 101;
+        }
+        enc_c_end(en5);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "bindless UBO patch submission completed"); mtl_drain();
+        CHECK(x[0] == 2612, "bindless UBO patch GPU results match across patch, reuse, handle swap, and invalidations");
+        #undef RUN5
+
+        // 3. g_ubo_rc bounds, wraparound, caching, and invalidation
+        {
+            p_bind_buf saved = S.ubo[1][0];
+            memset(&g_ubo_rc[1][0], 0, sizeof g_ubo_rc[1][0]);
+            uint32_t v = 0;
+            S.ubo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)sb1, .size = 64};
+            CHECK(ubo_read(1, 0, -4, sizeof v, &v) == 0 && v == 0, "ubo_read rejects negative offset");
+            S.ubo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)sb1, .size = (UINT64_MAX - (uint64_t)(uintptr_t)sb1) + 16ull};
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100, "ubo_read handles wrapping u->addr + u->size via slow path");
+            CHECK(g_ubo_rc[1][0].base == NULL, "g_ubo_rc refuses to cache wrapping UBO");
+            S.ubo[1][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)sb1, .size = 64};
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].base == (const uint8_t *)sb1, "g_ubo_rc caches valid UBO base pointer");
+            uint64_t pg0 = g_ubo_rc[1][0].pgen;
+            uint8_t *tp = NULL;
+            if (posix_memalign((void **)&tp, getpagesize(), 4096) == 0) {
+                mtl_pool_add(tp, 4096);
+                CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].pgen != pg0, "g_ubo_rc refreshes on pool_gen bump");
+                mtl_pool_del(tp); free(tp);
+            }
+            uint64_t dg0 = g_ubo_rc[1][0].dgen;
+            sbw_note((uint64_t)(uintptr_t)y, 64, SBW_GPU);
+            CHECK(ubo_read(1, 0, 0, sizeof v, &v) == 1 && v == 100 && g_ubo_rc[1][0].dgen != dg0, "g_ubo_rc refreshes on sbw_note");
+            S.ubo[1][0] = saved;
+        }
+    }
+    // Per-slot descriptor metadata (NVN_RB_TEXMETA): GPU reads the 6-word row for a 3D separate texture slot and an image slot,
+    // preserves the metadata across UBO-only patches, and refreshes on texture re-bind and descriptor re-registration (g_reg_gen).
+    {
+        id<MTLLibrary> libm = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct Meta { uint data[6]; };\n"
+            "struct ArgsM { device uint *out [[id(0)]]; constant uint *cb0 [[id(1)]]; const device Meta *m131 [[id(2)]]; const device Meta *m32 [[id(3)]]; };\n"
+            "kernel void km(constant ArgsM &a [[buffer(0)]]) {\n"
+            "    uint base = a.cb0[0] * 12u;\n"
+            "    for (uint i = 0; i < 6; i++) { a.out[base + i] = a.m131->data[i]; a.out[base + 6 + i] = a.m32->data[i]; }\n"
+            "}\n" options:nil error:&error];
+        CHECK(libm != nil, "texmeta shader compiles");
+        NvShader *sm = [NvShader new]; sm->stage = 2; sm->fn = [libm newFunctionWithName:@"km"]; sm->rf.nb = 4;
+        snprintf(sm->key, sizeof sm->key, "72000000000000fa_m");
+        sm->ae = [sm->fn newArgumentEncoderWithBufferIndex:0]; sm->arg_len = sm->ae.encodedLength;
+        sm->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFP, .rw = 1, .reg = 0, .aid = 0};
+        sm->rf.b[1] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 1};
+        sm->rf.b[2] = (nvn_rbind){.kind = NVN_RB_TEXMETA, .reg = 131, .aid = 2};
+        sm->rf.b[3] = (nvn_rbind){.kind = NVN_RB_TEXMETA, .reg = 32, .aid = 3};
+        id<MTLComputePipelineState> psm = [g_dev newComputePipelineStateWithFunction:sm->fn error:&e];
+        CHECK(psm != nil, "texmeta pipeline");
+
+        tex_t vol = {.d = {.target = NVN_TEXTURE_TARGET_3D, .width = 256, .height = 256, .depth = 32, .levels = 4}};
+        tex_t img0 = {.d = {.target = NVN_TEXTURE_TARGET_2D_ARRAY, .width = 64, .height = 48, .depth = 6, .levels = 2}, .L = {.layers = 6}};
+        mtl_reg_tex(920, &vol, NULL);
+        mtl_reg_tex(921, &img0, NULL);
+
+        uint32_t *outm = (uint32_t *)(data + 4096);
+        memset(outm, 0xff, 48 * sizeof(uint32_t));
+        uint32_t *c0 = (uint32_t *)(data + 8192), *c1 = (uint32_t *)(data + 8448), *c2 = (uint32_t *)(data + 8704), *c3 = (uint32_t *)(data + 8960);
+        c0[0] = 0; c1[0] = 1; c2[0] = 2; c3[0] = 3;
+
+        mtl_sub_begin(); state_reset();
+        id<MTL4ComputeCommandEncoder> enm = enc_c_begin(); args_dirty_all();
+        p_bind_buf bs = {.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)outm, .size = 256};
+        state_op(OP_BIND_SSBO, &bs);
+        p_bind_buf bu = {.stage = 2, .index = 0, .addr = (uint64_t)(uintptr_t)c0, .size = 256};
+        state_op(OP_BIND_UBO, &bu);
+        S.tex[2][131] = 920; S.img[2][0] = 921; args_dirty(2);
+        uint64_t em0 = enc_n(), pm0 = patch_n();
+        #define RUNM() do { CHECK(encode_args((id<MTLCommandEncoder>)enm, sm, 2, 0), "texmeta encoded"); enc_c_pso(enm, psm); enc_c_dispatch(enm, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1)); } while (0)
+        RUNM();   // slot 0: full encode, vol 256x256x32 l=4 + img0 64x48x6 l=2
+        CHECK(enc_n() == em0 + 1, "texmeta initial full encode");
+        // UBO-only change patches CBUF while preserving both 24-byte metadata pointers
+        bu.addr = (uint64_t)(uintptr_t)c1; state_op(OP_BIND_UBO, &bu);
+        RUNM();   // slot 1: CBUF-only patch, same dimensions
+        CHECK(enc_n() == em0 + 1 && patch_n() == pm0 + 1, "texmeta uses CBUF-only patch when only UBO changes");
+        // Re-registering tid 920 with a base_level=1 view bumps g_reg_gen -> full encode refreshes dimensions to 128x128x16 l=2
+        view_t mv = {.set_levels = 1, .base_level = 1, .nlevels = 2};
+        mtl_reg_tex(920, &vol, &mv);
+        bu.addr = (uint64_t)(uintptr_t)c2; state_op(OP_BIND_UBO, &bu);
+        RUNM();   // slot 2: full encode after g_reg_gen bump
+        CHECK(enc_n() == em0 + 2 && patch_n() == pm0 + 1, "texmeta re-encodes after texture re-registration");
+        // Unbinding slot 131 zeroes its metadata while keeping image slot 0 intact
+        S.tex[2][131] = 0; args_dirty(2);
+        bu.addr = (uint64_t)(uintptr_t)c3; state_op(OP_BIND_UBO, &bu);
+        RUNM();   // slot 3: full encode with unbound slot 131
+        CHECK(enc_n() == em0 + 3, "texmeta re-encodes after texture unbind");
+        #undef RUNM
+        enc_c_end(enm);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "texmeta GPU submission completed"); mtl_drain();
+        const uint32_t w_vol0[6] = {256, 256, 32, 4, 1, 7};
+        const uint32_t w_vol1[6] = {128, 128, 16, 2, 1, 7};
+        const uint32_t w_img0[6] = {64, 48, 6, 2, 1, 3};
+        const uint32_t w_zero[6] = {0, 0, 0, 0, 0, 0};
+        CHECK(!memcmp(outm + 0, w_vol0, sizeof w_vol0) && !memcmp(outm + 6, w_img0, sizeof w_img0), "texmeta slot 0 reads 3D texture and 2D-array image metadata");
+        CHECK(!memcmp(outm + 12, w_vol0, sizeof w_vol0) && !memcmp(outm + 18, w_img0, sizeof w_img0), "texmeta slot 1 preserves metadata across CBUF-only patch");
+        CHECK(!memcmp(outm + 24, w_vol1, sizeof w_vol1) && !memcmp(outm + 30, w_img0, sizeof w_img0), "texmeta slot 2 reflects re-registered mip view");
+        CHECK(!memcmp(outm + 36, w_zero, sizeof w_zero) && !memcmp(outm + 42, w_img0, sizeof w_img0), "texmeta slot 3 zeroes unbound slot while keeping image slot 0");
+        mtl_reg_tex(920, NULL, NULL);
+        mtl_reg_tex(921, NULL, NULL);
     }
     printf("t_args_gen: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

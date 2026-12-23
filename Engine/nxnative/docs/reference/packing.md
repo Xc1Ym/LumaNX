@@ -187,6 +187,14 @@
 - **Fix:** the pattern takes the variant, and an `sdk` built for the Switch 2 (`spec: Ounce`, as `dm_sdk_ounce` reads it) gets the 9 GB pool every Switch 2 profile has. Open: only the pool changes; a game with system resource keeps the 5 GB block (Star Fox's profile has 21 GB with a 16 GB alias region), so a provisional profile may still not fit and needs the bring-up.
 - **Found on:** Star Fox and Kirby Air Riders (`040077201BE50000`; no profile), read from their NUP and extraction; first reported with [Fire Emblem Fortune's Weave](../../dm/games/04007EF01F8AE000/README.md).
 
+### The survey of a Unity 6 game names no Unity version
+
+- **Symptom:** `survey.md` marks a game as Unity and says to check its version against the ones `shader_split.py` reads, but has no `Unity:` line.
+- **Cause:** the pattern that finds the version in `main` took only years 2010 to 2029 and `f` releases with one digit. It missed Unity 6 (`6000.0.58f2`), Unity 5.5/5.6 (`5.5.0p1`, `5.6.4p2`), and patch, alpha and beta releases (`2017.1.2p4`), and cut `2022.3.62f12` to `2022.3.62f1`.
+- **Fix:** `UNITY_VERSION` (`dm/games/profile_guess.py`) takes `5.5`/`5.6`, a year (`2010`–`2029`), or `6000`, any `a`, `b`, `f` or `p` release and all its digits, and neither starts inside nor ends inside a longer dotted number. Only the survey's text changes: no guess depends on it.
+- **Check:** `dm/tools/tests/test_profile_guess.py` (`test_survey_names_the_unity_version`): ten versions (covering Unity 5.5/5.6, 2017–2022, Unity 6, `p`/`b` releases and two-digit suffixes), and eleven near-miss strings that are not one.
+- **Found on:** the surveys of TOEM 2 ([issue #4181](https://github.com/seedds/nxnative/issues/4181), SDK 21.4.4) and Cast n Chill ([issue #4168](https://github.com/seedds/nxnative/issues/4168), SDK 20.5.17), Unity games with no version line (both likely Unity 6; neither was surveyed again), plus the supported Unity 5.5/5.6 titles (such as [Overcooked! Special Edition](../../dm/games/01009B900401E000/README.md), `5.5.0p1`).
+
 ### Extracted Control NCA metadata for dump folders
 
 - **Symptom:** a game built from a dump folder is labelled after the folder (such as `dump`), has display version `?`, no supported language list and no app icon, even when the dump holds an extracted Control NCA (`control/control.nacp`, `control/icon_<Language>.dat`), or an Ounce (`0400`) program picks the Switch 1 `control/` identity instead of its `control/Acd_1/` Switch 2 Edition identity.
@@ -274,6 +282,13 @@
 - **Cause:** `metallib()` passed every `.air` file as an absolute path in one command. The NSP script runs it with `TMPDIR` set to the work folder, so each path holds that folder's name; a game with thousands of generated modules (Super Mario Galaxy: 3,083 captured shaders, more with the dual-source variants) under a long NSP folder name exceeds macOS's 1 MB `ARG_MAX`.
 - **Fix:** `metallib()` runs from the files' common folder with relative paths and an absolute output path, so the command length no longer depends on the work folder's name.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md), with its dump in a folder named after both games of the cartridge. Applies to every Vulkan game's shader step.
+
+### Pipeline compilation estimates hours until the merge
+
+- **Symptom:** after 11 of 293 batches the build estimated 2 h 29 min until the merge. The remaining batches took 14 min 36 s, and concurrent compute workers occasionally glued two status lines together, dropping ready counts.
+- **Cause:** `pso_offline.py` numbered the 35 serial render batches (up to 1,000 bases each) and 258 parallel compute batches (up to 16 pipelines each) in one `1..293` sequence, so `Progress._eta` projected the slow render-batch rate across all compute batches; worker threads in `ThreadPoolExecutor` also called unsynchronized `print(..., flush=True)`, interleaving text before newlines.
+- **Fix:** `pso_offline.py` now writes concurrent worker lines atomically under a lock (`_say`) and reports `render batch` and `compute batch` counts separately. `PsoLines` maps them to `<arch>: render` and `<arch>: compute` steps (restarting the count and ETA for compute), and `Progress._line` drops `unit` on narrow terminals before clipping the ETA.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) v131072 on an M5 ([PR #4237](https://github.com/seedds/nxnative/pull/4237)). Checked in `dm/tools/tests/test_pso_offline.py` and `dm/tools/tests/test_nsp_progress.py`.
 
 ### The shader step stands at 99% after the last shader
 
