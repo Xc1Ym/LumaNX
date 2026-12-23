@@ -64,6 +64,24 @@ def macho(p):
         return False
 
 
+def ensure_asset_decoder(libs):
+    # dmhost opens this exact ABI name at run time. Resolving Homebrew
+    # symlinks while collecting Mach-O dependencies loses the alias.
+    alias = libs / 'libzstd.1.dylib'
+    if alias.is_file() and not alias.is_symlink():
+        return
+    candidates = [p for p in libs.glob('libzstd.1.*.dylib')
+                  if re.fullmatch(r'libzstd[.]1[.][0-9]+[.][0-9]+[.]dylib', p.name)
+                  and p.is_file() and not p.is_symlink()]
+    if len(candidates) != 1:
+        raise RuntimeError(f'Expected one bundled Zstandard ABI 1 decoder, found {candidates}')
+    if alias.is_symlink():
+        if alias.readlink() != pathlib.Path(candidates[0].name):
+            raise RuntimeError(f'Unexpected decoder alias: {alias.readlink()}')
+        return
+    alias.symlink_to(candidates[0].name)
+
+
 def build(out):
     brew = shutil.which('brew')
     if not brew:
@@ -128,6 +146,7 @@ def build(out):
             if search.startswith('/') and not search.startswith(SYSTEM_PATHS):
                 run(['install_name_tool','-delete_rpath',search,p],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         run(['codesign', '--force', '--sign', '-', p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    ensure_asset_decoder(libs)
     shutil.rmtree(out/'python/include', ignore_errors=True)
     (out/'python/Headers').unlink(missing_ok=True)
     for p in (out/'python/bin').iterdir():
