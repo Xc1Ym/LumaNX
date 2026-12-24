@@ -322,26 +322,10 @@ def select_guards(msl):
     if left: raise ValueError('a bounded uniform or storage read is not written as a select: ' + msl[msl.rfind('\n', 0, left.start()) + 1:left.end() + 100].split('\n')[0].strip()[:160])
     return msl
 
-# 32-bit overflow-safe interval evaluator over c1_guard.Interval: any intermediate value outside signed 32-bit range (or unsigned 32-bit for uint casts) becomes UNBOUNDED so
-# -fwrapv wraparound can never break a static range proof.
-class _SafeInterval(c1_guard.Interval):
-    @staticmethod
-    def _s32(v):
-        l, h = v
-        lo, hi = -(1 << 31), (1 << 31) - 1
-        if l is not None and (l < lo or l > hi): l = None
-        if h is not None and (h < lo or h > hi): h = None
-        return (l, h)
-    @staticmethod
-    def combine(op, a, b):
-        if op in ('+', '-', '*', '<<', '/', '%'):
-            return _SafeInterval._s32(c1_guard.Interval.combine(op, a, b))
-        return c1_guard.Interval.combine(op, a, b)
-
 # Statically-bounded computed uniform reads (bounded_uniform_reads). When a computed-offset read of a game uniform slot (c3..c16) compares its vec4 row index against c25 (>> 4u),
-# and 32-bit overflow-safe interval arithmetic proves 0 <= row <= top with 16 * (top + 1) <= 65536 (NVN's 64 KiB constant buffer limit), the read's bound is promoted into the
-# slot's reflection `fixed` byte extent (dmsh_build.py res['cbufs']). The host's ub_padded (nvn_mtl.m) already guarantees at least `fixed` zero-padded readable bytes for any
-# shorter binding, so the per-read c25 comparison and ternary select are redundant. Returns (msl, {bank: max_bytes}).
+# and overflow- and narrowing-safe interval arithmetic (c1_guard.Interval) proves 0 <= row <= top with 16 * (top + 1) <= 65536 (NVN's 64 KiB constant buffer limit), the read's bound
+# is promoted into the slot's reflection `fixed` byte extent (dmsh_build.py res['cbufs']). The host's ub_padded (nvn_mtl.m) already guarantees at least `fixed` zero-padded readable
+# bytes for any shorter binding, so the per-read c25 comparison and ternary select are redundant. Returns (msl, {bank: max_bytes}).
 _CB_ROW_CMP = re.compile(r'^[ \t]*bool (_\d+) = uint\((_\d+)\) < \(\(\*spvDescriptorSet0\.([a-z]+)_c%d\)\._m0\[(\d+)\]\.([xyzw]) >> 4u\);[ \t]*$' % abi.CBSIZE_BANK, re.M)
 _CB_ROW_SEL = re.compile(r'select\(0(?:\.0|u)?, (\(\*spvDescriptorSet0\.([a-z]+)_c(\d+)\)\._m0)\[(_\d+) \? (_\d+) : 0\](\[[^\]\n]+\]|\.[xyzw]), \4\)')
 
@@ -360,9 +344,10 @@ def bounded_uniform_reads(msl):
             if 3 <= bank <= 16: cmps[bvar] = (idx, st, bank, m)
         if not cmps: return src
         defs = c1_guard.Definitions(src)
-        iv = _SafeInterval(defs)
+        iv = c1_guard.Interval(defs)
         proven = {}
         for bvar, (idx, st, bank, cm) in cmps.items():
+            if bvar not in defs: continue
             lo, hi = iv.expression(idx)
             if lo is not None and hi is not None and 0 <= lo and hi < 4096:
                 proven[bvar] = (idx, st, bank, 16 * (hi + 1), cm)
@@ -741,7 +726,7 @@ def compute_loops(msl):
                 end += 1
             fn_loops.append((loop, lclose, lo, hi, begin, end, inside, is_do))
         if main_only and n == 'main0':
-            iv_eval = _SafeInterval(c1_guard.Definitions(masked))
+            iv_eval = c1_guard.Interval(c1_guard.Definitions(masked))
             total_short, all_short = 0, True
             for loop, lclose, lo, hi, begin, end, inside, is_do in fn_loops:
                 out_cond = body[lo:hi].strip() or 'true'
@@ -1089,8 +1074,46 @@ def gather_quad(off):
 # and no software register cache. Keeping dmsh_raw_find always_inline on every stage avoids Apple AGX's noinline call stack-spill frame (2.5-3.5x faster on Assassin's Creed Shadows
 # vertex shaders with 34-47 raw bases on Apple M6, while compiling 11-12% faster) and prevents M1/M2 mesh MachineOperand::setReg / noinline lockups.
 RAW_FIND = re.compile(r'\nstatic (?:inline __attribute__\(\(always_inline\)\)|__attribute__\(\(noinline\)\))\n(\w+ dmsh_raw_find\w*\()')
+GMEM_WIDE_FC = (
+    f'constant bool dm_gmem_wide [[function_constant({abi.GMEM_WIDE_FC})]];\n'
+    'constant bool dm_gmem_wide_live = is_function_constant_defined(dm_gmem_wide) && dm_gmem_wide;\n'
+)
+_GMEM_WIDE_IF = re.compile(r'(?m)^([ \t]+)if \(!(_\d+)\)\n\1\{\n')
+def _gmem_wide_gate(msl):
+    """Gate every unified gmem_map helper's cold >1 TiB 4-level radix branch behind dm_gmem_wide_live.
+    When dm_gmem_wide is false or undefined (100% of <= 1 TiB games), Metal/LLVM dead-strips the 4-level radix walk
+    and 6-load entry fetch at pipeline compile time (shrinking Ocarina of Time's foliage mesh shader eed1add7c89f5d34
+    from 429 KB to 229 KB, -27% below main's 316 KB); when true, full 48-bit VA (0..256 TiB) lookup stays active."""
+    if '= dmsh_raw_find(' not in msl or 'dm_gmem_wide_live' in msl:
+        return msl
+    reps = []
+    for m in _GMEM_WIDE_IF.finditer(msl):
+        ind, var = m.group(1), m.group(2)
+        end_if = block_end(msl, m.end() - 2)
+        em = re.match(r'\}\n' + re.escape(ind) + r'else\n' + re.escape(ind) + r'\{\n', msl[end_if:])
+        if not em:
+            continue
+        else_start = end_if + em.end() - 2
+        else_end = block_end(msl, else_start)
+        if '= dmsh_raw_find(' not in msl[else_start:else_end]:
+            continue
+        win_start = max(0, m.start() - 600)
+        decl = re.search(rf'(?m)^({re.escape(ind)}bool {var} = )([^;\n]+)(;)$', msl[win_start:m.start()])
+        if decl:
+            reps.append((win_start + decl.start(), win_start + decl.end(), f'{decl.group(1)}dm_gmem_wide_live && ({decl.group(2)}){decl.group(3)}'))
+    if not reps:
+        return msl
+    out, pos = [], 0
+    for s, e, rep in reps:
+        out.append(msl[pos:s]); out.append(rep); pos = e
+    out.append(msl[pos:])
+    res = ''.join(out)
+    return res.replace('using namespace metal;\n', 'using namespace metal;\n' + GMEM_WIDE_FC, 1)
+
 def raw_noinline(msl, stage='cs'):
-    return RAW_FIND.sub(lambda m: '\nstatic inline __attribute__((always_inline))\n' + m.group(1), msl) if 'dmsh_raw_find' in msl else msl
+    if 'dmsh_raw_find' not in msl: return msl
+    msl = RAW_FIND.sub(lambda m: '\nstatic inline __attribute__((always_inline))\n' + m.group(1), msl)
+    return _gmem_wide_gate(msl)
 
 # Workaround for Apple's M1/M2 (G13/G14) Metal backend (#3524): a two-entry raw global memory helper that reads and writes its 10 or 12 caller-owned cache words
 # directly through thread uint& parameters renders wrong addresses once inlined on G13/G14 (Ocarina of Time's flat distant trees ac2f3feb11427426 / f85bb2e8d78b864c

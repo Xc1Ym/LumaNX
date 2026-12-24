@@ -126,7 +126,7 @@ int main(void) { @autoreleasepool {
         mtl_tex_release(&pk_over);
         mtl_alias_drop_pool(&cpool); nvn_dirty_remove_range(cmem); mtl_pool_del(cmem); free(cmem);
         // Live COMPRESSIBLE ShaderWrite target is spared by tu_pass while bindless image pools are active (preventing an img_pool_elem 3 s churn loop),
-        // and evicted cleanly once finalized (unheld).
+        // and evicted cleanly once finalized (including when a retired/late lookup still holds it in g_ghost).
         at(290);
         tex_t ip_a = target(&pool, 97024, 7 << 20, NVN_FORMAT_RGBA8, 64);
         ip_a.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE | NVN_TEXTURE_FLAGS_IMAGE;
@@ -139,10 +139,228 @@ int main(void) { @autoreleasepool {
         pass(330);
         CHECK(shared(t_ipa), "live COMPRESSIBLE ShaderWrite target stays while bindless image pools are active");
         mtl_tex_release(&ip_a);
+        tex_put(ip_a.serial, t_ipa);   // finalized serial still held in g_ghost
+        CHECK(!own_live_ref(ip_a.serial) && own_peek_ref(ip_a.serial) == (__bridge const void *)t_ipa, "finalized ShaderWrite target sits in g_ghost");
         pass(340);
-        CHECK(!shared(t_ipa) && shared(t_ipb), "finalized (unheld) COMPRESSIBLE ShaderWrite target is still evicted by tu_pass");
+        CHECK(!shared(t_ipa) && !own_peek_ref(ip_a.serial) && shared(t_ipb), "finalized ShaderWrite target in g_ghost is still evicted by tu_pass");
         g_stat_ipool_builds = saved_ipool_builds;
         mtl_tex_release(&ip_b);
+    }
+    {   // Residency-budget pressure (mem_trim -> tu_pass_pressure): evicts drawn-over targets well before TU_IDLE (3 s),
+        // escalates immediately from 85% warn to 92% critical, keeps pool_mark_off disabled at >=75%, and honors the skipped-mark probe floor.
+        uint64_t real_ws = (uint64_t)g_dev.recommendedMaxWorkingSetSize;
+        uint64_t saved_res = atomic_load(&g_res_alloc_bytes);
+        uint32_t saved_bt_last = g_budget_trim_last, saved_tu_last = g_tu_last, saved_tu_now = g_tu_now;
+        int saved_bt_lv = g_budget_trim_lv;
+        int saved_pm_skip = g_pm_skipped_since_tu; uint32_t saved_pm_tu = g_pm_probe_tu;
+        uint64_t saved_pm_until = atomic_load(&g_pm_on_until), saved_frame = atomic_load(&g_cur_frame);
+        (void)pool_seen_gpu();
+        atomic_store(&g_pm_on_until, 0);
+        atomic_store(&g_cur_frame, 1001);   // non-probe frame
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
+        CHECK(!pool_mark_off(), "pool_mark_off stays disabled at >=75% working set");
+
+        g_pm_skipped_since_tu = 0; g_pm_probe_tu = 0;
+        g_budget_trim_last = 0; g_budget_trim_lv = 0;
+        at(400);
+        tex_t pa = target(&pool, 97030, 7 << 20, NVN_FORMAT_RGBA8, 64), pb = target(&pool, 97031, 7 << 20, NVN_FORMAT_R32F, 64);
+        id<MTLTexture> t_pa = tex_mtl(&pa); drawn(t_pa);
+        at(401);
+        id<MTLTexture> t_pb = tex_mtl(&pb); drawn(t_pb);
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "warn setup submission completes");
+        at(406);   // only 0.6 s idle (< TU_IDLE = 3 s, >= TU_IDLE_WARN_DS = 0.5 s)
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 86ull);
+        mtl_sub_begin();   // triggers mem_trim (bp == 2 warn)
+        CHECK(!shared(t_pa) && shared(t_pb) && g_budget_trim_lv == 2, "86% budget mem_trim evicts drawn-over render target at 0.6 s idle");
+
+        // Escalate 86% -> 93% within 0.3 s (well inside 10 s warn cooldown) and 3 frames (< ALIAS_IDLE = 8, >= TU_ALIAS_IDLE_CRIT = 2)
+        tex_t ca = target(&pool, 97032, (7 << 20) + (128 << 10), NVN_FORMAT_RGBA16F, 64), cb = target(&pool, 97033, (7 << 20) + (128 << 10), NVN_FORMAT_R32F, 64);
+        tex_t la = target(&pool, 97034, (7 << 20) + (256 << 10), NVN_FORMAT_RGBA8, 64), lb = target(&pool, 97035, (7 << 20) + (256 << 10), NVN_FORMAT_R32F, 64);
+        id<MTLTexture> t_ca = tex_mtl(&ca); drawn(t_ca);
+        id<MTLTexture> t_la = tex_mtl(&la); drawn(t_la);
+        at(407);
+        id<MTLTexture> t_cb = tex_mtl(&cb); drawn(t_cb);
+        id<MTLTexture> t_lb = tex_mtl(&lb); drawn(t_lb);
+        atomic_fetch_add(&g_cur_frame, 3);
+        at(409);   // 0.3 s idle (< 0.5 s warn, >= 0.2 s critical)
+        CHECK(tex_mtl(&la) == t_la, "active neighbor target refreshed on current frame");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "critical setup submission completes");
+        atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
+        mtl_sub_begin();   // escalates immediately from bp==2 to bp==3
+        CHECK(!shared(t_ca) && shared(t_cb) && shared(t_la) && g_budget_trim_lv == 3, "93% escalation fires immediately and evicts 0.3 s / 3-frame dead target while keeping active target");
+
+        // Probe safety floor: when shader read marks were skipped since t=415, a target used at t=420 is spared at t=426 (floor 13 ds) until a newer mark-ON frame runs.
+        atomic_store(&g_res_alloc_bytes, saved_res);
+        at(420);
+        tex_t sa = target(&pool, 97036, (7 << 20) + (512 << 10), NVN_FORMAT_RGBA8, 64), sb = target(&pool, 97037, (7 << 20) + (512 << 10), NVN_FORMAT_R32F, 64);
+        id<MTLTexture> t_sa = tex_mtl(&sa); drawn(t_sa);
+        at(421);
+        id<MTLTexture> t_sb = tex_mtl(&sb); drawn(t_sb);
+        submissions();
+        at(426);
+        g_pm_skipped_since_tu = 1; g_pm_probe_tu = 415;
+        (void)tu_pass_pressure(1);
+        CHECK(shared(t_sa), "tu_pass_pressure respects skipped-mark probe safety floor");
+        g_pm_probe_tu = 425;   // mark-ON frame ran at 425 -> floor = 3 ds, sa idle 6 ds >= 3
+        (void)tu_pass_pressure(1);
+        CHECK(!shared(t_sa) && shared(t_sb), "tu_pass_pressure evicts once mark-ON probe is recent");
+
+        // In-flight GPU read mark (gated fence): crossing 76% -> 93% must NOT advance g_pm_probe_tu until the
+        // complete mark-ON frame finishes on the GPU, preserving live target ID 27 while still evicting older dead targets.
+        {
+            const int tid = 27;
+            pm_probe_sync(); g_pm_pend_head = 0; g_pm_pend_n = 0;
+            g_pm_cur_open = 0; g_pm_cur_on = 0; g_pm_cur_skip = 0; g_pm_cur_fence = 0; g_pm_cur_tu = 0; g_pm_sub_on = 0;
+            at(400);
+            tex_t old_a = target(&pool, 97038, (7 << 20) + (640 << 10), NVN_FORMAT_RGBA8, 64), old_b = target(&pool, 97039, (7 << 20) + (640 << 10), NVN_FORMAT_R32F, 64);
+            id<MTLTexture> t_olda = tex_mtl(&old_a); drawn(t_olda);
+            at(401);
+            id<MTLTexture> t_oldb = tex_mtl(&old_b); drawn(t_oldb);
+
+            at(420);
+            tex_t live_a = target(&pool, 97040, (7 << 20) + (768 << 10), NVN_FORMAT_RGBA8, 64), live_b = target(&pool, 97041, (7 << 20) + (768 << 10), NVN_FORMAT_R32F, 64);
+            tex_t dead_a = target(&pool, 97042, (7 << 20) + (896 << 10), NVN_FORMAT_RGBA8, 64), dead_b = target(&pool, 97043, (7 << 20) + (896 << 10), NVN_FORMAT_R32F, 64);
+            id<MTLTexture> t_livea = tex_mtl(&live_a); drawn(t_livea);
+            id<MTLTexture> t_deada = tex_mtl(&dead_a); drawn(t_deada);
+            mtl_reg_tex(tid, &live_a, NULL);
+            os_unfair_lock_lock(&g_rmu); void *v27 = NULL; tex_fast_rid(tid, &v27); os_unfair_lock_unlock(&g_rmu);
+            CHECK(v27 != NULL, "texture ID 27 starts with a live view");
+            at(421);
+            id<MTLTexture> t_liveb = tex_mtl(&live_b); drawn(t_liveb);
+            id<MTLTexture> t_deadb = tex_mtl(&dead_b); drawn(t_deadb);
+            submissions();   // settle setup targets and move past ALIAS_IDLE frames
+
+            // Clear any prior seen bit for ID 27 so only the gated GPU write can stamp it.
+            os_unfair_lock_lock(&g_rmu); pool_seen_clear(tid); os_unfair_lock_unlock(&g_rmu);
+            g_pm_skipped_since_tu = 1;
+            g_pm_probe_tu = 420;   // last completed mark-ON probe was at t=420
+
+            // Frame 1100 at t=426, 76% budget: pool_mark_off() selects marks-ON, GPU write to g_seen_buf is gated on `gate`.
+            id<MTLSharedEvent> gate = [g_dev newSharedEvent];
+            id<MTLBuffer> bit_src = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            *(uint32_t *)bit_src.contents = 1u << (tid & 31);
+            res_add(bit_src); res_commit();
+            at(426);
+            atomic_store(&g_cur_frame, 1100);
+            atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
+            CHECK(!pool_mark_off(), "76% budget selects marks-ON pipeline");
+            CHECK(g_pm_probe_tu == 420, "selecting marks-ON pipeline does not advance g_pm_probe_tu before GPU completion");
+            mtl_wait_gl_event((__bridge void *)gate, 1);
+            NSUInteger seen_off = ((NSUInteger)seen_sec(MTLTextureType2D) * POOL_SEEN_WORDS + ((unsigned)tid >> 5)) * sizeof(uint32_t);
+            enc_b_copy_buffer(blit_open(), bit_src, 0, g_seen_buf, seen_off, sizeof(uint32_t));
+            uint64_t probe_fence = mtl_sub_commit();
+            CHECK(mtl_completed_fence() < probe_fence, "gated probe submission stays in flight");
+
+            // Frame 1101 at t=426, 93% critical pressure while probe_fence is still in flight:
+            // floor stays (426 - 420) + 2 = 8 ds, sparing ID 27 (idle 6 ds) while evicting old_a (idle 26 ds).
+            atomic_store(&g_cur_frame, 1101);
+            g_budget_trim_lv = 2; g_budget_trim_last = 426;
+            atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 93ull);
+            mtl_sub_begin();   // escalates bp 2 -> 3 and runs mem_trim -> tu_pass_pressure(1)
+            CHECK(g_pm_probe_tu == 420, "in-flight probe fence keeps g_pm_probe_tu at previous completed probe");
+            CHECK(shared(t_livea) && tex_get(live_a.serial) == t_livea, "pressure trim spares target whose read mark is in flight");
+            os_unfair_lock_lock(&g_rmu); CHECK(g_treg[tid].view != NULL, "texture ID 27 keeps its view while read mark is in flight"); os_unfair_lock_unlock(&g_rmu);
+            CHECK(!shared(t_olda) && shared(t_oldb), "pressure trim still evicts older dead targets beyond the completed-probe floor");
+            CHECK(shared(t_deada), "dead target within completed-probe floor waits for probe completion");
+
+            // Complete probe_fence: bit 27 arrives in g_seen_buf and g_pm_probe_tu relaxes to 426.
+            gate.signaledValue = 1;
+            CHECK(mtl_wait(probe_fence, 5000000000ull), "gated probe submission completes once signaled");
+            (void)tu_pass_pressure(1);
+            CHECK(g_pm_probe_tu == 426, "completed mark-ON frame advances g_pm_probe_tu");
+            CHECK(shared(t_livea) && tex_get(live_a.serial) == t_livea, "live target stays after completed probe delivers its read mark");
+            os_unfair_lock_lock(&g_rmu); CHECK(g_treg[tid].view != NULL, "texture ID 27 keeps its view after completed probe"); os_unfair_lock_unlock(&g_rmu);
+            CHECK(!shared(t_deada) && shared(t_deadb), "unread dead target evicts once the mark-ON probe completes");
+
+            // Mid-frame partial submission: a completed submission within the same frame must not advance g_pm_probe_tu
+            // until the frame closes (later submissions in that frame have not run yet).
+            at(430);
+            atomic_store(&g_cur_frame, 1110);
+            atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
+            CHECK(!pool_mark_off(), "frame 1110 sub 1 marks ON");
+            uint64_t f_mid = mtl_sub_commit();
+            CHECK(mtl_wait(f_mid, 5000000000ull), "frame 1110 sub 1 completes");
+            mtl_sub_begin();   // still frame 1110 (sub 2)
+            CHECK(g_pm_probe_tu == 426, "g_pm_probe_tu does not advance mid-frame before frame 1110 ends");
+            atomic_store(&g_cur_frame, 1111);
+            pm_probe_sync();
+            CHECK(g_pm_probe_tu == 430, "g_pm_probe_tu advances once frame 1110 ends and its fence is complete");
+
+            // Partial-skip frame: skipping marks in sub 1 disqualifies the frame even if sub 2 turns marks ON.
+            at(435);
+            atomic_store(&g_cur_frame, 1120);
+            atomic_store(&g_res_alloc_bytes, 0);
+            CHECK(pool_mark_off() == 1, "frame 1120 sub 1 skips marks below 75%");
+            atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
+            CHECK(!pool_mark_off(), "frame 1120 sub 2 turns marks ON at 76%");
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "frame 1120 completes");
+            atomic_store(&g_cur_frame, 1121);
+            mtl_sub_begin();
+            CHECK(g_pm_probe_tu == 430, "partial-skip frame is not promoted as a complete mark-ON probe");
+
+            // Speculative precompile (g_pso_pred == 1) must not mutate probe state or g_pm_skipped_since_tu.
+            at(440);
+            atomic_store(&g_cur_frame, 1130);
+            int saved_skip_flag = g_pm_skipped_since_tu;
+            g_pm_skipped_since_tu = 0;
+            g_pso_pred = 1;
+            atomic_store(&g_res_alloc_bytes, 0);
+            CHECK(pool_mark_off() == 1 && !g_pm_skipped_since_tu, "g_pso_pred does not set g_pm_skipped_since_tu");
+            atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
+            CHECK(!pool_mark_off(), "g_pso_pred returns marks-ON at 76%");
+            g_pso_pred = 0;
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "frame 1130 completes");
+            atomic_store(&g_cur_frame, 1131);
+            mtl_sub_begin();
+            CHECK(g_pm_probe_tu == 430, "g_pso_pred calls do not promote a probe frame");
+            g_pm_skipped_since_tu = saved_skip_flag;
+
+            // Pipelined multi-frame completion: two mark-ON frames in flight advance g_pm_probe_tu in order without starvation.
+            id<MTLSharedEvent> gate1 = [g_dev newSharedEvent], gate2 = [g_dev newSharedEvent];
+            at(445);
+            atomic_store(&g_cur_frame, 1140);
+            atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
+            CHECK(!pool_mark_off(), "pipelined frame 1140 marks ON");
+            mtl_wait_gl_event((__bridge void *)gate1, 1);
+            uint64_t f1140 = mtl_sub_commit();
+            at(446);
+            atomic_store(&g_cur_frame, 1141);
+            mtl_sub_begin();
+            CHECK(!pool_mark_off(), "pipelined frame 1141 marks ON while 1140 is in flight");
+            mtl_wait_gl_event((__bridge void *)gate2, 1);
+            uint64_t f1141 = mtl_sub_commit();
+            atomic_store(&g_cur_frame, 1142);
+            mtl_sub_begin();
+            CHECK(g_pm_probe_tu == 430, "neither pipelined frame advances g_pm_probe_tu while both are in flight");
+            gate1.signaledValue = 1;
+            CHECK(mtl_wait(f1140, 5000000000ull), "pipelined frame 1140 completes");
+            pm_probe_sync();
+            CHECK(g_pm_probe_tu == 445, "completing frame 1140 advances g_pm_probe_tu while frame 1141 stays in flight");
+            gate2.signaledValue = 1;
+            CHECK(mtl_wait(f1141, 5000000000ull), "pipelined frame 1141 completes");
+            pm_probe_sync();
+            CHECK(g_pm_probe_tu == 446, "completing frame 1141 advances g_pm_probe_tu to 446");
+
+            mtl_reg_tex(tid, NULL, NULL);
+            defer_obj_release(bit_src);
+            mtl_tex_release(&old_a); mtl_tex_release(&old_b);
+            mtl_tex_release(&live_a); mtl_tex_release(&live_b);
+            mtl_tex_release(&dead_a); mtl_tex_release(&dead_b);
+            atomic_store(&g_res_alloc_bytes, saved_res);
+            pm_probe_sync(); g_pm_pend_head = 0; g_pm_pend_n = 0;
+            g_pm_cur_open = 0; g_pm_cur_on = 0; g_pm_cur_skip = 0; g_pm_cur_fence = 0; g_pm_cur_tu = 0; g_pm_sub_on = 0;
+        }
+
+        mtl_tex_release(&pa); mtl_tex_release(&pb); mtl_tex_release(&ca); mtl_tex_release(&cb);
+        mtl_tex_release(&la); mtl_tex_release(&lb); mtl_tex_release(&sa); mtl_tex_release(&sb);
+        g_budget_trim_last = saved_bt_last; g_budget_trim_lv = saved_bt_lv;
+        g_tu_last = saved_tu_last; g_tu_now = saved_tu_now;
+        g_pm_skipped_since_tu = saved_pm_skip; g_pm_probe_tu = saved_pm_tu;
+        atomic_store(&g_pm_on_until, saved_pm_until); atomic_store(&g_cur_frame, saved_frame);
+        mp_census_drain();
+        os_unfair_lock_lock(&g_smu); char why2[256] = ""; int ok2 = own_check_locked(why2, sizeof why2); os_unfair_lock_unlock(&g_smu);
+        CHECK(ok2, why2);
     }
     {   // The cost: 4,000 covered targets in 2,000 overlapping pairs, half of them released
         enum { N = 2000 }; static tex_t ts[2 * N];

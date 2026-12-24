@@ -37,6 +37,8 @@ source = REPO / 'dm/tools/patch_nso.py'; tree = ast.parse(source.read_text())
 start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'SHARED')   # the shared files, then PATCH_FILES
 end = next(i for i, n in enumerate(tree.body[start:], start) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'BUILD_ID')
 REGISTRY_CODE = compile(ast.Module(body=tree.body[start:end], type_ignores=[]), str(source), 'exec')
+_STUB_ADDRESS_FN = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'stub_address')
+STUB_ADDRESS_CODE = compile(ast.Module(body=[_STUB_ADDRESS_FN], type_ignores=[]), str(source), 'exec')
 
 
 def builds_of(g):   # {build ID: module name} of a profile's build rows (a profile or its title ID)
@@ -47,11 +49,9 @@ class Registry(unittest.TestCase):
     def test_stub_data_address_accepts_interleaved_low_instruction(self):
         import struct
         from nso_asm import ADRP, LDRX
-        fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'stub_address')
-        code = compile(ast.Module(body=[fn], type_ignores=[]), str(source), 'exec')
         words = [ADRP(8, 0, 0x123450), ADRP(9, 4, 0x456700), LDRX(8, 8, 0x450 // 8)]
         env = {'struct': struct, 'ORIG_TEXT': struct.pack('<3I', *words)}
-        exec(code, env)
+        exec(STUB_ADDRESS_CODE, env)
         self.assertEqual(env['stub_address'](0, 'test', 8), 0x123450)
         with self.assertRaisesRegex(AssertionError, 'adrp register'): env['stub_address'](4, 'test', 8)
         with self.assertRaisesRegex(AssertionError, 'invalid address'): env['stub_address'](0, 'test', 0)
@@ -1567,17 +1567,24 @@ class Registry(unittest.TestCase):
                 self.assertEqual(locate_stubs(make_image(fns), 0x2000, [rule], bad_logs.append), [])
                 self.assertTrue(bad_logs and bad_logs[0].startswith('[RED]'), bad_logs)
 
-    def _run_stub_ctx(self, rule, base, others, found, img, *, patch_base=0x1800, slot=0x2800, unity_qs=None, unity_target=None):
+    def _stub_address(self, img):
+        import struct
+        env = {'struct': struct, 'ORIG_TEXT': img}
+        exec(STUB_ADDRESS_CODE, env)
+        return lambda off, lo_off=None: env['stub_address'](off, 'stub', lo_off)
+
+    def _run_stub_ctx(self, rule, base, others, found, img, *, patch_base=0x1800, slot=None, state=0x2800, unity_qs=None, unity_target=None):
         import types
         emitted, sites, puts = [], [], []
+        addr_fn = (lambda off, lo_off=None: slot) if slot is not None else self._stub_address(img)
         ctx = types.SimpleNamespace(
-            base=base, others=others, found=found, state=slot,
+            base=base, others=others, found=found, state=state if slot is None else slot,
             render_scale=0, step_max=0, capabilities=set(), unity_qs=unity_qs, unity_target=unity_target,
             here=lambda: patch_base + 4 * len(emitted),
             emit=lambda w: emitted.append(w & 0xffffffff),
             site=lambda off, orig: sites.append((off, orig)),
             put=lambda off, words, why: puts.append((off, list(words), why)),
-            address=lambda off, lo_off=None: slot,
+            address=addr_fn,
         )
         rule['stub'](ctx)
         for off, orig in sites:
@@ -2250,24 +2257,30 @@ class Registry(unittest.TestCase):
     def test_bf2_camera_step_locator(self):
         import struct
         import engine_patches
-        from nso_asm import ADRP, BL, NOP
+        from nso_asm import ADRP, BL, LDRX, NOP
         from nso_match import locate_stubs
 
         rule = engine_patches.bf2_camera_step
         self.assertTrue(callable(rule.get('locate')))
 
-        def make_img(*, two_callers=False, wrong_got=False, drop_orbit=False):
+        def make_img(*, two_callers=False, wrong_got=False, drop_orbit=False, interleaved=False, prev_first=False):
             orb, c1, c2, setter = 0x200, 0x300, 0x400, 0x500
             interval_addr, got0, got1 = 0x2400, 0x2500, 0x2508
             orb_ws = [
                 NOP, 0x528a5c09, 0xbc696900, NOP, NOP, NOP,
                 0x1e200929 if not drop_orbit else NOP, 0xbd40ba60, 0x1e202900, 0xbd00be60, 0x1e212000, 0xd65f03c0,
             ]
-            set_ws = [
-                ADRP(8, setter, got0), 0xf9400108 | ((got0 & 0xfff) // 8 << 10),
-                ADRP(9, setter + 8, got1), 0xf9400129 | ((got1 & 0xfff) // 8 << 10),
-                0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0,
-            ]
+            cur_ldr = 0xf9400108 | ((got0 & 0xfff) // 8 << 10)
+            prev_ldr = 0xf9400129 | ((got1 & 0xfff) // 8 << 10)
+            if not interleaved and not prev_first:
+                setup = [ADRP(8, setter, got0), cur_ldr, ADRP(9, setter + 8, got1), prev_ldr]
+            elif interleaved and not prev_first:
+                setup = [ADRP(8, setter, got0), ADRP(9, setter + 4, got1), cur_ldr, prev_ldr]
+            elif not interleaved and prev_first:
+                setup = [ADRP(9, setter, got1), prev_ldr, ADRP(8, setter + 8, got0), cur_ldr]
+            else:
+                setup = [ADRP(9, setter, got1), ADRP(8, setter + 4, got0), prev_ldr, cur_ldr]
+            set_ws = setup + [0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0]
             fns = {orb: orb_ws, c1: [BL(c1, orb), 0xd65f03c0], setter: set_ws}
             if two_callers:
                 fns[c2] = [BL(c2, orb), 0xd65f03c0]
@@ -2278,14 +2291,23 @@ class Registry(unittest.TestCase):
             struct.pack_into('<QQq', out, 0x3618, got1, 1027, interval_addr + 4)
             return out
 
-        img = make_img()
-        matched = locate_stubs(img, 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], lambda _: None)
-        self.assertEqual(len(matched), 1)
-        _, base, others, found = matched[0]
-        self.assertEqual((base, others), (0x200, {'Monolith interval setter': 0x500}))
-        _, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
-        self.assertEqual(sites, [(0x218, '2909201e')])
-        self.assertEqual(len(puts), 1)
+        for interleaved, prev_first, want_offs in (
+            (False, False, (0, 4)),
+            (True, False, (0, 8)),
+            (False, True, (8, 12)),
+            (True, True, (4, 12)),
+        ):
+            with self.subTest(interleaved=interleaved, prev_first=prev_first):
+                img = make_img(interleaved=interleaved, prev_first=prev_first)
+                matched = locate_stubs(img, 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], lambda _: None)
+                self.assertEqual(len(matched), 1)
+                _, base, others, found = matched[0]
+                self.assertEqual((base, others), (0x200, {'Monolith interval setter': 0x500}))
+                self.assertEqual((found['interval_adrp'], found['interval_ldr']), want_offs)
+                emitted, sites, puts = self._run_stub_ctx(rule, base, others, found, img)
+                self.assertEqual(sites, [(0x218, '2909201e')])
+                self.assertEqual(emitted[1:3], [ADRP(9, 0x1804, 0x2500), LDRX(9, 9, 0x500 // 8)])
+                self.assertEqual(len(puts), 1)
         for bad_kw in ({'two_callers': True}, {'wrong_got': True}, {'drop_orbit': True}):
             bad_logs = []
             self.assertEqual(locate_stubs(make_img(**bad_kw), 0x2000, [{k: v for k, v in rule.items() if k != 'fps_required'}], bad_logs.append), [])
@@ -2553,7 +2575,7 @@ class Registry(unittest.TestCase):
 
     def test_xcx_de_locators(self):
         import struct
-        from nso_asm import ADRP, B, BL, NOP
+        from nso_asm import ADRP, B, BL, LDRX, NOP
         from nso_match import locate_stubs, resolve
 
         m = MODS[REPO / 'dm/games/0100453019AA8000/patches.py']
@@ -2585,16 +2607,22 @@ class Registry(unittest.TestCase):
             (0x42c, '2800c0f2', '4800a4f2'),
         ])
 
-        def make_stub_img(*, drop_clamp=False, wrong_got=False, dup_orbit=False):
+        def make_stub_img(*, drop_clamp=False, wrong_got=False, dup_orbit=False, interleaved=True, prev_first=False):
             cs, es, getter, setter, orb = 0x200, 0x300, 0x400, 0x500, 0x600
             interval_addr, got0, got1 = 0x2400, 0x2500, 0x2508
             es_ws = [ADRP(8, es, 0x2200), 0x91000108, 0xf9400108, 0xb4000068, 0xbd626d00, 0xd65f03c0, 0x2f00e400, 0xd65f03c0]
             get_ws = [ADRP(8, getter, interval_addr), 0x91000108 | ((interval_addr & 0xfff) << 10), 0xb9400100, 0xd65f03c0]
-            set_ws = [
-                ADRP(8, setter, got0), ADRP(9, setter + 4, got1),
-                0xf9400108 | ((got0 & 0xfff) // 8 << 10), 0xf9400129 | ((got1 & 0xfff) // 8 << 10),
-                0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0,
-            ]
+            cur_ldr = 0xf9400108 | ((got0 & 0xfff) // 8 << 10)
+            prev_ldr = 0xf9400129 | ((got1 & 0xfff) // 8 << 10)
+            if interleaved and not prev_first:
+                setup = [ADRP(8, setter, got0), ADRP(9, setter + 4, got1), cur_ldr, prev_ldr]
+            elif not interleaved and not prev_first:
+                setup = [ADRP(8, setter, got0), cur_ldr, ADRP(9, setter + 8, got1), prev_ldr]
+            elif interleaved and prev_first:
+                setup = [ADRP(9, setter, got1), ADRP(8, setter + 4, got0), prev_ldr, cur_ldr]
+            else:
+                setup = [ADRP(9, setter, got1), prev_ldr, ADRP(8, setter + 8, got0), cur_ldr]
+            set_ws = setup + [0xb940010a, 0xb9000100, 0xb900012a, 0xd65f03c0]
             cs_ws = [NOP] * 18
             cs_ws[2:5] = [BL(cs + 8, getter), 0x7100001f, 0x52800048]
             if not drop_clamp:
@@ -2613,14 +2641,23 @@ class Registry(unittest.TestCase):
             struct.pack_into('<QQq', out, 0x3618, got1, 1027, interval_addr + 4)
             return out
 
-        img = make_stub_img()
-        matched = locate_stubs(img, 0x2000, [stub_rule], lambda _: None)
-        self.assertEqual(len(matched), 1)
-        _, base, others, found = matched[0]
-        self.assertEqual((base, others), (0x600, {'interval setter': 0x500, 'elapsed seconds': 0x300, 'clamped task step': 0x200}))
-        _, sites, puts = self._run_stub_ctx(stub_rule, base, others, found, img)
-        self.assertEqual(sites, [(0x608, 'a8b640bd')])
-        self.assertEqual(len(puts), 1)
+        for interleaved, prev_first, want_offs in (
+            (True, False, (0, 8)),
+            (False, False, (0, 4)),
+            (True, True, (4, 12)),
+            (False, True, (8, 12)),
+        ):
+            with self.subTest(interleaved=interleaved, prev_first=prev_first):
+                img = make_stub_img(interleaved=interleaved, prev_first=prev_first)
+                matched = locate_stubs(img, 0x2000, [stub_rule], lambda _: None)
+                self.assertEqual(len(matched), 1)
+                _, base, others, found = matched[0]
+                self.assertEqual((base, others), (0x600, {'interval setter': 0x500, 'elapsed seconds': 0x300, 'clamped task step': 0x200}))
+                self.assertEqual((found['interval_adrp'], found['interval_ldr']), want_offs)
+                emitted, sites, puts = self._run_stub_ctx(stub_rule, base, others, found, img)
+                self.assertEqual(sites, [(0x608, 'a8b640bd')])
+                self.assertEqual(emitted[1:3], [ADRP(8, 0x1804, 0x2500), LDRX(8, 8, 0x500 // 8)])
+                self.assertEqual(len(puts), 1)
         for bad_kw in ({'drop_clamp': True}, {'wrong_got': True}, {'dup_orbit': True}):
             bad_logs = []
             self.assertEqual(locate_stubs(make_stub_img(**bad_kw), 0x2000, [stub_rule], bad_logs.append), [])
@@ -5297,6 +5334,193 @@ class Batch2StructuralLocatorTests(unittest.TestCase):
             ('clear_already_has_barrier', build(clear_has_barrier=True)[0]),
             ('existing_mid_barrier', build(add_mid_barrier=True)[0]),
             ('mismatched_fill_vt', build(bad_fill_vt=True)[0]),
+        ):
+            with self.subTest(label=label):
+                with self.assertRaises(MatchError):
+                    locate(bad_mod)
+
+    def test_smo_opening_init_order_locator(self):
+        import importlib.util
+        import types
+        import nso_asm
+        from nso_match import MatchError, validate_stub
+
+        spec = importlib.util.spec_from_file_location(
+            'smo_s2_patches',
+            str(REPO / 'dm/games/0400000000010000/patches.py'),
+        )
+        assert spec is not None and spec.loader is not None
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        rules = m.MATCH_STUBS['main']
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]
+        validate_stub(rule)
+        locate, stub = rule['locate'], rule['stub']
+
+        def adrp_add(rd, pc, target):
+            return [nso_asm.ADRP(rd, pc, target), nso_asm.ADDI(rd, rd, target & 0xfff)]
+
+        def build(
+            *,
+            this_reg=19,
+            seq_off=0x18,
+            init_thr_off=0x68,
+            done_off=0x1f8,
+            thr_done_off=0x18,
+            drop_init_str=False,
+            drop_done_store=False,
+            bad_is_done=False,
+            drop_start_after_create=False,
+            drop_scene_store=False,
+        ):
+            scene_off = seq_off + 8
+            is_first_fn = 0x800
+            create_scene_fn = 0x810
+            ge_step_fn = 0x820
+            demo_ctor_fn = 0x900
+            seq_init_fn = 0xa00
+            init_sys_fn = 0xb00
+            start_fn = 0xc00
+            is_done_fn = 0xc24
+            exe_start_fn = 0xd00
+
+            str_demo = 0x5100
+            str_init = 0x5120
+            str_seq = 0x5140
+            got_slot = 0x7080
+
+            demo_w = adrp_add(1, demo_ctor_fn, str_demo) + [0xd65f03c0]
+            seq_init_w = (
+                adrp_add(10, seq_init_fn, str_init)
+                + [
+                    nso_asm.ADRP(9, seq_init_fn + 8, got_slot),
+                    nso_asm.LDRX(9, 9, (got_slot & 0xfff) // 8),
+                    nso_asm.BL(seq_init_fn + 16, demo_ctor_fn),
+                    0xd65f03c0,
+                ]
+            )
+            init_sys_w = [
+                0x39400008 | (done_off << 10),        # ldrb w8, [x0, #done_off]
+                0x34000048,                           # cbz w8, +8 (init_sys_fn + 12)
+                0xd65f03c0,                           # ret
+                0x52800028,                           # mov w8, #1
+                (0xd503201f if drop_done_store else (0x39000268 | (done_off << 10))),
+                0xd65f03c0,
+            ]
+            start_w = [
+                0xd503201f, 0xd503201f, 0xd503201f, 0xd503201f,
+                0xd63f0100,                           # blr x8
+                0x3900027f | (thr_done_off << 10),    # strb wzr, [x19, #thr_done_off]
+                0xd503201f, 0xd503201f,
+                0xd65f03c0,
+            ]
+            is_done_w = [
+                0x39400000 | (((thr_done_off + 1) if bad_is_done else thr_done_off) << 10),
+                0xd65f03c0,
+            ]
+
+            exe_w = [
+                nso_asm.MOVX(this_reg, 0),
+                nso_asm.BL(exe_start_fn + 4, is_first_fn),
+                0,  # +8: tbz w0, #0, check_60f
+                0xd503201f,  # +12: body
+                (0xd503201f if drop_scene_store else nso_asm.STRX(20, this_reg, scene_off // 8)),
+                0xa9400408 | (((seq_off // 8) & 0x7f) << 15) | (this_reg << 5),  # ldp x8, x1, [xThis, #seq_off]
+            ]
+            exe_w.extend(adrp_add(5, exe_start_fn + len(exe_w) * 4, str_seq))
+            create_i = len(exe_w)
+            exe_w.append(nso_asm.BL(exe_start_fn + create_i * 4, create_scene_fn))
+            exe_w.append(nso_asm.LDRX(0, this_reg, init_thr_off // 8))
+            start_call_i = len(exe_w)
+            exe_w.append(0xd503201f if drop_start_after_create else nso_asm.BL(exe_start_fn + start_call_i * 4, start_fn))
+            exe_w.append(0xd503201f)
+            check_60f_i = len(exe_w)
+            exe_w.extend([
+                0x52800781,  # mov w1, #0x3c
+                nso_asm.BL(exe_start_fn + (check_60f_i + 1) * 4, ge_step_fn),
+                0,           # tbz w0, #0, epilogue
+                0xd503201f,
+            ])
+            epilogue_i = len(exe_w)
+            exe_w.extend([0xd503201f, 0xd65f0fff])  # retab
+
+            exe_w[2] = 0x36000000 | (((check_60f_i - 2) & 0x3fff) << 5)
+            exe_w[check_60f_i + 2] = 0x36000000 | (((epilogue_i - (check_60f_i + 2)) & 0x3fff) << 5)
+
+            cw = [
+                (is_first_fn, [0xd65f03c0]),
+                (create_scene_fn, [0xd65f03c0]),
+                (ge_step_fn, [0xd65f03c0]),
+                (demo_ctor_fn, demo_w),
+                (seq_init_fn, seq_init_w),
+                (init_sys_fn, init_sys_w),
+                (start_fn, start_w),
+                (is_done_fn, is_done_w),
+                (exe_start_fn, exe_w),
+            ]
+            funcs = {addr: addr + len(ws) * 4 for addr, ws in cw}
+            ro = [
+                (str_demo, b'StartOpeningDemo\x00'),
+                (str_seq, b'Sequence=ProductSequence\x00'),
+            ]
+            if not drop_init_str:
+                ro.append((str_init, b'InitSystem\x00'))
+            mod = _synth_module(
+                funcs=funcs, code_writes=cw, ro_writes=ro,
+                relas=[(got_slot, init_sys_fn)], text_end=0x2000, img_size=0x8000,
+            )
+            return mod, exe_start_fn, init_sys_fn, start_fn, is_done_fn, start_call_i * 4
+
+        # Positive 1: canonical offsets/registers + stub emission check.
+        mod1, exe1, init1, start1, is_done1, sc1 = build()
+        got_fn, found1, others1 = locate(mod1)
+        self.assertEqual(got_fn, exe1)
+        self.assertEqual(others1, {
+            'InitSystem functor': init1,
+            'AsyncFunctorThread::start': start1,
+            'AsyncFunctorThread::isDone': is_done1,
+        })
+        self.assertEqual(
+            (found1['this_reg'], found1['seq_off'], found1['scene_off'], found1['init_thr_off'], found1['done_off'], found1['thr_done_off']),
+            (19, 0x18, 0x20, 0x68, 0x1f8, 0x18),
+        )
+
+        # Positive 2: shifted register and struct offsets + verify emitted stub instructions.
+        mod2, exe2, _, start2, is_done2, sc2 = build(this_reg=22, seq_off=0x28, init_thr_off=0x78, done_off=0x210, thr_done_off=0x20)
+        got_fn2, found2, others2 = locate(mod2)
+        self.assertEqual(got_fn2, exe2)
+        self.assertEqual(
+            (found2['this_reg'], found2['seq_off'], found2['scene_off'], found2['init_thr_off'], found2['done_off'], found2['thr_done_off']),
+            (22, 0x28, 0x30, 0x78, 0x210, 0x20),
+        )
+        emitted, puts = [], []
+        area = [0x10000]
+        def emit(w):
+            emitted.append(w)
+            area[0] += 4
+        ctx = types.SimpleNamespace(
+            here=lambda: area[0], emit=emit, base=got_fn2, others=others2, found=found2,
+            site=lambda a, orig: None, put=lambda a, ws, why: puts.append((a, ws)),
+        )
+        stub(ctx)
+        self.assertEqual(len(puts), 2)
+        self.assertEqual(puts[0][0], got_fn2 + found2['tbz_delta'])
+        self.assertEqual(puts[1], (got_fn2 + sc2, [nso_asm.NOP]))
+        self.assertEqual(len(emitted), 17)
+        self.assertEqual(emitted[1], nso_asm.LDRX(8, 22, 0x28 // 8))
+        self.assertEqual(emitted[2], 0x39400000 | (0x210 << 10) | (8 << 5) | 8)
+        self.assertEqual(emitted[6], nso_asm.BL(0x10018, start2))
+        self.assertEqual(emitted[12], nso_asm.BL(0x10030, is_done2))
+        self.assertEqual(emitted[15], 0xd5033bbf)  # dmb ish
+
+        # Fail-closed cases.
+        for label, bad_mod in (
+            ('missing_init_str', build(drop_init_str=True)[0]),
+            ('missing_done_store', build(drop_done_store=True)[0]),
+            ('mismatched_is_done', build(bad_is_done=True)[0]),
+            ('missing_start_call', build(drop_start_after_create=True)[0]),
+            ('missing_scene_store', build(drop_scene_store=True)[0]),
         ):
             with self.subTest(label=label):
                 with self.assertRaises(MatchError):
