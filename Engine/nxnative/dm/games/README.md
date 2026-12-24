@@ -82,6 +82,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [ANIMAL WELL](010020D01AD24000/README.md) | `010020D01AD24000` | 1.0.10 | 20.5.7 | its own (not named) | NVN | — |
 | [Animal Crossing: New Horizons](01006F8002326000/README.md) | `01006F8002326000` | 3.0.3 | 20.5.4 | Nintendo EPD (sead / agl / gsys) | NVN | — |
 | [Animal Crossing: New Horizons – Nintendo Switch 2 Edition](04006F8002326000/README.md) | `04006F8002326000` | 3.0.3 (Switch 2, Mac island arrival tested) | 20.5.4 (Ounce) | Nintendo EPD (sead / agl / gsys) | NVN2 | — |
+| [ANONYMOUS;CODE](0100A9B0187CA000/README.md) | `0100A9B0187CA000` | 1.2.0 (Mac opening verified) | 13.3.2 | M2's ADV engine, NintendoSDK_movie | NVN | — |
 | [Another Code: Recollection](0100CB9018F5A000/README.md) | `0100CB9018F5A000` | 1.0.0 (Mac opening verified) | 13.3.2 | Unity 2021.2.9f1 IL2CPP, CRIWARE | NVN | [60 fps target](0100CB9018F5A000/README.md#frame-rate) |
 | [Another Crab's Treasure](0100A21017C42000/README.md) | `0100A21017C42000` | 2.0.001.6 | 16.2.4 | Unity 2020.3.48f1 IL2CPP, FMOD | NVN | [60 fps target](0100A21017C42000/README.md#frame-rate) |
 | [Aokana - Four Rhythms Across the Blue](0100990011866000/README.md) | `0100990011866000` | 1.01 | 9.4.1 | Unity 2018.4.22f1 IL2CPP, FMOD | NVN | — |
@@ -94,6 +95,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Assassin's Creed The Rebel Collection](010044700DEB0000/README.md) | `010044700DEB0000` | 1.0.0 | 8.2.0 | Ubisoft Scimitar / Anvil, Havok, Wwise, Bink | NVN | [60 fps target](010044700DEB0000/README.md#frame-rate), <!-- frame-rate-note --> [Rogue 60 fps target](010044700DEB0001/README.md#frame-rate) |
 | [Atari 50: The Anniversary Celebration](010099801870E000/README.md) | `010099801870E000` | 1.0.11 (Mac, arcade Asteroids) | 20.5.14 | Digital Eclipse's Bakesale Engine | NVN | — |
 | [Atelier Firis: The Alchemist and the Mysterious Journey DX](010023201421E000/README.md) | `010023201421E000` | 1.0.4 (Mac opening verified) | 10.6.0 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](010023201421E000/README.md#frame-rate) |
+| [Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings](0100512005AD2000/README.md) | `0100512005AD2000` | 1.0.0, 1.0.7 | 1.6.0, 10.6.0 | Gust's engine on Koei Tecmo's KTGL | NVN | — |
 | [Atelier Lydie & Suelle: The Alchemists and the Mysterious Paintings DX](01001A5014220000/README.md) | `01001A5014220000` | 1.0.3 (Mac opening verified) | 10.6.0 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](01001A5014220000/README.md#frame-rate) |
 | [Atelier Ryza 2: Lost Legends & the Secret Fairy](01009A9012022000/README.md) | `01009A9012022000` | 1.0.7 | 9.6.0 | Gust's engine on Koei Tecmo's KTGL | NVN | — |
 | [Atelier Ryza 2: Lost Legends & the Secret Fairy DX](01004D5023B32000/README.md) | `01004D5023B32000` | 1.1.0 | 18.3.2 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](01004D5023B32000/README.md#frame-rate) |
@@ -106,6 +108,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Axiom Verge](0100052004384000/README.md) | `0100052004384000` | 1.0.3 | 4.4.0 | MonoGame (C# → C++ by BRUTE) | NVN | — |
 | [Baba Is You](01002CD00A51C000/README.md) | `01002CD00A51C000` | 1.0.12 | 19.3.3 | Multimedia Fusion 2 game on MP2 Games' runtime (Lua) | NVN | — |
 | [Back to the Dawn](040055202608A000/README.md) | `040055202608A000` | V2.0.0.33-RC (Switch 2, Mac opening verified) | 20.5.21 (Ounce) | Unity 6000.0.61f1 IL2CPP, FMOD | NVN2 | — |
+| [Bad North](0100E98006F22000/README.md) | `0100E98006F22000` | 2.00 (Mac opening verified) | 7.4.0 | Unity 2018.4.0f1 IL2CPP, FMOD | NVN | — |
 | [BALL x PIT](010086A022444000/README.md) | `010086A022444000` | 1.293 | 20.5.19 | Unity 6000.0.62f1 IL2CPP | NVN | — |
 | [Balatro](0100CD801CE5E000/README.md) | `0100CD801CE5E000` | 1.1.3 | 18.3.2 | LÖVE 11.4 (love-nx, LuaJIT, SDL) | OpenGL | — |
 | [Barony](0100A4E00F670000/README.md) | `0100A4E00F670000` | 4.3.2 (Mac Floor 1 verified) | 18.3.1 | Turning Wheel's engine, FMOD, EOS | OpenGL | — |
@@ -198,6 +201,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Darksiders III](0100F8F014190000/README.md) | `0100F8F014190000` | 1.0.1 (Mac opening verified) | 11.4.0 | Unreal Engine 4, PhysX, Oodle | NVN | [60 fps target](0100F8F014190000/README.md#frame-rate) |
 | [Darksiders Warmastered Edition](0100E1400BA96000/README.md) | `0100E1400BA96000` | 1.0.0 (base, Mac opening verified) | 5.6.0 | Vigil / Kaiko (Keen, Havok, FMOD, Scaleform) | NVN | [60 fps target](0100E1400BA96000/README.md#frame-rate) |
 | [DAVE THE DIVER](010097F018538000/README.md) | `010097F018538000` | 1.0.6.1267 | 20.5.29 | Unity 6000.0.52f1 IL2CPP, FMOD | NVN | [60 fps target](010097F018538000/README.md#frame-rate) |
+| [DAVE THE DIVER – Nintendo Switch 2 Edition](040097F018538001/README.md) | `040097F018538001` | 1.0.5.1111 (Switch 2, Mac opening verified) | 20.5.14 (Ounce) | Unity 6000.0.52f1 IL2CPP, FMOD | NVN2 | — |
 | [Dead Cells](0100646009FBE000/README.md) | `0100646009FBE000` | 1.25.0 | 13.3.5 | Heaps / HashLink (HL/C) | NVN | — |
 | [DEAD OR ALIVE Xtreme 3 Scarlet](01009CC00C97C000/README.md) | `01009CC00C97C000` | 1.0.6 (Mac opening verified) | 6.4.2 | Team Ninja's KTGL, NintendoSDK_movie | NVN | — |
 | [Death's Door](0100B31015AF8000/README.md) | `0100B31015AF8000` | 1.1.6a (Mac opening tested) | 12.3.6 | Unity 2019.4.29f1 IL2CPP, Wwise | NVN | [60 fps target](0100B31015AF8000/README.md#frame-rate) |
@@ -241,6 +245,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Dungeons 4 - Nintendo Switch™ Edition](0100F7901971C000/README.md) | `0100F7901971C000` | v1.11 (Mac opening verified) | 17.5.8 | Unity 2022.3.31f1 IL2CPP, FMOD | NVN | [60 fps target](0100F7901971C000/README.md#frame-rate) |
 | [Dungeons of Dreadrock - The Dead King's Secret](0100DC601B96E000/README.md) | `0100DC601B96E000` | 1.07 (Mac opening verified) | 22.2.10 | Unity 6000.3.24f1 IL2CPP, FMOD | NVN | — |
 | [DUSK](01007740160D4000/README.md) | `01007740160D4000` | 1.02 (Mac opening verified) | 10.4.1 | Unity 2020.2.0f1 IL2CPP, FMOD | NVN | — |
+| [DYNASTY WARRIORS: ORIGINS](0400617024E42000/README.md) | `0400617024E42000` | 1.0.6 (Switch 2, Mac opening verified) | 20.5.14 (Ounce) | Koei Tecmo's Katana Engine / KTGL, DLSS, NintendoSDK_movie | NVN2 | — |
 | [EA SPORTS FC 25](010054E01D878000/README.md) | `010054E01D878000` | 1.7e.e73a (Mac match tested) | 17.5.0 | Frostbite (its NVN renderer in an NRO) | NVN | [60 fps target](010054E01D878000/README.md#frame-rate) |
 | [EA SPORTS FC 26](01004FF021942000/README.md) | `01004FF021942000` | 1.8b.4f9e (Mac match tested) | 19.3.3 | Frostbite 2024.1.2 (its NVN renderer in an NRO) | NVN | [60 fps target](01004FF021942000/README.md#frame-rate) |
 | [EA SPORTS FC 26](0400C460219B2000/README.md) | `0400C460219B2000` | 1.8b.4f9d (Switch 2, Mac match tested) | 20.5.8 (Ounce) | Frostbite 2024.1.2 (its NVN2 renderer in an NRO) | NVN2 | [60 fps target](0400C460219B2000/README.md#frame-rate) |
@@ -526,6 +531,8 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Professor Layton and the New World of Steam](01007E301AA90000/README.md) | `01007E301AA90000` | 1.0.1 (Mac opening verified) | 21.4.2 | Unreal Engine 5, CRIWARE | NVN | [60 fps target](01007E301AA90000/README.md#frame-rate) |
 | [Quake](0100BA5012E54000/README.md) | `0100BA5012E54000` | 1.9 (Mac opening verified) | 20.5.28 | KEX Engine | NVN | — |
 | [R-Type Tactics I • II Cosmos](01003A8019D74000/README.md) | `01003A8019D74000` | 1.0.11 (Mac opening verified) | 20.5.17 | Unreal Engine 5.6.1 | NVN | — |
+| [RAIDOU Remastered: The Mystery of the Soulless Army](01002D601ADBA000/README.md) | `01002D601ADBA000` | 1.10 (Mac opening verified) | 18.3.2 | Unity 2022.3.47f1 IL2CPP, CRIWARE, FMOD | NVN | — |
+| [RAIDOU Remastered: The Mystery of the Soulless Army](04003FB022F4E000/README.md) | `04003FB022F4E000` | 1.11 (Switch 2, Mac opening verified) | 19.3.7 (Ounce) | Unity 6000.0.28f1 IL2CPP, CRIWARE, FMOD | NVN2 | — |
 | [Raging Loop](010020400E1C2000/README.md) | `010020400E1C2000` | 1.0.0 (base) | 7.3.2 | Unity 2018.3.10f1 IL2CPP | NVN | — |
 | [Rayman Legends: Definitive Edition](01005FF002E2A000/README.md) | `01005FF002E2A000` | 1.2 | 1.3.1 | Ubisoft's UbiArt Framework | NVN | — |
 | [Re:ZERO -Starting Life in Another World- The Prophecy of the Throne](01000B20117B8000/README.md) | `01000B20117B8000` | 1.0.0 (base) | 9.5.0 | The Forge renderer | Vulkan | — |
@@ -613,6 +620,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Star Wars Outlaws](0400FED0215A4000/README.md) | `0400FED0215A4000` | 1.0.6 (Switch 2, Mac opening) | 20.5.15 (Ounce) | Ubisoft Massive Snowdrop, Havok, Wwise, Oodle | NVN2 | — |
 | [Stardew Valley](0100E65002BB8000/README.md) | `0100E65002BB8000` | 1.6.15.13 | 20.5.27 | MonoGame (C# → C++ by BRUTE) | NVN | — |
 | [Starlink: Battle for Atlas](01002CC003FE6000/README.md) | `01002CC003FE6000` | 1.0.6 (Mac, flight tutorial) | 6.4.0 | Ubisoft Snowdrop, Havok, Wwise | NVN | [60 fps target](01002CC003FE6000/README.md#frame-rate) |
+| [Starsand Island](0400C3F0272EE000/README.md) | `0400C3F0272EE000` | 1.0.0.15234.219951 (Switch 2, Mac opening verified) | 20.5.15 (Ounce) | Unity 6000.0.46f1 IL2CPP, Wwise, DLSS | NVN2 | [60 fps target](0400C3F0272EE000/README.md#frame-rate) |
 | [StarVaders](0100F57028F40000/README.md) | `0100F57028F40000` | 1.0.3 (Mac, opening tutorial) | 21.4.0 | Unity 6000.0.74f1 IL2CPP, FMOD | NVN | [60 fps target](0100F57028F40000/README.md#frame-rate) |
 | [SteamWorld Dig](01009320084A4000/README.md) | `01009320084A4000` | 1.12.0 | 3.4.0 | Image & Form's own engine (SteamWorld) | NVN | — |
 | [SteamWorld Dig 2](0100CA9002322000/README.md) | `0100CA9002322000` | 4.1.1 | 3.4.0 | Image & Form's own engine (SteamWorld) | NVN | — |
@@ -720,6 +728,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Trails in the Sky 1st Chapter](01002C9022770000/README.md) | `01002C9022770000` | 1.0.6 | 19.3.13 | Nihon Falcom's SORA engine | NVN | — |
 | [Trails in the Sky 1st Chapter, Asian release](01001E9023920000/README.md) | `01001E9023920000` | 1.0.6.1 | 19.3.13 | Nihon Falcom's SORA engine | NVN | — |
 | [Trails in the Sky 2nd Chapter](01007A2027548000/README.md) | `01007A2027548000` | 1.0.4 | 21.4.4 | Nihon Falcom's engine | NVN | — |
+| [Transistor](0100BE500BEA2000/README.md) | `0100BE500BEA2000` | 1.0.2 (Mac opening verified) | 4.5.0 | Supergiant Games' engine on MonoGame, FMOD, Bink 2 | NVN | — |
 | [Travis Strikes Again: No More Heroes](010011600C946000/README.md) | `010011600C946000` | 1.2.1 (Mac opening verified) | 5.3.0 | Unreal Engine 4.20, NintendoSDK_movie | NVN | — |
 | [TRIANGLE STRATEGY](0100CC80140F8000/README.md) | `0100CC80140F8000` | 1.1.1 | 12.3.2 | Unreal Engine 4.27 | NVN | [60 fps target](0100CC80140F8000/README.md#frame-rate) |
 | [TSUKIHIME A piece of blue glass moon](010057A01E4D4000/README.md) | `010057A01E4D4000` | 1.0.2 | 17.5.4 | its own (not named) | NVN | — |
@@ -776,6 +785,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Xuan Yuan Sword: Mists Beyond the Mountains](010037C01B982000/README.md) | `010037C01B982000` | 4.0.5 (Mac opening verified) | 15.3.2 | SWD3engine, SDL | OpenGL ES 2.0 / NVN | — |
 | [Yakuza 0 Director's Cut](0400BBB020FF0000/README.md) | `0400BBB020FF0000` | 1.15 (Mac opening verified) | 20.5.14 (Ounce) | Ryu Ga Gotoku Studio's engine, CRIWARE | NVN2 | — |
 | [Yakuza Kiwami](0100C9801FEE6000/README.md) | `0100C9801FEE6000` | 1.01 (Mac opening verified) | 18.3.2 | Ryu Ga Gotoku Studio's engine, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps gameplay](0100C9801FEE6000/README.md#frame-rate) |
+| [Yakuza Kiwami (Switch 2)](0400F65024266000/README.md) | `0400F65024266000` | 2.12 (Switch 2, Mac opening verified) | 20.5.14 (Ounce) | Ryu Ga Gotoku Studio's engine, CRIWARE | NVN2 | — |
 | [Yo-kai Gakuen Y: Waiwai Gakuen Seikatsu](010051D010FC2000/README.md) | `010051D010FC2000` | 4.0.0 | 10.4.1 | Level-5's engine, CRIWARE | NVN | [60 fps target](010051D010FC2000/README.md#frame-rate) |
 | [Yo-kai Watch 4 PuraPura](010086C00AF7C000/README.md) | `010086C00AF7C000` | 2.2.0 (Mac opening verified) | 7.3.2 | Level-5's engine, CRIWARE | NVN | [60 fps target](010086C00AF7C000/README.md#frame-rate) |
 | [Yoku's Island Express](010002D00632E000/README.md) | `010002D00632E000` | 1.0.2 (Mac opening verified) | 4.4.0 | Villa Gorilla's engine, Wwise | OpenGL | — |

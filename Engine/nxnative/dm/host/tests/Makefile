@@ -27,6 +27,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	TMPDIR="$(abspath $(B))" $(B)/t_mii_sysdata $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_save_sync $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_metadata $(QUIET)
+	TMPDIR="$(abspath $(B))" $(B)/t_save_store_locks $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_apple $(QUIET)
 	$(B)/t_audio
 	$(B)/t_output_stream
@@ -116,6 +117,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats $(QUIET)
 	$(B)/t_fs_archive
 	$(B)/t_nro
+	$(B)/t_jit_capture
 	$(B)/t_symbols
 	$(B)/t_gates
 	$(B)/t_server_environment
@@ -126,6 +128,7 @@ $(B)/arm32_xlate: ../../tools/arm32_xlate.c ../arm32.h | $(B)
 $(B)/t_arm32_xlate: t_arm32_xlate.c ../arm32_entry.S ../arm32.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_arm32_xlate.c ../arm32_entry.S
 run: $(B)/t_nro
+run: $(B)/t_jit_capture
 run: $(B)/t_album
 $(B)/t_album: t_album.c ../hle_album.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_album.c -framework CoreFoundation -framework CoreGraphics -framework ImageIO
@@ -176,6 +179,8 @@ system-event: $(B)/t_system_event
 	$(B)/t_system_event
 $(B)/t_nro: t_nro.c ../loader.c ../hle_ro.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_nro.c
+$(B)/t_jit_capture: t_jit_capture.c ../hle_jit.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_jit_capture.c
 .PHONY: nro
 nro: $(B)/t_nro
 	$(B)/t_nro
@@ -242,17 +247,20 @@ $(B)/t_mii_sysdata: t_mii_sysdata.c ../hle_fs.c ../hle_account_users.c ../accoun
 	$(CLANG) -O1 -Wall -Wno-unused-function -I.. $(GINC) -o $@ t_mii_sysdata.c ../hle_bigstack.c ../save_sync.c ../hle_account_users.c -lz
 $(B)/t_fs_case: t_fs_case.c ../hle_fs.c ../hle_account_users.c ../account_users.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_fs_case.c ../hle_bigstack.c ../save_sync.c ../hle_account_users.c
-run: $(B)/t_save_sync $(B)/t_save_sync_metadata $(B)/t_save_sync_apple
+run: $(B)/t_save_sync $(B)/t_save_sync_metadata $(B)/t_save_store_locks $(B)/t_save_sync_apple
 $(B)/t_save_sync: t_save_sync.c t_fs_stub.c ../hle_fs.c ../hle_account_users.c ../account_users.h ../save_sync.c ../save_sync.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Wno-unused-function -I.. $(GINC) -o $@ t_save_sync.c t_fs_stub.c ../hle_bigstack.c ../save_sync.c ../hle_account_users.c
 $(B)/t_save_sync_metadata: t_save_sync_metadata.c ../save_sync.c ../save_sync.h | $(B)
 	$(CLANG) -O1 -Wall -Wno-unused-function -I.. -o $@ t_save_sync_metadata.c
+$(B)/t_save_store_locks: t_save_store_locks.c ../save_sync.c ../save_sync.h | $(B)
+	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. -o $@ t_save_store_locks.c ../save_sync.c
 $(B)/t_save_sync_apple: t_save_sync_apple.m ../save_sync.c ../save_sync_apple.m ../save_sync.h | $(B)
 	$(CLANG) -O1 -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_save_sync_apple.m ../save_sync.c ../save_sync_apple.m -framework Foundation
 .PHONY: save-sync
-save-sync: $(B)/t_save_sync $(B)/t_save_sync_metadata $(B)/t_save_sync_apple
+save-sync: $(B)/t_save_sync $(B)/t_save_sync_metadata $(B)/t_save_store_locks $(B)/t_save_sync_apple
 	TMPDIR="$(abspath $(B))" $(B)/t_save_sync $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_metadata $(QUIET)
+	TMPDIR="$(abspath $(B))" $(B)/t_save_store_locks $(QUIET)
 	TMPDIR="$(abspath $(B))" $(B)/t_save_sync_apple $(QUIET)
 AUDIO_INPUT_STUB = ../audio_input.c audio_input_platform_stub.c
 AUDIO_INPUT_DEPS = $(AUDIO_INPUT_STUB) ../audio_input.h

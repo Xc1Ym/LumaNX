@@ -154,11 +154,15 @@ lets_go_frame_period_binding = [{
 }]
 
 
-def check_sword_shield_period_table(module, start):
+def _locate_sword_shield_scheduler(module):
+    """Locate Pokémon Sword/Shield's 60 Hz scheduler, .bseq sequence clock and material float evaluator structurally."""
     image = module.image
+    words = module.text
     pointers = got_values(image)
 
     def relocated_load(pc, register):
+        if pc + 8 > module.text_end:
+            return 0
         page_word, load_word = struct.unpack_from('<II', image, pc)
         page = adrp(page_word, pc)
         load = ldr64(load_word)
@@ -166,59 +170,642 @@ def check_sword_shield_period_table(module, start):
             return 0
         return pointers.get(page[1] + load[2], 0)
 
-    # The constructor installs the scheduler vtable at +0x118, and both app
-    # selectors dispatch through its second entry. Code fingerprints alone
-    # cannot check indirect callees or the relocated table they read.
-    vtable = relocated_load(start + 0x140, 9)
-    setter = pointers.get(vtable + 0x18, 0)
-    store = pointers.get(vtable + 0x20, 0)
-    # The setter indexes the table by w2 and dispatches to the store, which
-    # writes x2 into the slot selected by w1 (16-byte stride).
-    if (not module.text_end <= vtable <= len(image) - 0x28
-            or not 0 < setter <= module.text_end - 24
-            or not 0 < store <= module.text_end - 12
-            or image[setter + 8:setter + 24] != bytes.fromhex('02d962f8 080040f9 030940f9 60001fd6')
-            or image[store:store + 12] != bytes.fromhex('08d0218b 020900f9 c0035fd6')):
-        raise MatchError('the scheduler period setter or its store does not match')
-    table = relocated_load(setter, 8)
-    periods = struct.pack('<QQ', 16_666_667, 33_333_334)
-    if table < module.text_end or image[table:table + len(periods)] != periods:
-        raise MatchError('the first two scheduler periods are not 16,666,667 and 33,333,334 ns')
+    # 1. Scheduler constructor: initializes both period slots to 33,333,334 ns
+    # (0x01fca056), installs the scheduler pointer at [xB, #sched_off], and
+    # writes the scheduler vtable whose setter reads (16,666,667, 33,333,334) ns.
+    ctor_hits = []
+    for start, end in module.functions.items():
+        if end - start < 0x160:
+            continue
+        lo, hi = start // 4, end // 4
+        for idx in range(lo, hi - 16):
+            w0 = words[idx]
+            if (w0 & 0xffffffe0) != 0x52940ac0:  # movz wR, #0xa056
+                continue
+            r = w0 & 31
+            if r == 31 or words[idx + 1] != (0x72a03f80 | r):  # movk wR, #0x1fc, lsl #16
+                continue
+            # Find two consecutive `stp xzr, xR, [xB, #slot0]` / `#slot0+0x10`,
+            # followed by `add xR, xB, #(slot0-8)` and `str xR, [xB, #sched_off]`.
+            sched_off = None
+            vtable_scan = None
+            for j in range(idx + 2, min(idx + 20, hi - 4)):
+                wj = words[j]
+                if (wj & 0xffc07c1f) != (0xa900001f | (r << 10)):
+                    continue
+                b = (wj >> 5) & 31
+                imm7 = (wj >> 15) & 0x7f
+                if b == 31 or imm7 < 2 or words[j + 1] != (0xa900001f | ((imm7 + 2) << 15) | (r << 10) | (b << 5)):
+                    continue
+                slot0 = imm7 * 8
+                if words[j + 2] != (0x91000000 | ((slot0 - 8) << 10) | (b << 5) | r):
+                    continue
+                ws = words[j + 3]
+                if (ws & 0xffc003ff) != (0xf9000000 | (b << 5) | r):
+                    continue
+                sched_off = ((ws >> 10) & 0xfff) * 8
+                vtable_scan = j + 4
+                break
+            if sched_off is None or vtable_scan is None:
+                continue
+            vtable = 0
+            for k in range(vtable_scan, min(vtable_scan + 8, hi - 2)):
+                add_w = words[k + 2]
+                vreg = add_w & 31
+                if vreg < 31 and add_w == (0x91004000 | (vreg << 5) | vreg):  # add xV, xV, #0x10
+                    vt = relocated_load(k * 4, vreg)
+                    if vt:
+                        vtable = vt
+                        break
+            setter = pointers.get(vtable + 0x18, 0)
+            store = pointers.get(vtable + 0x20, 0)
+            if (not module.text_end <= vtable <= len(image) - 0x28
+                    or not 0 < setter <= module.text_end - 24
+                    or not 0 < store <= module.text_end - 12
+                    or image[setter + 8:setter + 24] != bytes.fromhex('02d962f8 080040f9 030940f9 60001fd6')
+                    or image[store:store + 12] != bytes.fromhex('08d0218b 020900f9 c0035fd6')):
+                continue
+            table = relocated_load(setter, 8)
+            periods = struct.pack('<QQ', 16_666_667, 33_333_334)
+            if table < module.text_end or image[table:table + len(periods)] != periods:
+                continue
+            orig = struct.pack('<II', w0, words[idx + 1]).hex()
+            patched = struct.pack('<II', 0x528a0560 | r, 0x72a01fc0 | r).hex()
+            ctor_hits.append((start, (idx * 4 - start, orig, patched,
+                                      'initialize both scheduler periods to 16,666,667 ns'), sched_off))
+            break
+    if len(ctor_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield scheduler constructor, found {len(ctor_hits)}')
+    ctor_fn, ctor_cut, sched_off = ctor_hits[0]
+
+    # 2. Both app period setters: 0x18-byte thunks in adjacent vtable slots
+    # reading [x0, #sched_off] and tail-calling vtable[1] (the period setter).
+    slots_by_target = {}
+    for slot, target in pointers.items():
+        if 0 < target < module.text_end:
+            slots_by_target.setdefault(target, []).append(slot)
+    ldr_sched = 0xf9400000 | ((sched_off // 8) << 10)
+    pres_hits, upd_hits = [], []
+    for start, end in module.functions.items():
+        if end - start != 0x18 or start not in slots_by_target:
+            continue
+        fws = words[start // 4:end // 4]
+        if fws[0] != ldr_sched or fws[1] != 0xf9400008 or fws[2] != 0xf9400503 or fws[5] != 0xd61f0060:
+            continue
+        pair = (fws[3], fws[4])
+        if set(pair) == {0x320003e2, 0x2a1f03e1}:  # mov w2, #1; mov w1, wzr (slot 0: presentation)
+            delta = 0xc if pair[0] == 0x320003e2 else 0x10
+            pres_hits.append((start, (delta, 'e2030032', '02008052', 'select the 60 Hz period for presentation')))
+        elif set(pair) == {0x320003e1, 0x320003e2}:  # mov w1, #1; mov w2, #1 (slot 1: updates)
+            delta = 0xc if pair[0] == 0x320003e2 else 0x10
+            upd_hits.append((start, (delta, 'e2030032', '02008052', 'select the 60 Hz period for updates')))
+    if len(pres_hits) != 1 or len(upd_hits) != 1:
+        raise MatchError(f'expected 1 presentation and 1 update period setter, found {len(pres_hits)} and {len(upd_hits)}')
+    pres_fn, pres_cut = pres_hits[0]
+    upd_fn, upd_cut = upd_hits[0]
+    if not any(abs(a - b) == 8 for a in slots_by_target[pres_fn] for b in slots_by_target[upd_fn]):
+        raise MatchError('presentation and update period setters are not adjacent vtable entries')
+
+    # 3. .bseq sequence clock: checks 5 pause slots against FNV-1a offset basis
+    # 0xcbf29ce484222645, resets a negative tick counter to 0, otherwise adds 2.
+    # Counter offset moved from +0x7a0 (1.0.0) to +0x7a4 (1.3.2).
+    clock_hits = []
+    for start, end in module.functions.items():
+        if not (0x58 <= end - start <= 0x80):
+            continue
+        fws = words[start // 4:end // 4]
+        hreg = None
+        for i in range(len(fws) - 3):
+            if (fws[i] & 0xffffffe0) == 0xd284c8a0:  # movz xH, #0x2645
+                h = fws[i] & 31
+                if (h < 31 and fws[i + 1] == (0xf2b08440 | h)
+                        and fws[i + 2] == (0xf2d39c80 | h)
+                        and fws[i + 3] == (0xf2f97e40 | h)):
+                    hreg = h
+                    break
+        if hreg is None:
+            continue
+        # Verify 5 consecutive 8-byte pause slot checks comparing against xH.
+        pause_offs = []
+        for i in range(len(fws) - 2):
+            wi = fws[i]
+            if (wi & 0xffc003e0) == 0xf9400000:  # ldr xR, [x0, #p]
+                pr = wi & 31
+                if pr < 31 and pr != hreg:
+                    # cmp xR, xH follows immediately (or after the 4-word FNV load on slot 0)
+                    for k in (i + 1, i + 5):
+                        if (k + 1 < len(fws)
+                                and fws[k] == (0xeb00001f | (hreg << 16) | (pr << 5))
+                                and (fws[k + 1] & 0xff00001f) == 0x54000001):  # b.ne
+                            pause_offs.append(((wi >> 10) & 0xfff) * 8)
+                            break
+        if len(pause_offs) != 5 or pause_offs != [pause_offs[0] + 8 * k for k in range(5)]:
+            continue
+        # Tail: ldr wC, [x0, #cnt]; tbnz wC, #31, reset; add wC, wC, #2; str wC, [x0, #cnt]; ret
+        for i in range(len(fws) - 6):
+            wl = fws[i]
+            if (wl & 0xffc003e0) != 0xb9400000:
+                continue
+            c = wl & 31
+            cnt_imm = (wl >> 10) & 0xfff
+            cnt_off = cnt_imm * 4
+            if c == 31 or cnt_off >= pause_offs[0]:
+                continue
+            wt = fws[i + 1]
+            if (wt & 0xfff8001f) != (0x37f80000 | c):  # tbnz wC, #31, reset
+                continue
+            reset_idx = i + 1 + _signed((wt >> 5) & 0x3fff, 14)
+            add_orig = 0x11000800 | (c << 5) | c
+            add_new = 0x11000400 | (c << 5) | c
+            if (fws[i + 2] == add_orig
+                    and fws[i + 3] == (0xb9000000 | (cnt_imm << 10) | c)
+                    and fws[i + 4] == 0xd65f03c0
+                    and 0 <= reset_idx < len(fws) - 1
+                    and fws[reset_idx] == (0xb900001f | (cnt_imm << 10))
+                    and fws[reset_idx + 1] == 0xd65f03c0):
+                clock_hits.append((start, ((i + 2) * 4, struct.pack('<I', add_orig).hex(),
+                                           struct.pack('<I', add_new).hex(),
+                                           'advance .bseq cutscenes by one 60 Hz tick per update at 60 fps')))
+                break
+    if len(clock_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield .bseq sequence clock, found {len(clock_hits)}')
+    clock_fn, clock_cut = clock_hits[0]
+
+    # 4. Material animation evaluator: computes frintz s9, s8 once, then selects
+    # fractional vs whole frame via fcsel s0, s8, s9, eq for float and vector tracks.
+    # At 60 fps, forcing whole-frame evaluation on float tracks keeps 30 Hz atlas
+    # flipbooks (TranslateV0/TranslateU0) from sampling between texture rows.
+    eval_hits = []
+    for start, end in module.functions.items():
+        if not (0x140 <= end - start <= 0x280):
+            continue
+        fws = words[start // 4:end // 4]
+        if 0x1e25c109 not in fws:  # frintz s9, s8
+            continue
+        if not any((w & 0xff007fff) == 0x6d0023e9 for w in fws[:8]):  # stp d9, d8, [sp, ...] (s9 callee-saved)
+            continue
+        frint_idx = fws.index(0x1e25c109)
+        fcsels = [
+            i for i in range(frint_idx + 1, len(fws))
+            if fws[i] == 0x1e290d00  # fcsel s0, s8, s9, eq
+            and 0x39414288 in fws[max(frint_idx, i - 4):i]  # ldrb w8, [x20, #0x50]
+            and 0x7100011f in fws[max(frint_idx, i - 4):i]  # cmp w8, #0
+        ]
+        if len(fcsels) != 2:
+            continue
+        flt_idx, vec_idx = fcsels
+        flt_tail = fws[flt_idx + 1:min(flt_idx + 25, len(fws))]
+        vec_tail = fws[vec_idx + 1:min(vec_idx + 25, len(fws))]
+        if (0xd63f0100 in flt_tail and 0xbd005680 in flt_tail        # blr x8; str s0, [x20, #0x54]
+                and 0xd63f0100 in vec_tail and 0x3d801a80 in vec_tail):  # blr x8; str q0, [x20, #0x60]
+            eval_hits.append((start, (flt_idx * 4, '000d291e', '2041201e',
+                                      'sample material float tracks on whole 30 Hz frames at 60 fps')))
+    if len(eval_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield material evaluator, found {len(eval_hits)}')
+    eval_fn, eval_cut = eval_hits[0]
+
+    return [
+        (ctor_fn, [ctor_cut]),
+        (pres_fn, [pres_cut]),
+        (upd_fn, [upd_cut]),
+        (clock_fn, [clock_cut]),
+        (eval_fn, [eval_cut]),
+    ]
 
 
-# Both profiles opt in. Initialize both periods before the app can select
-# them again, then select the existing 60 Hz entry for each slot when
-# DM_FPS_TARGET=60 (the profile default); 30 or 0 runs the original 30 Hz code.
+# Both profiles opt in. At DM_FPS_TARGET=60 (the profile default), select the
+# native 60 Hz scheduler periods, step the .bseq cutscene clock by 1 tick per
+# update instead of 2, and evaluate material float tracks on whole 30 Hz frames
+# so texture-atlas flipbooks do not sample between rows. At 30 or 0, every site
+# runs its original 30 Hz instruction unchanged.
 sword_shield_scheduler = {
-    'name': 'Pokémon Sword and Shield 60 Hz scheduler',
+    'name': 'Pokémon Sword and Shield 60 Hz scheduler and cutscenes',
     'fps_60': True,
-    'functions': [
-        {
-            'size': 0x3d8,
-            'fingerprints': ['bba2a1a33bbf5132b3399a5af36ff789bae05dc21b802bb57fb4320c06235460'],
-            'check': check_sword_shield_period_table,
-            'cuts': [(0x104, 'c90a9452893fa072', '69058a52c91fa072', 'initialize both scheduler periods to 16,666,667 ns')],
-        },
-        {
-            # Slot 0 determines the requested NVN present interval.
-            'size': 0x18,
-            'fingerprints': ['17049856cc31953040a4ccaa7b9b1748f10c1bc2ad398056b5e876c873b7a23d'],
-            'cuts': [(0xc, 'e2030032', '02008052', 'select the 60 Hz period for presentation')],
-        },
-        {
-            # Slot 1 supplies the update period in the existing 30 Hz animation units.
-            'size': 0x18,
-            'fingerprints': ['d7d4852003ea66eec39133cff3488bc94c596299dea9741185c9ad59d9b57515'],
-            'cuts': [(0x10, 'e2030032', '02008052', 'select the 60 Hz period for updates')],
-        },
-    ],
+    'locate': _locate_sword_shield_scheduler,
 }
 
 sword_shield_scheduler_binding = [{
     'what': sword_shield_scheduler['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
-    'checked': 'Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine',
-    'why': 'The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.',
+    'checked': 'Sword and Shield 1.0.0 and 1.3.2 all match the scheduler constructor, period table, both app setters, .bseq sequence clock (+0x7a0 in 1.0.0 / +0x7a4 in 1.3.2) and material float evaluator structurally; Let’s Go, Pikachu! 1.0.2 uses different app selectors and presentation code',
+    'why': 'Sword and Shield select both scheduler periods in app code, hardcode +2 ticks per update in the .bseq clock, and author 30 Hz material atlas tracks without whole-frame flags. All five runtime-selectable sites apply together across both titles and updates.',
 }]
+
+
+_swsh_half_tick = struct.pack(
+    '<5I',
+    0x6b08013f,  # cmp w9, w8          (elapsed < duration?)
+    0x7a40b820,  # ccmp w1, #0, #0, lt (if elapsed < duration, test step == 0; else Z=0)
+    0x0b090129,  # add w9, w9, w9      (2 * elapsed)
+    0x1a891529,  # cinc w9, w9, eq     (+1 iff elapsed < duration && step == 0)
+    0x1e02fd20,  # scvtf s0, w9, #1    (convert with 1 fractional bit; t stays <= 1.0)
+).hex()
+
+_swsh_autowait_60 = struct.pack(
+    '<6I',
+    0x12001c49,  # and w9, w2, #0xff
+    0x0b090129,  # add w9, w9, w9
+    0x7103f93f,  # cmp w9, #0xfe       (cap at 254 so u8 counter > limit cannot wrap)
+    0x52801fca,  # mov w10, #0xfe
+    0x1a898149,  # csel w9, w10, w9, hi
+    0x39028809,  # strb w9, [x0, #0xa2]
+).hex()
+
+_swsh_text_speed_tables = {
+    (2, 1, 0, 0),    # 60 fps wait frames (Slow, Normal, Fast, Instant)
+    (1, 0, 0, 0),    # 30 fps wait frames
+    (2, 2, 2, 255),  # 60 fps CJK chars/update
+    (1, 1, 1, 255),  # 60 fps Latin chars/update
+    (2, 2, 4, 255),  # 30 fps CJK chars/update
+    (1, 1, 3, 255),  # 30 fps Latin chars/update
+}
+
+
+def _swsh_branch_target(words, off):
+    w = words[off // 4]
+    if (w & 0x7c000000) == 0x14000000:
+        return off + _signed(w & 0x3ffffff, 26) * 4
+    return None
+
+
+def _find_sword_shield_tasks(module):
+    """Locate Sword/Shield's Task constructor, KillTask, all 22 curve evaluators, and all 5 w1-ignoring counted battle tasks."""
+    words = module.text
+    pointers = got_values(module.image)
+    starts = sorted(module.functions)
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    # Task::Task (0x48 bytes): zeros [x19, #0x78], [x19, #0x6d..+0x74] via stur, and [x19, #0x60..+0x6f].
+    tctor_hits = []
+    for start, end in module.functions.items():
+        if end - start != 0x48:
+            continue
+        fws = words[start // 4:end // 4]
+        for i in range(len(fws) - 1):
+            if fws[i] == 0xf806d27f and fws[i + 1] == 0xa9067e7f and 0xf9003e7f in fws:
+                tctor_hits.append((start, i * 4))
+                break
+    if len(tctor_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield Task constructor, found {len(tctor_hits)}')
+    tctor, tctor_stur_off = tctor_hits[0]
+
+    # Collect every Task subclass's virtual Update(this, step) at vtable slot +0x38 (symbol + 0x48).
+    upd_fns = set()
+    for off in range(0, module.text_end, 4):
+        if _swsh_branch_target(words, off) != tctor:
+            continue
+        fn = fn_of(off)
+        if fn is None:
+            continue
+        fe = module.functions[fn]
+        for p in range(fn, fe - 8, 4):
+            pg = adrp(words[p // 4], p)
+            ld = ldr64(words[(p + 4) // 4])
+            if pg and ld and pg[0] == ld[1]:
+                vt = pointers.get(pg[1] + ld[2], 0)
+                if vt >= module.text_end:
+                    u = pointers.get(vt + 0x48, 0)
+                    if 0 < u < module.text_end and u in module.functions:
+                        upd_fns.add(u)
+
+    kill_cands = {
+        s for s, e in module.functions.items()
+        if e - s == 0xc
+        and words[s // 4] in (0x52800028, 0x320003e8)  # mov w8, #1
+        and words[s // 4 + 1] == 0x3901d008            # strb w8, [x0, #0x74]
+        and words[s // 4 + 2] == 0xd65f03c0            # ret
+    }
+
+    # Curve tasks: clamp elapsed += step (w1) against duration (w8), store, then scvtf s0, w9; scvtf s1, w8.
+    curves = []
+    kill_counts = {}
+    for u in sorted(upd_fns):
+        ue = module.functions[u]
+        fws = words[u // 4:ue // 4]
+        for j in range(min(24, len(fws) - 6)):
+            if (fws[j] == 0x6b09011f                         # cmp w8, w9
+                    and fws[j + 1] == 0xaa0003f3             # mov x19, x0
+                    and fws[j + 2] == 0x1a89b109             # csel w9, w8, w9, lt
+                    and (fws[j + 3] & 0xffc003ff) == 0xb9000009  # str w9, [x0, #elapsed]
+                    and (fws[j + 4] & 0xff00001f) == 0x34000008  # cbz w8, ...
+                    and fws[j + 5] == 0x1e220120             # scvtf s0, w9
+                    and fws[j + 6] == 0x1e220101             # scvtf s1, w8
+                    and j > 0
+                    and (fws[j - 1] in (0x0b010109, 0x0b010129)
+                         or (j > 1 and fws[j - 2] in (0x0b010109, 0x0b010129)))):
+                curves.append((u, (j + 5) * 4))
+                for k in range(len(fws)):
+                    t = _swsh_branch_target(words, u + k * 4)
+                    if t in kill_cands:
+                        kill_counts[t] = kill_counts.get(t, 0) + 1
+                break
+    if len(curves) < 20 or len(kill_counts) != 1:
+        raise MatchError(f'expected Sword/Shield curve tasks and unique KillTask, found {len(curves)} curves and {len(kill_counts)} KillTask')
+    kill_fn, = kill_counts
+    curve_set = {u for u, _ in curves}
+
+    def reads_w1_early(fws):
+        for w in fws[:25]:
+            if ((w & 0xfffffc00) in (0x0b010000, 0x4b010000)      # add/sub wD, wN, w1
+                    or (w & 0xffe0ffe0) == 0x2a0103e0              # mov wD, w1
+                    or (w & 0x7e00001f) == 0x34000001              # cbz/cbnz w1
+                    or (w & 0xffc0001f) == 0xb9000001):            # str w1, [...]
+                return True
+        return False
+
+    # w1-ignoring frame-counted tasks: call KillTask, ignore w1, and increment internal frame counters (+1).
+    counted = []
+    for u in sorted(upd_fns - curve_set):
+        ue = module.functions[u]
+        fws = words[u // 4:ue // 4]
+        if not any(_swsh_branch_target(words, u + k * 4) == kill_fn for k in range(len(fws))):
+            continue
+        if reads_w1_early(fws):
+            continue
+        if not any((w & 0xfffffc00) == 0x11000400 for w in fws):  # add wD, wN, #1
+            continue
+        w0 = int(fws[0])
+        if _relative(w0) or _pc_relative(w0):
+            raise MatchError(f'w1-ignoring battle task {u:#x} starts with non-position-independent word {w0:#x}')
+        counted.append((u, w0))
+    if len(counted) != 5:
+        raise MatchError(f'expected 5 w1-ignoring frame-counted Sword/Shield battle tasks, found {len(counted)}')
+    return tctor, tctor_stur_off, curves, counted
+
+
+def _locate_sword_shield_ui_and_curves(module):
+    """Locate Sword/Shield's native 60 fps text speed selector, auto-wait setter, menu repeat timer and 22 Task curve evaluators."""
+    image = module.image
+    words = module.text
+
+    # 1. Native 60 fps text speed selector (SetTextSpeed): tail-calls the 5-word SetSpeed leaf
+    #    and selects between Game Freak's own 30 fps and 60 fps wait/char tables via w2.
+    set_speed_hits = [
+        s for s, e in module.functions.items()
+        if e - s == 0x14 and list(words[s // 4:e // 4]) == [0x39027401, 0x39029401, 0x39029002, 0x39029802, 0xd65f03c0]
+    ]
+    if len(set_speed_hits) != 1:
+        raise MatchError(f'expected 1 MsgPrint SetSpeed leaf, found {len(set_speed_hits)}')
+    set_speed = set_speed_hits[0]
+
+    sts_hits = []
+    for s, e in module.functions.items():
+        if e - s < 0x80 or _swsh_branch_target(words, e - 4) != set_speed:
+            continue
+        fws = words[s // 4:e // 4]
+        # Verify `and w8, w2, #1; mov w20, w2` and `strh w8, [x0, #0x19c]` and all 6 rodata tables.
+        pair_off = None
+        for i in range(len(fws) - 1):
+            if fws[i] == 0x12000048 and fws[i + 1] == 0x2a0203f4:
+                pair_off = i * 4
+                break
+        if pair_off is None or 0x79033808 not in fws:  # strh w8, [x0, #0x19c]
+            continue
+        tables = set()
+        for off in range(s, e - 4, 4):
+            tgt = adrp_add_target(image, off)
+            if tgt is not None and module.text_end <= tgt <= len(image) - 16:
+                tables.add(struct.unpack_from('<4I', image, tgt))
+        if not _swsh_text_speed_tables <= tables:
+            continue
+        sts_hits.append((s, (pair_off, '48000012f403022a', '2800805234008052',
+                             'select the built-in 60 fps message speed tables and wait-timer rate')))
+    if len(sts_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield SetTextSpeed, found {len(sts_hits)}')
+    sts_fn, sts_cut = sts_hits[0]
+
+    # 2. MsgPrint auto-advance wait setter (SetAutoWait): double the u8 wait limit at 60 fps, capped at 254.
+    autowait_hits = [
+        s for s, e in module.functions.items()
+        if e - s == 0x18 and list(words[s // 4:e // 4]) == [0x71000c3f, 0x5400008c, 0xb9009001, 0x39028802, 0x39028c1f, 0xd65f03c0]
+    ]
+    if len(autowait_hits) != 1:
+        raise MatchError(f'expected 1 MsgPrint SetAutoWait, found {len(autowait_hits)}')
+    autowait_fn = autowait_hits[0]
+    autowait_cut = (0xc, '02880239', _swsh_autowait_60, 'double auto-advance message wait frames at 60 fps (capped at 254)')
+
+    # 3. Held-input repeat timer constructor (10-frame delay, 3-frame interval -> 20 / 6 at 60 fps).
+    mr_hits = []
+    for s, e in module.functions.items():
+        if e - s != 0x24:
+            continue
+        fws = words[s // 4:e // 4]
+        if (fws[2] == 0xd2800149 and fws[3] == 0xf2c00069 and fws[5] == 0xa9002408
+                and fws[6] == 0x52800148 and fws[7] == 0xb9001008 and fws[8] == 0xd65f03c0):
+            mr_hits.append((s, [
+                (0x8, '490180d26900c0f2', '890280d2c900c0f2', 'repeat held input after 20 updates, then every 6 at 60 fps'),
+                (0x18, '48018052', '88028052', 'initialize the live input repeat countdown to 20 at 60 fps'),
+            ]))
+    if len(mr_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield input repeat constructor, found {len(mr_hits)}')
+    mr_fn, mr_cuts = mr_hits[0]
+
+    # 4. All 22 Task curve evaluators: sample half a tick ahead on zero-step 60 Hz updates (clamped to <= 1.0).
+    _, _, curves, _ = _find_sword_shield_tasks(module)
+
+    return [
+        (sts_fn, [sts_cut]),
+        (autowait_fn, [autowait_cut]),
+        (mr_fn, mr_cuts),
+        *[(fn, [(delta, '2001221e', _swsh_half_tick, 'sample task motion curve at clamped half ticks on zero steps')])
+          for fn, delta in curves],
+    ]
+
+
+sword_shield_ui_and_curves = {
+    'name': 'Pokémon Sword and Shield 60 Hz text speed, input repeat and task curves',
+    'fps_60': True,
+    'locate': _locate_sword_shield_ui_and_curves,
+}
+
+
+def _locate_sword_shield_battle_timing(module):
+    """Locate Sword/Shield's battle .bseq reader, battle update task-list dispatches, Task constructor and 5 w1-ignoring battle tasks."""
+    words = module.text
+    starts = sorted(module.functions)
+
+    def fn_of(addr):
+        i = bisect.bisect_right(starts, addr) - 1
+        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
+            return starts[i]
+        return None
+
+    # 1. Battle .bseq reader: advances its sequence twice per 30 Hz update (`bl tick; ...; b tick`).
+    reader_hits = []
+    for s, e in module.functions.items():
+        if not (0xb0 <= e - s <= 0x120):
+            continue
+        fws = words[s // 4:e // 4]
+        for i in range(len(fws) - 5):
+            if (fws[i] & 0xfc000000) != 0x94000000 or (fws[i + 4] & 0xfc000000) != 0x14000000:
+                continue
+            t1 = _swsh_branch_target(words, s + i * 4)
+            t2 = _swsh_branch_target(words, s + (i + 4) * 4)
+            if (t1 is not None and t1 == t2 and t1 in module.functions
+                    and list(words[t1 // 4:t1 // 4 + 3]) == [0x39462008, 0x34000048, 0xd65f03c0]
+                    and fws[i + 1] == 0xf9400e60 and fws[i + 2] == 0xa9417bfd and fws[i + 3] == 0xf84207f3):
+                reader_hits.append((s, i * 4, t1))
+    if len(reader_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield battle .bseq reader, found {len(reader_hits)}')
+    reader, reader_bl_off, tick = reader_hits[0]
+
+    # 2. Battle update: sole caller of reader, dispatching all three battle task lists with `mov w1, #1`.
+    upd_hits = []
+    for off in range(0, module.text_end, 4):
+        if (words[off // 4] & 0xfc000000) == 0x94000000 and _swsh_branch_target(words, off) == reader:
+            ufn = fn_of(off)
+            if ufn is not None:
+                upd_hits.append(ufn)
+    if len(upd_hits) != 1:
+        raise MatchError(f'expected 1 Sword/Shield battle update calling reader, found {len(upd_hits)}')
+    update = upd_hits[0]
+    ue = module.functions[update]
+    ufws = words[update // 4:ue // 4]
+    toggle_off = None
+    for i in range(min(10, len(ufws) - 1)):
+        if ufws[i] == 0xaa0003f3 and (ufws[i + 1] & 0xfc000000) == 0x94000000:  # mov x19, x0; bl ...
+            toggle_off = i * 4
+            break
+    if toggle_off is None:
+        raise MatchError('battle update prologue mov x19, x0 not found')
+    utl_sites = []
+    utl_targets = set()
+    for i in range(len(ufws) - 2):
+        if ufws[i] == 0x320003e1 and ufws[i + 1] == 0xaa1403e0 and (ufws[i + 2] & 0xfc000000) == 0x94000000:
+            t = _swsh_branch_target(words, update + (i + 2) * 4)
+            if t is not None:
+                utl_sites.append(i * 4)
+                utl_targets.add(t)
+    if len(utl_sites) != 3 or len(utl_targets) != 1:
+        raise MatchError(f'expected 3 battle UpdateTaskList dispatches to one target, found {len(utl_sites)} / {len(utl_targets)}')
+
+    # 3. Task::Task and the 5 w1-ignoring frame-counted battle tasks.
+    tctor, tctor_stur_off, _, counted = _find_sword_shield_tasks(module)
+
+    found = {
+        'toggle_off': toggle_off,
+        'list_offs': tuple(utl_sites),
+        'reader_bl_off': reader_bl_off,
+        'task_ctor_off': tctor_stur_off,
+        'counted_words': tuple(w0 for _, w0 in counted),
+    }
+    others = {'reader': reader, 'tick': tick, 'task_ctor': tctor}
+    for i, (fn, _) in enumerate(counted):
+        others[f'counted_{i}'] = fn
+    return update, found, others
+
+
+def _sword_shield_battle_timing_stub(ctx):
+    fps_mode = getattr(ctx, 'fps_mode', 0)
+    if not fps_mode:
+        return
+    f = ctx.found
+    scratch = ctx.scratch
+    fps_lo = fps_mode & 0xfff
+    scr_lo = scratch & 0xfff
+
+    # 1. Zero Task padding bytes +0x75..+0x77 in Task::Task (`stur xzr, [x19, #0x6d]` -> `str xzr, [x19, #0x70]`).
+    tctor_site = ctx.others['task_ctor'] + f['task_ctor_off']
+    ctx.site(tctor_site, '7fd206f8')
+    ctx.put(tctor_site, [0xf9003a7f], 'zero Task padding (+0x75..+0x77) for first-tick tracking')
+
+    # 2. Battle .bseq reader: skip the first `bl tick` at 60 fps so the tail `b tick` advances 1 tick per frame.
+    reader_site = ctx.others['reader'] + f['reader_bl_off']
+    tick = ctx.others['tick']
+    ctx.site(reader_site, nso_asm.BL(reader_site, tick).to_bytes(4, 'little').hex())
+    r_entry = ctx.here()
+    ctx.emit(nso_asm.ADRP(16, ctx.here(), fps_mode))
+    ctx.emit(0x39400210 | (fps_lo << 10))                   # ldrb w16, [x16, #fps_lo]
+    ctx.emit(nso_asm.CBNZW(16, ctx.here(), ctx.here() + 8)) # 60 fps -> ret
+    ctx.emit(nso_asm.B(ctx.here(), tick))                   # 30 fps -> tail-call tick
+    ctx.emit(0xd65f03c0)                                    # ret
+    ctx.put(reader_site, [nso_asm.BL(reader_site, r_entry)], 'advance battle .bseq sequence once per frame at 60 fps')
+
+    # 3. Battle update: toggle 1-byte step parity in scratch at 60 fps (always 1 at 30 fps).
+    tog_site = ctx.base + f['toggle_off']
+    ctx.site(tog_site, 'f30300aa')
+    tog_entry = ctx.here()
+    ctx.emit(0xaa0003f3)                                    # mov x19, x0 (original)
+    ctx.emit(nso_asm.ADRP(16, ctx.here(), fps_mode))
+    ctx.emit(0x39400210 | (fps_lo << 10))                   # ldrb w16, [x16, #fps_lo]
+    cbz_pc = ctx.here()
+    ctx.emit(nso_asm.CBNZW(16, cbz_pc, cbz_pc + 24) ^ 0x01000000)  # cbz w16, mode_30
+    ctx.emit(nso_asm.ADRP(17, ctx.here(), scratch))
+    ctx.emit(0x39400230 | (scr_lo << 10))                   # ldrb w16, [x17, #scr_lo]
+    ctx.emit(0x52000210)                                    # eor w16, w16, #1
+    ctx.emit(0x39000230 | (scr_lo << 10))                   # strb w16, [x17, #scr_lo]
+    ctx.emit(nso_asm.B(ctx.here(), tog_site + 4))
+    # mode_30:
+    ctx.emit(nso_asm.ADRP(17, ctx.here(), scratch))
+    ctx.emit(0x52800030)                                    # mov w16, #1
+    ctx.emit(0x39000230 | (scr_lo << 10))                   # strb w16, [x17, #scr_lo]
+    ctx.emit(nso_asm.B(ctx.here(), tog_site + 4))
+    ctx.put(tog_site, [nso_asm.B(tog_site, tog_entry)], 'toggle alternating 0/1 battle task step at 60 fps')
+
+    # 4. Feed the frame's step parity (0/1 at 60 fps, always 1 at 30 fps) to all three battle task lists.
+    for loff in f['list_offs']:
+        lsite = ctx.base + loff
+        ctx.site(lsite, 'e1030032')                         # mov w1, #1
+        l_entry = ctx.here()
+        ctx.emit(nso_asm.ADRP(16, ctx.here(), scratch))
+        ctx.emit(0x39400201 | (scr_lo << 10))               # ldrb w1, [x16, #scr_lo]
+        ctx.emit(nso_asm.B(ctx.here(), lsite + 4))
+        ctx.put(lsite, [nso_asm.B(lsite, l_entry)], 'pass alternating 0/1 step to battle task list at 60 fps')
+
+    # 5. Guard all 5 w1-ignoring frame-counted battle tasks: always run their first tick immediately on spawn
+    #    (avoiding a 1-frame uninitialized pop), then run only on non-zero steps (30 Hz at 60 fps, every frame at 30 fps).
+    for i, w0 in enumerate(f['counted_words']):
+        fn = ctx.others[f'counted_{i}']
+        ctx.site(fn, w0.to_bytes(4, 'little').hex())
+        g_entry = ctx.here()
+        run_pc = g_entry + 12
+        skip_pc = g_entry + 28
+        ctx.emit(nso_asm.CBNZW(1, ctx.here(), run_pc))      # cbnz w1, run
+        ctx.emit(0x3941d410)                                # ldrb w16, [x0, #0x75]
+        ctx.emit(nso_asm.CBNZW(16, ctx.here(), skip_pc))    # cbnz w16, skip
+        # run:
+        ctx.emit(0x52800030)                                # mov w16, #1
+        ctx.emit(0x3901d410)                                # strb w16, [x0, #0x75]
+        ctx.emit(w0)                                        # original first instruction
+        ctx.emit(nso_asm.B(ctx.here(), fn + 4))
+        # skip:
+        ctx.emit(0xd65f03c0)                                # ret
+        ctx.put(fn, [nso_asm.B(fn, g_entry)], 'pace w1-ignoring battle task to 30 Hz after its initial tick')
+
+
+sword_shield_battle_timing = {
+    'name': 'Pokémon Sword and Shield 60 Hz battle sequence and task pacing',
+    'anchor': 'the battle .bseq reader, battle update task lists and Task hierarchy',
+    'locate': _locate_sword_shield_battle_timing,
+    'stub': _sword_shield_battle_timing_stub,
+    'others': ('reader', 'tick', 'task_ctor', 'counted_0', 'counted_1', 'counted_2', 'counted_3', 'counted_4'),
+    'scratch': 8,
+    'reviewed': [{
+        'toggle_off': 0x14,
+        'list_offs': (0x7c, 0xd4, 0x1d4),
+        'reader_bl_off': 0xb8,
+        'task_ctor_off': 0x20,
+        'counted_words': (0xd100c3ff, 0xd10183ff, 0xb9408008, 0x6db82beb, 0x6db82beb),
+    }],
+}
+
+sword_shield_timing_binding = [
+    *sword_shield_scheduler_binding,
+    {
+        'what': sword_shield_ui_and_curves['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+        'checked': 'Sword and Shield 1.0.0 and 1.3.2 all match SetTextSpeed (verifying all 6 native 30/60 fps tables), SetAutoWait, input repeat and all 22 Task curve evaluators structurally with zero false positives across unrelated titles',
+        'why': 'Sword and Shield hardcode the 30 fps flag in SetTextSpeed callers (despite shipping native 60 fps text tables and wait-timer mode), count auto-wait and input repeat in 30 Hz updates, and convert integer Task ticks to float curves.',
+    },
+    {
+        'what': sword_shield_battle_timing['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+        'checked': 'Sword and Shield 1.0.0 and 1.3.2 all match the battle .bseq reader, battle update (all 3 UpdateTaskList sites), Task constructor and all 5 w1-ignoring frame-counted battle tasks structurally',
+        'why': 'The battle .bseq reader calls tick twice per update, all three battle task lists pass a hardcoded step of 1, and 5 battle tasks ignore w1 and count calls directly; gating via TIMING_PAGE keeps 30 fps unchanged.',
+    },
+]
 
 
 # Trinity's refreshRate default is FPS30 (1) when the configuration has no
@@ -1204,6 +1791,471 @@ bf2_simulation_binding = [
 ]
 
 
+_smo_opening_patch_name = 'serialize InitSystem before opening scene initialization'
+_smo_dmb_ish = 0xd5033bbf
+_smo_ret_words = (0xd65f03c0, 0xd65f0fff)  # ret / retab
+
+
+def _smo_cbz_w(rt, frm, to):
+    off = to - frm
+    assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+    return 0x34000000 | (((off >> 2) & 0x7ffff) << 5) | rt
+
+
+def _smo_cbz_x(rt, frm, to):
+    off = to - frm
+    assert -(1 << 20) <= off < (1 << 20) and off % 4 == 0
+    return 0xb4000000 | (((off >> 2) & 0x7ffff) << 5) | rt
+
+
+def _smo_ldrb(rt, rn, imm):
+    assert 0 <= imm < 4096
+    return 0x39400000 | (imm << 10) | (rn << 5) | rt
+
+
+def _smo_unique_cstring(img, start, needle):
+    pos = img.find(needle, start)
+    if pos < 0:
+        return None
+    if img.find(needle, pos + 1) >= 0:
+        return None
+    return pos
+
+
+def _smo_branch_target(at, w):
+    if (w & 0x7c000000) == 0x14000000:
+        return ('bl' if (w >> 31) else 'b'), at + _signed(w & 0x3ffffff, 26) * 4
+    return None, None
+
+
+def _smo_find_string_refs(module, str_addr):
+    """Return [(fn_start, fn_end, add_pc, out_reg)] for `adrp`+`add` (up to 3 interleaved insns) referencing `str_addr`."""
+    words = module.text
+    fn_of, _ = locator_searches(module)
+    want_page = str_addr & ~0xfff
+    want_off = str_addr & 0xfff
+    n = len(words)
+    hits = []
+    for i in range(n - 1):
+        p = adrp(words[i], i * 4)
+        if p is None or p[1] != want_page:
+            continue
+        rd = p[0]
+        bounds = fn_of(i * 4)
+        if bounds is None:
+            continue
+        max_j = min(n, bounds[1] // 4, i + 5)
+        for j in range(i + 1, max_j):
+            w2 = words[j]
+            if (w2 & 0xffc003e0) == (0x91000000 | (rd << 5)) and ((w2 >> 10) & 0xfff) == want_off:
+                hits.append((bounds[0], bounds[1], j * 4, w2 & 31))
+                break
+            if _relative(w2) or (w2 & 0xfe000000) == 0xd6000000:
+                break
+            if adrp(w2, j * 4) is not None and (w2 & 31) == rd:
+                break
+    return hits
+
+
+def _smo_writes_zero(words, idx, rt):
+    if rt == 31:
+        return True
+    if idx > 0:
+        prev = words[idx - 1]
+        if prev in (0x52800000 | rt, 0xd2800000 | rt, 0x2a1f03e0 | rt, 0xaa1f03e0 | rt):
+            return True
+    return False
+
+
+def _smo_extract_init_system_done_off(module, tgt):
+    """If `tgt` is HakoniwaSequence::initSystem guarded by a done byte, return its offset, else None."""
+    if tgt not in module.functions:
+        return None
+    end = module.functions[tgt]
+    if end - tgt < 12:
+        return None
+    words = module.text
+    done_off = None
+    body_start = None
+    this_reg = 0
+    # Form A (shrink-wrapped, e.g. 1.4.1): `ldrb wR, [x0, #done_off]; cbz wR, tgt+12; ret`.
+    w0, w1, w2 = words[tgt // 4:tgt // 4 + 3]
+    if (w0 & 0xffc003e0) == 0x39400000 and (w0 & 31) not in (0, 31) and w2 == 0xd65f03c0:
+        r = w0 & 31
+        cand = (w0 >> 10) & 0xfff
+        if (w1 & 0xff00001f) == (0x34000000 | r) and (tgt + 4 + _signed((w1 >> 5) & 0x7ffff, 19) * 4) == tgt + 12:
+            done_off = cand
+            body_start = tgt + 12
+    # Form B (non-shrink-wrapped prologue, e.g. 1.0.0): `mov xThis, x0; ldrb wR, [xThis, #done_off]; cbnz wR, epilogue`.
+    if done_off is None:
+        scan_hi = min(end - 4, tgt + 0x30)
+        for a in range(tgt, scan_hi, 4):
+            w = words[a // 4]
+            if (w & 0xffffffe0) == 0xaa0003e0 and 19 <= (w & 31) <= 28:
+                this_reg = w & 31
+                continue
+            if (w & 0xffc003e0) == (0x39400000 | (this_reg << 5)) and (w & 31) not in (this_reg, 31):
+                r = w & 31
+                cand = (w >> 10) & 0xfff
+                wn = words[a // 4 + 1]
+                if (wn & 0xff00001f) == (0x35000000 | r):
+                    ep = (a + 4) + _signed((wn >> 5) & 0x7ffff, 19) * 4
+                    if a + 4 < ep < end and any(
+                        words[k] in _smo_ret_words for k in range(ep // 4, min(end // 4, ep // 4 + 6))
+                    ):
+                        done_off = cand
+                        body_start = a + 8
+                        break
+            if _relative(w) or (w & 0xfe000000) == 0xd6000000:
+                break
+    if done_off is None or body_start is None:
+        return None
+    # In shrink-wrapped bodies (or if `ldrb` preceded `mov xThis, x0`), `this` is saved in the body prologue.
+    if this_reg == 0:
+        for a in range(body_start, min(end, body_start + 0x80), 4):
+            w = words[a // 4]
+            if (w & 0xffffffe0) == 0xaa0003e0 and 19 <= (w & 31) <= 28:
+                this_reg = w & 31
+                break
+            if _relative(w) or (w & 0xfe000000) == 0xd6000000:
+                break
+    store_end = end
+    if this_reg == 0:
+        for a in range(body_start, end, 4):
+            w = words[a // 4]
+            if _relative(w) or (w & 0xfe000000) == 0xd6000000:
+                store_end = a
+                break
+    done_stores = [
+        (k, words[k] & 31)
+        for k in range(body_start // 4, store_end // 4)
+        if (words[k] & 0xffc003e0) == (0x39000000 | (this_reg << 5))
+        and ((words[k] >> 10) & 0xfff) == done_off
+    ]
+    if not done_stores or any(_smo_writes_zero(words, k, rt) for k, rt in done_stores):
+        return None
+    return done_off
+
+
+def _smo_locate_init_system_done_off(module):
+    """Locate HakoniwaSequence::initSystem via StartOpeningDemo + InitSystem and read its done-byte offset."""
+    img, text_end = module.image, module.text_end
+    words = module.text
+
+    demo_str = _smo_unique_cstring(img, text_end, b'StartOpeningDemo\0')
+    init_str = _smo_unique_cstring(img, text_end, b'InitSystem\0')
+    if demo_str is None or init_str is None:
+        raise MatchError('StartOpeningDemo or InitSystem string not unique')
+
+    demo_refs = _smo_find_string_refs(module, demo_str)
+    demo_ctors = sorted({fs for fs, _, _, _ in demo_refs})
+    if len(demo_ctors) != 1:
+        raise MatchError(f'expected 1 HakoniwaStateDemoOpening constructor, found {len(demo_ctors)}')
+    demo_ctor = demo_ctors[0]
+
+    init_refs = _smo_find_string_refs(module, init_str)
+    seq_inits = []
+    for fs, fe, pc, _ in init_refs:
+        calls_demo = any(
+            _smo_branch_target(a, words[a // 4]) == ('bl', demo_ctor)
+            for a in range(fs, fe, 4)
+        )
+        if calls_demo:
+            seq_inits.append((fs, fe, pc))
+    if len(seq_inits) != 1:
+        raise MatchError(f'expected 1 HakoniwaSequence::init creating InitSystem + DemoOpening, found {len(seq_inits)}')
+    fs, fe, init_pc = seq_inits[0]
+
+    gots = got_values(img)
+    win_lo = max(fs, init_pc - 0x40)
+    win_hi = min(fe, init_pc + 0x50)
+    adrp_pages = {}
+    functor_hits = []
+    for a in range(win_lo, win_hi, 4):
+        w = words[a // 4]
+        p = adrp(w, a)
+        if p is not None:
+            adrp_pages[p[0]] = p[1]
+            continue
+        ld = ldr64(w)
+        if ld is not None and ld[1] in adrp_pages:
+            slot = adrp_pages[ld[1]] + ld[2]
+            tgt = gots.get(slot)
+            if tgt is not None:
+                done_off = _smo_extract_init_system_done_off(module, tgt)
+                if done_off is not None:
+                    functor_hits.append((tgt, done_off))
+    if len(functor_hits) != 1:
+        raise MatchError(f'expected 1 InitSystem functor with done-byte guard, found {len(functor_hits)}')
+    return functor_hits[0]
+
+
+def _smo_verify_async_functor_thread(module, start_fn):
+    """Verify AsyncFunctorThread::start and its companion isDone, returning (is_done_fn, thr_done_off)."""
+    if start_fn not in module.functions:
+        return None
+    start_end = module.functions[start_fn]
+    if not (0x20 <= start_end - start_fn <= 0x60):
+        return None
+    words = module.text
+    saw_blr = False
+    thr_done_off = None
+    for a in range(start_fn, start_end, 4):
+        w = words[a // 4]
+        if (w & 0xfffffc1f) == 0xd63f0000:
+            saw_blr = True
+        elif saw_blr and (w & 0xffc0001f) == 0x3900001f:  # strb wzr, [xRn, #imm]
+            thr_done_off = (w >> 10) & 0xfff
+            break
+    if thr_done_off is None:
+        return None
+
+    # Companion `isDone`: `ldrb w0, [x0, #thr_done_off]; ret`, immediately after `start` or 16-byte aligned.
+    want_w0 = 0x39400000 | (thr_done_off << 10)
+    cands = [start_end]
+    aligned = (start_end + 15) & ~15
+    if aligned != start_end:
+        cands.append(aligned)
+    for cand in cands:
+        if cand in module.functions and module.functions[cand] - cand == 8:
+            if words[cand // 4] == want_w0 and words[cand // 4 + 1] == 0xd65f03c0:
+                return cand, thr_done_off
+    return None
+
+
+def _locate_smo_opening_init_order(module):
+    """Locate HakoniwaStateDemoOpening::exeStart where createSceneAsync and InitSystem->start overlap."""
+    img, text_end = module.image, module.text_end
+    words = module.text
+
+    init_fn, done_off = _smo_locate_init_system_done_off(module)
+
+    seq_str = _smo_unique_cstring(img, text_end, b'Sequence=ProductSequence\0')
+    if seq_str is None:
+        raise MatchError('Sequence=ProductSequence string not unique')
+
+    matches = []
+    for fs, fe, str_pc, str_reg in _smo_find_string_refs(module, seq_str):
+        if str_reg != 5:  # x5 = "Sequence=ProductSequence" argument to createSceneAsync
+            continue
+        create_call = None
+        for a in range(str_pc + 4, min(fe, str_pc + 56), 4):
+            kind, _ = _smo_branch_target(a, words[a // 4])
+            if kind == 'bl':
+                create_call = a
+                break
+            if kind == 'b':
+                break
+        if create_call is None or create_call + 12 > fe:
+            continue
+
+        # Immediately after createSceneAsync: `ldr x0, [xThis, #init_thr_off]; bl start_fn`.
+        w_ldr, w_bl = words[create_call // 4 + 1], words[create_call // 4 + 2]
+        if (w_ldr & 0xffc0001f) != 0xf9400000:
+            continue
+        this_reg = (w_ldr >> 5) & 31
+        if not (19 <= this_reg <= 28):
+            continue
+        init_thr_off = ((w_ldr >> 10) & 0xfff) * 8
+        kind, start_fn = _smo_branch_target(create_call + 8, w_bl)
+        if kind != 'bl':
+            continue
+        verified_thr = _smo_verify_async_functor_thread(module, start_fn)
+        if verified_thr is None:
+            continue
+        is_done_fn, thr_done_off = verified_thr
+
+        # Verify `mov xThis, x0; bl isFirstStep; tbz w0, #0, check_60f` near function entry.
+        tbz_addr = check_60f = None
+        saw_this_mov = False
+        for a in range(fs, min(str_pc, fs + 0x30), 4):
+            w = words[a // 4]
+            if w == (0xaa0003e0 | this_reg):  # mov xThis, x0
+                saw_this_mov = True
+            elif saw_this_mov and (w & 0xfff8001f) == 0x36000000:  # tbz w0, #0, target
+                prev_kind, _ = _smo_branch_target(a - 4, words[a // 4 - 1])
+                if prev_kind == 'bl':
+                    tgt = a + _signed((w >> 5) & 0x3fff, 14) * 4
+                    if create_call + 12 < tgt < fe:
+                        tbz_addr, check_60f = a, tgt
+                        break
+        if tbz_addr is None or check_60f is None:
+            continue
+
+        # Extract mSequence and mFirstScene offsets from `ldp xRt1, x1, [xThis, #seq_off]` before str_pc
+        # and confirm `str x*, [xThis, #scene_off]` stores a non-null newly constructed scene.
+        seq_off = scene_off = ldp_pc = None
+        for a in range(str_pc - 4, tbz_addr, -4):
+            w = words[a // 4]
+            if (w & 0xffc07fe0) == (0xa9400400 | (this_reg << 5)) and (w & 31) != 31:
+                imm = _signed((w >> 15) & 0x7f, 7) * 8
+                if 0 <= imm < 0x200:
+                    seq_off, scene_off, ldp_pc = imm, imm + 8, a
+                    break
+        if seq_off is None:
+            continue
+        scene_stores = []
+        for a in range(tbz_addr + 4, create_call, 4):
+            w = words[a // 4]
+            if (w & 0xffc003e0) == (0xf9000000 | (this_reg << 5)) and ((w >> 10) & 0xfff) * 8 == scene_off:
+                scene_stores.append((a, w & 31))
+            elif (w & 0xffc003e0) == (0xa9000000 | (this_reg << 5)):
+                imm = _signed((w >> 15) & 0x7f, 7) * 8
+                if imm == scene_off:
+                    scene_stores.append((a, w & 31))
+                elif imm + 8 == scene_off:
+                    scene_stores.append((a, (w >> 10) & 31))
+        if not any(a < ldp_pc for a, _ in scene_stores) or any(
+            _smo_writes_zero(words, a // 4, rt) for a, rt in scene_stores
+        ):
+            continue
+
+        # Verify `mov w1, #0x3c; [mov x0, xThis;] bl isGreaterEqualStep; tbz w0, #0, epilogue` at check_60f.
+        epilogue = None
+        mov_x0_this = 0xaa0003e0 | (this_reg << 16)
+        for a in range(check_60f, min(fe - 8, check_60f + 0x28), 4):
+            if words[a // 4] not in (0x52800781, 0x321e0fe1):  # movz / orr w1, #0x3c
+                continue
+            bl_at = a + 8 if (a + 12 < fe and words[a // 4 + 1] == mov_x0_this) else a + 4
+            if bl_at + 8 > fe:
+                continue
+            w1, w2 = words[bl_at // 4], words[bl_at // 4 + 1]
+            if _smo_branch_target(bl_at, w1)[0] == 'bl' and (w2 & 0xfff8001f) == 0x36000000:
+                ep = (bl_at + 4) + _signed((w2 >> 5) & 0x3fff, 14) * 4
+                if bl_at + 4 < ep < fe and any(
+                    words[k] in _smo_ret_words for k in range(ep // 4, min(fe // 4, ep // 4 + 8))
+                ):
+                    epilogue = ep
+                    break
+        if epilogue is None:
+            continue
+
+        found = {
+            'tbz_delta': tbz_addr - fs,
+            'tbz_orig': struct.pack('<I', words[tbz_addr // 4]).hex(),
+            'start_call_delta': (create_call + 8) - fs,
+            'start_call_orig': struct.pack('<I', w_bl).hex(),
+            'check_60f_delta': check_60f - fs,
+            'epilogue_delta': epilogue - fs,
+            'this_reg': this_reg,
+            'seq_off': seq_off,
+            'scene_off': scene_off,
+            'init_thr_off': init_thr_off,
+            'done_off': done_off,
+            'thr_done_off': thr_done_off,
+        }
+        matches.append((fs, found, {
+            'InitSystem functor': init_fn,
+            'AsyncFunctorThread::start': start_fn,
+            'AsyncFunctorThread::isDone': is_done_fn,
+        }))
+
+    if len(matches) != 1:
+        raise MatchError(f'expected 1 HakoniwaStateDemoOpening::exeStart site, found {len(matches)}')
+    return matches[0]
+
+
+def _smo_opening_init_order_stub(ctx):
+    """Run InitSystem to completion before creating FirstSequenceScene and starting InitializeThread."""
+    start_fn = ctx.others.get('AsyncFunctorThread::start')
+    is_done_fn = ctx.others.get('AsyncFunctorThread::isDone')
+    if start_fn is None or is_done_fn is None:
+        return
+
+    f = ctx.found
+    base = ctx.base
+    tbz_site = base + f['tbz_delta']
+    body = tbz_site + 4
+    start_call_site = base + f['start_call_delta']
+    check_60f = base + f['check_60f_delta']
+    epilogue = base + f['epilogue_delta']
+    this_reg = f['this_reg']
+
+    ctx.site(tbz_site, f['tbz_orig'])
+    ctx.site(start_call_site, f['start_call_orig'])
+
+    # Stub layout (17 words, 0x44 bytes):
+    #   +0x00: cbz  w0, +0x20 (check_scene)
+    #   +0x04: ldr  x8, [xThis, #seq_off]
+    #   +0x08: ldrb w8, [x8, #done_off]
+    #   +0x0c: cbz  w8, +0x14 (start_init)
+    #   +0x10: b    body
+    #   +0x14: ldr  x0, [xThis, #init_thr_off]
+    #   +0x18: bl   AsyncFunctorThread::start
+    #   +0x1c: b    epilogue
+    #   +0x20: ldr  x8, [xThis, #scene_off]
+    #   +0x24: cbz  x8, +0x2c (check_done)
+    #   +0x28: b    check_60f
+    #   +0x2c: ldr  x0, [xThis, #init_thr_off]
+    #   +0x30: bl   AsyncFunctorThread::isDone
+    #   +0x34: cbnz w0, +0x3c (go_body)
+    #   +0x38: b    epilogue
+    #   +0x3c: dmb  ish
+    #   +0x40: b    body
+    stub = ctx.here()
+    ctx.emit(_smo_cbz_w(0, stub + 0x00, stub + 0x20))
+    ctx.emit(nso_asm.LDRX(8, this_reg, f['seq_off'] // 8))
+    ctx.emit(_smo_ldrb(8, 8, f['done_off']))
+    ctx.emit(_smo_cbz_w(8, stub + 0x0c, stub + 0x14))
+    ctx.emit(nso_asm.B(stub + 0x10, body))
+    ctx.emit(nso_asm.LDRX(0, this_reg, f['init_thr_off'] // 8))
+    ctx.emit(nso_asm.BL(stub + 0x18, start_fn))
+    ctx.emit(nso_asm.B(stub + 0x1c, epilogue))
+    ctx.emit(nso_asm.LDRX(8, this_reg, f['scene_off'] // 8))
+    ctx.emit(_smo_cbz_x(8, stub + 0x24, stub + 0x2c))
+    ctx.emit(nso_asm.B(stub + 0x28, check_60f))
+    ctx.emit(nso_asm.LDRX(0, this_reg, f['init_thr_off'] // 8))
+    ctx.emit(nso_asm.BL(stub + 0x30, is_done_fn))
+    ctx.emit(nso_asm.CBNZW(0, stub + 0x34, stub + 0x3c))
+    ctx.emit(nso_asm.B(stub + 0x38, epilogue))
+    ctx.emit(_smo_dmb_ish)
+    ctx.emit(nso_asm.B(stub + 0x40, body))
+
+    ctx.put(tbz_site, [nso_asm.B(tbz_site, stub)], 'start InitSystem first and defer FirstSequenceScene until InitSystem completes')
+    ctx.put(start_call_site, [nso_asm.NOP], 'InitSystem already started and completed before createSceneAsync')
+
+
+smo_opening_init_order = {
+    'name': _smo_opening_patch_name,
+    'anchor': 'HakoniwaStateDemoOpening::exeStart (StartOpeningDemo + InitSystem + Sequence=ProductSequence)',
+    'locate': _locate_smo_opening_init_order,
+    'others': ['InitSystem functor', 'AsyncFunctorThread::start', 'AsyncFunctorThread::isDone'],
+    'reviewed': [
+        {   # Switch 2 1.4.1 (dfc5bb2d13bddab1)
+            'tbz_delta': 0x1c, 'tbz_orig': 'a0040036',
+            'start_call_delta': 0x90, 'start_call_orig': 'f51d1494',
+            'check_60f_delta': 0xb0, 'epilogue_delta': 0xd8,
+            'this_reg': 19, 'seq_off': 0x18, 'scene_off': 0x20,
+            'init_thr_off': 0x68, 'done_off': 0x1f8, 'thr_done_off': 0x18,
+        },
+        {   # Switch 1 1.4.1 (b424be150a8e7d78)
+            'tbz_delta': 0x18, 'tbz_orig': 'a0040036',
+            'start_call_delta': 0x8c, 'start_call_orig': '29cf0b94',
+            'check_60f_delta': 0xac, 'epilogue_delta': 0xd4,
+            'this_reg': 19, 'seq_off': 0x18, 'scene_off': 0x20,
+            'init_thr_off': 0x68, 'done_off': 0x1f8, 'thr_done_off': 0x18,
+        },
+        {   # Switch 1 1.0.0 (3ca12dfaaf9c82da)
+            'tbz_delta': 0x18, 'tbz_orig': 'a0040036',
+            'start_call_delta': 0x8c, 'start_call_orig': '01651494',
+            'check_60f_delta': 0xac, 'epilogue_delta': 0xd4,
+            'this_reg': 19, 'seq_off': 0x18, 'scene_off': 0x20,
+            'init_thr_off': 0x68, 'done_off': 0x1e8, 'thr_done_off': 0x18,
+        },
+    ],
+    'stub': _smo_opening_init_order_stub,
+}
+
+smo_opening_init_order_binding = [{
+    'what': _smo_opening_patch_name,
+    'now': 'game',
+    'goal': 'game',
+    'purpose': 'race',
+    'checked': 'Switch 2 1.4.1 (dfc5bb2d…), Switch 1 1.4.1 (b424be15…), and Switch 1 1.0.0 (3ca12dfa…) mains: disassembled HakoniwaStateDemoOpening::exeStart, HakoniwaSequence::initSystem, AsyncFunctorThread::start/isDone, and unlocked StationedResourceHeap; structural locator verified offline with zero false positives across 40 unrelated mains and live Mac fresh-save boots on Switch 2 1.4.1',
+    'why': 'on a fresh save, HakoniwaStateDemoOpening starts InitializeThread and InitSystem together (both priority 47, core 0); on the host they run in parallel and race unlocked StationedResourceHeap and al::ResourceSystem tables. Deferring createSceneAsync until InitSystem completes matches HakoniwaStateBootLoadData without a host per-core lock',
+}]
+
+
 def find_sora_allocator_multiplier(fn):
     """Locate the SORA allocator's 10.0x reservation multiplier before nn::os::AllocateAddressRegion.
 
@@ -1855,89 +2907,73 @@ def locate_monolith_region_lock_s2(module):
 
 
 def locate_unity_2018_threaded_stream_buffer(module):
-    """Locate Unity 2018 ThreadedStreamBuffer's four handshake functions structurally across Unity 2018.3/2018.4 variants."""
+    """Locate Unity 2018 ThreadedStreamBuffer's four handshake functions structurally across Unity 2018.1/2018.3/2018.4 variants, whatever registers and stack slots the compiler chose."""
     img = module.image
-    fn_of, scan_words = locator_searches(module)
+    fn_of, _ = locator_searches(module)
 
-    # 1. reader going to sleep: spin 999 iterations, then stlr "reader sleeping" (+0x118) + ldr write_pos (+0x80).
-    fn1_hits = scan_words((0x91046268, 0x889ffd19, 0x91020268, 0xb9400108))
-    fn1_fn = fn_of(fn1_hits[0]) if len(fn1_hits) == 1 else None
-    if fn1_fn is None:
-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer reader sleep site, found {len(fn1_hits)}')
-    fn1_s, _ = fn1_fn
-    fn1_at = fn1_hits[0] + 12
-    if not any((struct.unpack_from('<I', img, q)[0] & 0xfffffc1f) == 0x710f9c1f
-               for q in range(max(fn1_s, fn1_hits[0] - 0x40), fn1_hits[0], 4)):
-        raise MatchError('ThreadedStreamBuffer reader sleep missing spin limit check')
+    def words(at, n):
+        return struct.unpack_from(f'<{n}I', img, at) if at + 4 * n <= module.text_end else (0,) * n
 
-    # 2. reader: two inline (+0xd8) checks + one tail (stack slot [sp, #0x18]) check after stlr read_pos (+0x40).
-    fn2_by_fn = {}
-    for p in scan_words((0x91010269, 0x889ffd28, 0x91036268, 0xb9400108)):
-        fn = fn_of(p)
-        if fn is not None:
-            fn2_by_fn.setdefault(fn, []).append(p + 12)
-    fn2_cands = []
-    for (s2, e2), pair_sites in fn2_by_fn.items():
-        if len(pair_sites) != 2:
+    def store_release(at):
+        """add xA, xB, #off; stlr wV, [xA] at `at` → (xB, off)"""
+        add, stlr = words(at, 2)
+        if add & 0xffc00000 == 0x91000000 and stlr & 0xfffffc00 == 0x889ffc00 and stlr >> 5 & 31 == add & 31:
+            return add >> 5 & 31, add >> 10 & 0xfff
+        return None
+
+    # Each site by (word stored, word loaded): "add; stlr" followed at once by "add xC, xB, #off; ldr wD, [xC]" (direct), or by "cmp wN, #1; b.eq; ldr xC, [sp, #slot]; ldr wD, [xC]; cbz wD"
+    # (tail: the flag's address comes from the stack).
+    direct, tail = {}, {}
+    pos = img.find(b'\x9f\x88', 0, module.text_end)
+    while pos >= 0:
+        p = pos - 6
+        pos = img.find(b'\x9f\x88', pos + 1, module.text_end)
+        if p < 0 or p % 4 or (stored := store_release(p)) is None or stored[1] not in (0x40, 0x80, 0xd8, 0x118):
             continue
-        tail_sites = [
-            q + 20 for q in range(s2, e2 - 24, 4)
-            if struct.unpack_from('<3I', img, q) == (0x91010269, 0x889ffd28, 0x7100069f)
-            and (struct.unpack_from('<I', img, q + 12)[0] & 0xff00001f) == 0x54000000
-            and struct.unpack_from('<2I', img, q + 16) == (0xf9400fe8, 0xb9400108)
-            and (struct.unpack_from('<I', img, q + 24)[0] & 0xff00001f) == 0x34000008
-        ]
-        if len(tail_sites) == 1:
-            fn2_cands.append((s2, pair_sites + tail_sites))
-    if len(fn2_cands) != 1:
-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer reader, found {len(fn2_cands)}')
-    fn2_s, fn2_sites = fn2_cands[0]
+        base, off = stored
+        w2, w3, w4, w5, w6 = words(p + 8, 5)
+        if w2 & 0xffc003e0 == 0x91000000 | base << 5 and w3 & 0xfffffc00 == 0xb9400000 and w3 >> 5 & 31 == w2 & 31:
+            direct.setdefault((off, w2 >> 10 & 0xfff), []).append(p + 12)
+        elif (w2 & 0xfffffc1f == 0x7100041f and w3 & 0xff00001f == 0x54000000 and w4 & 0xffc003e0 == 0xf94003e0
+              and w5 & 0xfffffc00 == 0xb9400000 and w5 >> 5 & 31 == w4 & 31 and w6 & 0xff00001f == 0x34000000 | w5 & 31):
+            tail.setdefault(off, []).append(p + 20)
 
-    # 3. writer: two inline (+0x118) checks + one tail (stack slot [sp, #0x10]) check after stlr write_pos (+0x80).
-    fn3_by_fn = {}
-    for p in scan_words((0x91020269, 0x889ffd28, 0x91046268, 0xb9400108)):
-        fn = fn_of(p)
-        if fn is not None:
-            fn3_by_fn.setdefault(fn, []).append(p + 12)
-    fn3_cands = []
-    for (s3, e3), pair_sites in fn3_by_fn.items():
-        if len(pair_sites) != 2:
-            continue
-        tail_sites = [
-            q + 20 for q in range(s3, e3 - 24, 4)
-            if struct.unpack_from('<3I', img, q) == (0x91020269, 0x889ffd28, 0x7100069f)
-            and (struct.unpack_from('<I', img, q + 12)[0] & 0xff00001f) == 0x54000000
-            and struct.unpack_from('<2I', img, q + 16) == (0xf9400be8, 0xb9400108)
-            and (struct.unpack_from('<I', img, q + 24)[0] & 0xff00001f) == 0x34000008
-        ]
-        if len(tail_sites) == 1:
-            fn3_cands.append((s3, pair_sites + tail_sites))
-    if len(fn3_cands) != 1:
-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer writer, found {len(fn3_cands)}')
-    fn3_s, fn3_sites = fn3_cands[0]
+    def sleep(name, stored, loaded):
+        # A side going to sleep spins about 1,000 times first (cmp #999 or #1000), then sets its flag and loads the other side's position again.
+        hits = direct.get((stored, loaded), [])
+        fn = fn_of(hits[0]) if len(hits) == 1 else None
+        if fn is None:
+            raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer {name} sleep site, found {len(hits)}')
+        if not any(words(q, 1)[0] & 0xfffffc1f in (0x710f9c1f, 0x710fa01f) for q in range(fn[0], hits[0], 4)):
+            raise MatchError(f'ThreadedStreamBuffer {name} sleep missing spin limit check')
+        return fn[0], hits
 
-    # 4. writer going to sleep: spin 999 iterations, then stlr "writer sleeping" (+0xd8) + ldr read_pos (+0x40).
-    fn4_hits = scan_words((0x91036289, 0x889ffd39, 0x91010289, 0xb9400129))
-    fn4_fn = fn_of(fn4_hits[0]) if len(fn4_hits) == 1 else None
-    if fn4_fn is None:
-        raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer writer sleep site, found {len(fn4_hits)}')
-    fn4_s, _ = fn4_fn
-    fn4_at = fn4_hits[0] + 12
-    if not any((struct.unpack_from('<I', img, q)[0] & 0xfffffc1f) == 0x710f9c1f
-               for q in range(max(fn4_s, fn4_hits[0] - 0x40), fn4_hits[0], 4)):
-        raise MatchError('ThreadedStreamBuffer writer sleep missing spin limit check')
+    def wake(name, stored, loaded):
+        # A side that moved its position checks the other side's flag: two inline checks and one tail check in one function.
+        by_fn = {}
+        for at in direct.get((stored, loaded), []):
+            if (fn := fn_of(at)) is not None:
+                by_fn.setdefault(fn, []).append(at)
+        cands = [(fn[0], sorted(sites + tails)) for fn, sites in by_fn.items()
+                 for tails in [[at for at in tail.get(stored, []) if fn[0] <= at < fn[1]]] if len(sites) == 2 and len(tails) == 1]
+        if len(cands) != 1:
+            raise MatchError(f'expected 1 Unity 2018 ThreadedStreamBuffer {name}, found {len(cands)}')
+        return cands[0]
+
+    def cuts(found, why):
+        start, sites = found
+        out = []
+        for at in sites:
+            ldr = words(at, 1)[0]
+            ldar = 0x88dffc00 | ldr & 0x3ff
+            out.append((at - start, struct.pack('<I', ldr).hex(), struct.pack('<I', ldar).hex(), f'{why[0]}: ldr w{ldr & 31},[x{ldr >> 5 & 31}] → ldar ({why[1]})'))
+        return start, out
 
     return [
-        (fn1_s, [(fn1_at - fn1_s, '080140b9', '08fddf88',
-                  'stream reader going to sleep: ldr w8,[x8] → ldar (write position after the store-release of "reader sleeping")')]),
-        (fn2_s, [(at - fn2_s, '080140b9', '08fddf88',
-                  'stream reader: ldr w8,[x8] → ldar ("writer sleeping" after the store-release of the read position)')
-                 for at in sorted(fn2_sites)]),
-        (fn3_s, [(at - fn3_s, '080140b9', '08fddf88',
-                  'stream writer: ldr w8,[x8] → ldar ("reader sleeping" after the store-release of the write position)')
-                 for at in sorted(fn3_sites)]),
-        (fn4_s, [(fn4_at - fn4_s, '290140b9', '29fddf88',
-                  'stream writer going to sleep: ldr w9,[x9] → ldar (read position after the store-release of "writer sleeping")')]),
+        cuts(sleep('reader', 0x118, 0x80), ('stream reader going to sleep', 'write position after the store-release of "reader sleeping"')),
+        cuts(wake('reader', 0x40, 0xd8), ('stream reader', '"writer sleeping" after the store-release of the read position')),
+        cuts(wake('writer', 0x80, 0x118), ('stream writer', '"reader sleeping" after the store-release of the write position')),
+        cuts(sleep('writer', 0xd8, 0x40), ('stream writer going to sleep', 'read position after the store-release of "writer sleeping"')),
     ]
 
 
@@ -2056,7 +3092,73 @@ def _locate_snowdrop_unused_slot_pool(module):
     return hits
 
 
+_boot_sysload_hold = 'Atelier Lydie & Suelle boot system-load banner deadlock'
+_boot_nop_hex = struct.pack('<I', 0xd503201f).hex()
+
+
+def _locate_boot_sysload_hold(module):
+    """Locate the boot scene's `cbnz wG, ...` that stalls waiting for a 1.0 s banner timer.
+
+    When SaveLoadNX_ExecuteSystemLoad finishes in under one 60 Hz frame on fast storage,
+    the main thread never sees the in-flight status (3) that opens the "Loading System Data"
+    banner; the banner stays closed, its 1.0 s timer never ticks, and state 2 loops forever
+    once system-data-loaded is set. NOPping the `cbnz` lets state 2 close the dialog (only marks it
+    closed when unopened) and advance to state 3 immediately after load completion.
+    """
+    img = module.image
+    fn_of, scan_words = locator_searches(module)
+    matches = []
+
+    for pc in scan_words([0x710f9c1f]):  # cmp w0, #0x3e7
+        bounds = fn_of(pc)
+        if bounds is None or pc + 52 > bounds[1]:
+            continue
+        w1, w2, w3, w4, w5, w6, w7, w8, w9, w10, w11, w12 = struct.unpack_from('<12I', img, pc + 4)
+        if (w1 & 0xff00001f) != 0x54000001:  # b.ne <still loading>
+            continue
+        if (w2 & 0xffc00000) != 0xbd400000:  # ldr sA, [xB, #timer_off]
+            continue
+        s_a, x_b = w2 & 31, (w2 >> 5) & 31
+        if (w3 & 0xffffffe0) != 0x1e2e1000:  # fmov sC, #1.0
+            continue
+        s_c = w3 & 31
+        if w4 != (0x1e202000 | (s_c << 16) | (s_a << 5)):  # fcmp sA, sC
+            continue
+        if w5 != 0x540000a5:  # b.pl +20 -> state = 3
+            continue
+        if (w6 & 0x9f000000) != 0x90000000:  # adrp xG, ...
+            continue
+        x_g = w6 & 31
+        if (w7 & 0xffc003ff) != (0xf9400000 | (x_g << 5) | x_g):  # ldr xG, [xG, #got_off]
+            continue
+        if w8 != (0x39400000 | (x_g << 5) | x_g):  # ldrb wG, [xG]
+            continue
+        if (w9 & 0xff00001f) != (0x35000000 | x_g):  # cbnz wG, <return>
+            continue
+        if (w10 & 0xffc003ff) != (0xf9400000 | (x_b << 5)):  # ldr x0, [xB, #dialog_off]
+            continue
+        if (w11 & 0xffffffe0) not in (0x320007e0, 0x52800060):  # mov wS, #3
+            continue
+        w_s = w11 & 31
+        if (w12 & 0xffc003ff) != (0xb9000000 | (x_b << 5) | w_s):  # str wS, [xB, #state_off]
+            continue
+        fn_start = bounds[0]
+        cut_off = pc + 36 - fn_start
+        matches.append((fn_start, [(cut_off, struct.pack('<I', w9).hex(), _boot_nop_hex, _boot_sysload_hold)]))
+
+    if len(matches) != 1:
+        raise MatchError(f'expected 1 boot system-load banner wait, found {len(matches)}')
+    return matches[0]
+
+
 MATCH_CUTS = {'main': [
+    # Gust's Atelier Lydie & Suelle boot scene (original and DX) stalls in state 2 waiting on the 1.0 s "Loading System Data" banner timer when SaveLoadNX_ExecuteSystemLoad
+    # finishes reading SYSTEM_DATA in under one 60 Hz frame on fast storage so the banner never opens. NOPping the timer-wait cbnz lets state 2 run dialog->Close() (a no-op
+    # when unopened) and advance to state 3.
+    # Checked: Atelier Lydie & Suelle DX 1.0.0 (main+0x132620) and 1.0.3 (main+0x1329b0; 5/5 Mac boots), original 1.0.0 (main+0x115fb0) and 1.0.7 (main+0x121840; 6/6 Mac boots);
+    # no match on Atelier Ryza, Atelier Ryza 2, Atelier Lulua, or Layton's Mystery Journey.
+    {'name': _boot_sysload_hold, 'locate': _locate_boot_sysload_hold},
+
     # Unity 2018's ThreadedStreamBuffer, the ring buffer every Unity worker thread is fed through (UnityGfxDeviceWorker, BatchDeleteObjects, ...), wakes a sleeping side with a Dekker
     # handshake on two words. The reader that finds nothing to read sets its "reader sleeping" flag (+0x118) with a store-release and loads the write position (+0x80) again before
     # sleeping on its semaphore; a writer stores the write position with a store-release and then checks that flag. The mirror pair: a writer short of space sets "writer sleeping"
@@ -2068,6 +3170,9 @@ MATCH_CUTS = {'main': [
     # the store: 14 of 14 runs booted and kept presenting (the game's note). The cause is in the engine's code, which the rewriter changes deliberately.
     # Checked 2026-11-09: FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition 1.0.3 (Unity 2018.4.2f1) and 1.0.0, and Raging Loop 1.0.0 (Unity 2018.3.10f1).
     # Checked 2026-11-20: Untitled Goose Game 1.1.2 (Unity 2018.4.1f1) and Thronebreaker 1.0.2 (Unity 2018.4.2f1).
+    # Checked 2026-12-23: Katamari Damacy REROLL 1.2 (Unity 2018.1.2f1): the same four functions with other registers, the two stack slots swapped and a spin limit of 1,000; without
+    # the load-acquires it stopped before its first frame in 3 of 6 starts on an M2 Max, with them it started 4 of 4 times. The same rule finds all eight loads in R-Type Dimensions EX 1.2.0
+    # (Unity 2018.1.9f1) and Bad North 2.00 (Unity 2018.4.0f1), which the earlier instruction words missed too; those two were not seen to stop.
     # Unity 2017.4 (Cuphead, AI: THE SOMNIUM FILES, RS3) and Ori 1.2.1 have other code there, cleanly skipped (MatchError).
     {'name': 'Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases',
      'locate': locate_unity_2018_threaded_stream_buffer},

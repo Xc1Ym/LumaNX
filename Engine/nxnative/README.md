@@ -20,9 +20,11 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Bravely Default Flying Fairy HD Remaster](dm/games/0400DC401FCE6000/README.md)
 - [Cronos: The New Dawn](dm/games/040023502410A000/README.md) — opening sequence and third-person gameplay tested with the Mac development build
 - [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
+- [DAVE THE DIVER – Nintendo Switch 2 Edition](dm/games/040097F018538001/README.md) — title, boat and opening Blue Hole dive tested with the Mac development build
 - [DELTARUNE](dm/games/0400303021AAC000/README.md)
 - [Devil May Cry 5](dm/games/0400CA902660C000/README.md)
 - [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
+- [DYNASTY WARRIORS: ORIGINS](dm/games/0400617024E42000/README.md) — opening cutscene and playable village sequence tested with the Mac development build
 - [EA SPORTS FC 26](dm/games/0400C460219B2000/README.md)
 - [eFootball Kick-Off!](dm/games/0400984020BE8000/README.md)
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
@@ -61,6 +63,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Pokémon Pokopia](dm/games/0400A3A01EE4C000/README.md)
 - [Pokémon Scarlet – Nintendo Switch 2 Edition](dm/games/0400A3D008C5C000/README.md)
 - [PRAGMATA](dm/games/0400C76024710000/README.md)
+- [RAIDOU Remastered: The Mystery of the Soulless Army](dm/games/04003FB022F4E000/README.md) — opening sequence and Kuzunoha Training Hall tested with the Mac development build
 - [Red Dead Redemption: Nintendo Switch 2 Edition](dm/games/040000B0196AA000/README.md)
 - [Resident Evil 4](dm/games/0400569027BF4000/README.md)
 - [Resident Evil 7 Biohazard Gold Edition](dm/games/0400101024F7A000/README.md)
@@ -69,6 +72,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Splatoon Raiders](dm/games/0400380020056000/README.md)
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
 - [Star Wars Outlaws](dm/games/0400FED0215A4000/README.md)
+- [Starsand Island](dm/games/0400C3F0272EE000/README.md)
 - [Stellar Blade Complete Edition](dm/games/0400341027E14000/README.md)
 - [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
 - [Super Mario Galaxy 2 – Nintendo Switch 2 Edition](dm/games/0400FD8022DAA000/README.md)
@@ -86,6 +90,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](dm/games/040074F013262001/README.md)
 - [Xenoblade Chronicles X: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400453019AA8001/README.md)
 - [Yakuza 0 Director's Cut](dm/games/0400BBB020FF0000/README.md)
+- [Yakuza Kiwami](dm/games/0400F65024266000/README.md) — opening sequence and Kamurocho street tested with the Mac development build
 - [Yoshi and the Mysterious Book](dm/games/0400245021D2C000/README.md)
 
 ## Community front ends

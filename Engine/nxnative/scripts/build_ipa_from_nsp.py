@@ -34,7 +34,7 @@
 # another compiler at or above the minimum proceeds with a note; an older compiler stops an NVN game's build before its shader steps, unless ALLOW_OTHER_METAL / --allow-other-metal. Issue #242 reported corruption with another compiler; the cause is still unconfirmed.
 # Python 3.12+ is required for bounded archive mappings inside images. The Python running this file needs lz4, capstone 5.x, fonttools and zbic (and backports.zstd before Python 3.14); also needed: Xcode, xcodegen, zstd. SPIRV-Cross is the in-repo build. A first run takes 2 (Metroid Dread) to 10 minutes (Breath of the Wild: 5 of them the shader split), longer when shader libraries must be compiled; a repeat run with unchanged inputs takes about 20 s (Metroid Dread), mostly packing the IPA. Key values are never printed.
 # The console shows one line per stage ([k/n] stage, with a bar, done/total, percent, elapsed time and ETA where the work can be counted); the tools' own output goes only to logs/ (PROGRESS / --progress). --progress json writes newline-delimited JSON events to stdout.
-import ast, collections, contextlib, ctypes, errno, getpass, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types
+import ast, collections, contextlib, ctypes, errno, getpass, gzip, hashlib, importlib.util, json, os, re, shlex, shutil, signal, struct, subprocess, sys, tempfile, threading, time, types, zlib
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/games"))
 import game as gamemod   # game profiles and shared iOS PSO GPU selection
@@ -58,7 +58,6 @@ import shader_cache   # the compile cache as one file, read in place
 import vol_space   # the space a build may write, with what APFS frees on demand
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/gfx/tools"))
 import dmsh_mtlcache   # drop_host_lines: the Metal tool version text without the build Mac's lines
-import vk_gro
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pack_dump   # a folder of a game's files instead of NSPs
 import pack_nup   # a game in a NUP container instead of NSPs
@@ -1424,12 +1423,32 @@ def frame_step_builds(path, table='FRAME_STEP'):   # the keys of a table of a pa
     return set()
 
 
+def prewarm_text(p):   # a prewarm list, gzipped or plain; None with a red line when it is damaged: it only saves compiles during play, so it never stops a build
+    try:
+        raw = p.read_bytes()
+        return (gzip.decompress(raw) if raw.startswith(gamemod.GZIP_MAGIC) else raw).decode('utf-8')
+    except (OSError, EOFError, zlib.error, UnicodeDecodeError) as e:
+        say(f'[RED] the prewarm list {p} cannot be read, its rows are left out: {e}'); return None
+
+
+def merge_prewarm_lists(own, more, title):
+    """The prewarm list own (text) with the rows of the list more it lacks below its own, each list in its order (the host builds in that order, first use first); own itself when it
+    lacks none. Rows are the same as the apps compare them (PrewarmUpload.swift canonicalRowDigest): an R or M row recorded before the pipeline key grew is the longer row less its zeros"""
+    def same(row): return row.rstrip('0') if row.startswith(('R\t', 'M\t')) else row
+    seen, new = {same(r) for r in own.splitlines()}, []
+    for r in more.splitlines():
+        if r and not r.startswith('#') and same(r) not in seen: seen.add(same(r)); new.append(r)
+    if not new: return own
+    return (own if not own or own.endswith('\n') else own + '\n') + f'# From the list of title {title}.\n' + '\n'.join(new) + '\n'
+
+
 def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_label=''):
     """The game's profile for a version it was not brought up on (the folder has no update, another update, files of other builds, or a registered build under another title ID: app),
     in pdir (outside the repository, where a provisional profile goes): its keys as they are, with this version's build row, package and shader versions, and app's title ID and
     main.npdm's program ID when app is not the profile's title. The shader tables, the chain header and the run-time capture list are
     left out: the build makes them again from this version's own files, as for a provisional profile. The hand-written tables (the prewarm list, shader_facts_manual.tsv) are copied:
-    they name shaders by content key. A folder derived from the same inputs (the files copied and the game.tsv written, kept in <pdir>.derived.key) is kept as it is, with what later
+    they name shaders by content key. When app is not the profile's title, the rows players recorded under app's title (dm/games/<app>/pso_manifest.tsv.gz, where the importer files what an
+    app sends) go below the profile's own. A folder derived from the same inputs (the files copied and the game.tsv written, kept in <pdir>.derived.key) is kept as it is, with what later
     stages wrote into it (the heap check, the region check, the split's tables), so their own reuse holds. shader_only preserves the registered game.tsv rows and OpenGL capture list:
     only the generated shader tables change (patch_nso.py still loads the source profile's patches.py). The modules are the profile's that this version ships and those main imports from that the list leaves out. A profile with frame step stubs (FRAME_STEP) and no function-matched ones (MATCH_FRAME_STEP) for other builds only gets fps_target 0 for this version:
     its main has no state page, so a cap of 30 or 60 would present every vsync while the game steps 1/30 s per frame (double speed). Returns the version's display version"""
@@ -1481,7 +1500,9 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
             continue
         out.append(line)
     text, kf, skf = '\n'.join(out) + '\n', derived_key(pdir), derived_split_key(pdir)   # beside the profile, not in it: no tool reads them as tables
-    key = fingerprint(('files', src), text)
+    tlist = gamemod.HERE / f'{app:016X}' / gamemod.MANIFEST_NAMES[0] if ids else None   # the prewarm list of app's own title
+    if tlist and not tlist.is_file(): tlist = None
+    key = fingerprint(('files', src + ([tlist] if tlist else [])), text)
     # What the split reads of the derived profile besides the tables it writes (split_profile_inputs): game.tsv's settings and the registered tables of SPLIT_TABLES the folder
     # copies (the hand-written facts). When only other copied files changed (the game's note, the prewarm list, geo_mesh.tsv), the copies are made again and
     # the tables the split and the shader step wrote are kept, so the split's reuse holds: wiping them made the split run again on unchanged game files
@@ -1493,10 +1514,19 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
         try: kept = collections.Counter(r for r in rows((pdir / 'game.tsv').read_text(encoding='utf-8')) if r[0] in keys)
         except (OSError, UnicodeError): kept = None
         return kept == expected
+    def add_title_list(p):   # below the rows of the profile's list just copied; a damaged list gives none and the other stands
+        more = prewarm_text(p)
+        if more is None: return
+        own = prewarm_text(g.manifest()) if g.manifest().is_file() else None
+        merged = more if own is None else merge_prewarm_lists(own, more, f'{app:016X}')
+        if merged == own: return
+        for n in gamemod.MANIFEST_NAMES: (pdir / n).unlink(missing_ok=True)
+        (pdir / gamemod.MANIFEST_NAMES[0]).write_bytes(gamemod.gzip_bytes(merged))
     def copy_in(keep):   # the copies of src, made again; the folder's other files go, but for game.tsv and keep
         for p in pdir.iterdir():
             if p.name != 'game.tsv' and not keep(p): rmtree(p)
         for p in src: shutil.copyfile(p, pdir / p.name)
+        if tlist: add_title_list(tlist)
         kf.write_text(f'{key}\n'); skf.write_text(f'{skey}\n')
     why = 'no folder yet' if not (pdir / 'game.tsv').is_file() else 'game.tsv changed since' if not game_kept() else None
     if not why:
@@ -3068,8 +3098,11 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
     PROG.set(step='image')
     tmp = d / 'jit.partial'; rmtree(tmp)
     run([py, repo / 'dm/tools/jit_capture.py', '--profile', g.id] + sorted(str(x) for x in caps.iterdir() if x.is_dir() and not x.name.endswith('.partial')) + [tmp], logs / 'jit_capture.log', env=env)
+    lines = (logs / 'jit_capture.log').read_text(errors='replace').strip().splitlines()
+    for ln in lines:   # captures it cannot place are left out of the image, which is built all the same (exit 0): only these lines say so. A failure's are in the log's last lines, which run prints
+        if ln.startswith('[RED] '): say(ln)
     swap_in(tmp, out)
-    PROG.end((logs / 'jit_capture.log').read_text(errors='replace').strip().splitlines()[-1][:120])
+    PROG.end(lines[-1][:120])
     return out
 
 
@@ -3916,9 +3949,6 @@ def shader_regressions(py, repo, lib_dir, chain, logs):
                      'ALLOW_SHADER_REGRESSIONS = True (--allow-shader-regressions) packs the app without those shaders')
 
 
-SPIRV_MAGIC = b'\x03\x02\x23\x07'
-FSL_MAGIC = b'@FSL'
-BGFX_MATERIAL_MAGIC = struct.pack('<Q', 0x0A11DA1A)
 GL_SHADER_EXTS = ('.vert', '.frag', '.glsl', '.vs', '.fs')
 
 
@@ -3936,22 +3966,16 @@ def layer_shader_content(root, api, repo=None):
     """Content-sensitive digest of shader inputs inside a loose directory (relative path + bytes),
     scoped to the inputs vk_shaders.py or gl_shaders.py read so non-shader assets and audio archives are not hashed."""
     h = hashlib.sha256()
+    if api == 'vk':
+        import vk_shaders
+        for rel, _ in files_under(root):
+            vk_shaders.update_content_digest(h, rel, os.path.join(os.fspath(root), rel))
+        return h.hexdigest()
     mvgl_mod = None
     for rel, _ in files_under(root):
         p = os.path.join(os.fspath(root), rel)
         low = rel.lower()
-        if api == 'vk':
-            try:
-                with open(p, 'rb') as f:
-                    head = f.read(8)
-                    if not (head.startswith((SPIRV_MAGIC, FSL_MAGIC)) or head == BGFX_MATERIAL_MAGIC or vk_gro.is_shader_archive(p, head)): continue
-                    fh = hashlib.sha256(head)
-                    while chunk := f.read(1 << 20): fh.update(chunk)
-            except OSError:
-                h.update(f'err\0{rel}\0'.encode())
-            else:
-                h.update(f'vk\0{rel}\0'.encode()); h.update(fh.digest())
-        elif api == 'gl':
+        if api == 'gl':
             if low.endswith(GL_SHADER_EXTS):
                 try:
                     fh = hashlib.sha256()

@@ -158,14 +158,18 @@ enum { NQC_NONE, NQC_RENDER, NQC_COMPUTE };
 static inline unsigned nq_op_class(uint32_t op) {
     switch(op) {
     case OP_DRAW: case OP_DRAW_IDX: case OP_MULTI_DRAW: case OP_DRAW_TEX: case OP_CLEAR_COLOR: case OP_CLEAR_DS: case OP_CLEAR_TEX:
-    case OP_AS_BUILD: case OP_AS_COPY: case OP_RT_DISPATCH: case OP_DLSS: return NQC_RENDER;
-    case OP_DISPATCH: case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_STRIDE: case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_BUF: return NQC_COMPUTE;
+    case OP_TF_STATE: case OP_AS_BUILD: case OP_AS_COPY: case OP_RT_DISPATCH: case OP_DLSS: return NQC_RENDER;
+    case OP_DISPATCH: case OP_COPY_B2B: case OP_COPY_B2T: case OP_COPY_T2B: case OP_COPY_T2T: case OP_CLEAR_BUF: return NQC_COMPUTE;
     default: return NQC_NONE;
     }
+}
+static inline int nq_op_works(uint32_t op) {
+    return nq_op_class(op) != NQC_NONE || op == OP_UPDATE_UB;
 }
 static inline void nq_note_op(nq_node *n, const uint8_t *p, op_hdr h) {
     unsigned cls = nq_op_class(h.op);
     if (cls) { n->cls_any |= 1u << cls; n->worked = 1; }
+    else if (nq_op_works(h.op)) { n->worked = 1; }
     else if (h.op == OP_BARRIER && h.size >= 12) {
         uint32_t bits; memcpy(&bits, p + 8, 4);
         if (bits) { n->bar_any = 1; if (n->worked) n->bar_tail = 1; }
@@ -242,7 +246,8 @@ void nvn_queue_gpu_progress(void) {
     pthread_cond_broadcast(&nq_cv); pthread_mutex_unlock(&nq_mu);
 }
 // During post_run(gpu_fence), post_complete has already run every earlier fence on the same Metal queue
-// and has not raised g_done/g_qdone yet, so treat <= gpu_fence on the publishing queue as landed.
+// and has not raised g_done yet, so treat <= gpu_fence on the publishing queue as landed. Those of the other
+// Metal queue it waited for ran before it too, and mtl_fence_done knows them (post_run marks each record).
 static inline int nq_fence_done_at(uint64_t f, uint64_t gpu_fence) {
     return !f || mtl_fence_done(f) || (f <= gpu_fence && mtl_fence_mq(f) == mtl_fence_mq(gpu_fence));
 }
@@ -412,7 +417,7 @@ static void *nq_worker(void *unused) {
                 if(q->qf[1] && (n->bar_any || n->signal_count) && q->qf[1]>pre[1]) pre[1]=q->qf[1];
                 mtl_sub_preneed(pre);
                 mtl_exec_rest(NULL,0);
-                unsigned sub_cls=n->cls_any, sub_bar_any=n->bar_any, sub_bar_tail=n->bar_tail;
+                unsigned sub_cls=n->cls_any, sub_worked=n->worked, sub_bar_any=n->bar_any, sub_bar_tail=n->bar_tail;
                 for (nq_node *cur = n; ; ) {
                     mtl_ubq_set(cur->ubq); mtl_b2tq_set(cur->b2tq, cur->bytes); mtl_sbq_set(cur->sbq);
                     mtl_exec(cur->bytes);
@@ -436,8 +441,8 @@ static void *nq_worker(void *unused) {
                     if (!nx) break;
                     mtl_sub_coalesce_step();
                     if (nx->submit_rg > sub_rg) { sub_rg = mtl_reg_gen_now(); mtl_sub_set_reg_gen(sub_rg); }
-                    if (nx->bar_tail || (sub_cls && nx->bar_any)) sub_bar_tail = 1;
-                    sub_cls |= nx->cls_any; sub_bar_any |= nx->bar_any;
+                    if (nx->bar_tail || (sub_worked && nx->bar_any)) sub_bar_tail = 1;
+                    sub_cls |= nx->cls_any; sub_worked |= nx->worked; sub_bar_any |= nx->bar_any;
                     if ((nx->bar_any || nx->signal_count) && q->qf[1] > pre[1]) { pre[1] = q->qf[1]; mtl_sub_preneed(pre); }
                     cur = nx;
                 }
@@ -560,7 +565,7 @@ static inline void nq_bytes(nq_node *n, const void *bytes, size_t length) {
 }
 // Ops that need special handling in nq_record_one (control-flow rejection, wait/fence node cuts, event signals, AS descriptor snapshots, or CAP_K_PROG/CAP_K_TEX object snapshotting in cap_rec_fields).
 // All other canonical ops carry no snapshotted objects and can be copied in bulk during nq_flatten.
-_Static_assert(OP_COUNT_ == 66, "nvn_queue.inc: update NQ_SPECIAL_MASK for new ops");
+_Static_assert(OP_COUNT_ == 66, "nvn_queue.inc: update NQ_SPECIAL_MASK, nq_op_class, and nq_op_works for new ops");
 static const uint64_t NQ_SPECIAL_MASK =
     (1ull << OP_END) | (1ull << OP_JUMP) | (1ull << OP_CALL) |
     (1ull << OP_WAIT_EVENT) | (1ull << OP_WAIT_SYNC) | (1ull << OP_FENCE_SYNC) |
