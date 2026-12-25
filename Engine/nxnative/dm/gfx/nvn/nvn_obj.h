@@ -70,7 +70,7 @@ enum { PROG_DEPTH_UNSET, PROG_DEPTH_MINUS_W, PROG_DEPTH_ZERO };
 typedef struct prog_t { uint32_t magic; uint8_t nstage, depth; NVNshaderData sd[6]; uint64_t serial; } prog_t;     FITS(prog_t, NVNprogram);   // serial: table key for the replay layer's resolved result
 
 typedef struct { uint32_t magic, fenced; uint64_t fence; } sync_t;   /* fenced 1: physical, 2: acquire, 3: owned logical receipt, 4: owned deferred acquire wait */ FITS(sync_t, NVNsync);
-enum { NVN_SYNC_GL = 5 };   // the GL layer's shared-event serial
+enum { NVN_SYNC_GL = 5, NVN_SYNC_RECORDED = 6 };   // 5: GL shared-event serial; 6: CommandBufferFenceSync recorded, not yet submitted to a queue
 typedef struct { const pool_t *pool; int64_t off; } ev_builder_t;                             FITS(ev_builder_t, NVNeventBuilder);
 typedef struct { uint32_t magic; volatile uint32_t *val; const pool_t *pool; int64_t off; } ev_t; FITS(ev_t, NVNevent);   // pool / off: EventGetMemoryPool / Offset
 
@@ -435,5 +435,6 @@ int nvn_sparse_backing_address_hits(uint64_t addr, uint64_t size, nvn_buffer_ran
 uint64_t nvn_sparse_backing_span(uint64_t addr, uint64_t size);
 int nvn_sparse_read_alias(uint64_t lo, uint64_t hi);
 int nvn_sparse_copy_tbuf(const void *pool, uint64_t a, uint64_t n, uint8_t *dst, uint64_t *mapped_end_out);
+int nvn_vpool_unmapped(uint64_t a);
 // Serials handed out from now on are above s (dm/gfx/tests/nvn_replay.m: the objects of a capture keep the live run's serials)
 void nvn_serial_floor(uint64_t s);

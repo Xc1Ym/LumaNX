@@ -18,6 +18,8 @@
 #include <sys/mman.h>
 #include <time.h>
 #include <mach/mach.h>
+#include <mach/mach_traps.h>
+#include <mach/thread_switch.h>
 #include <pthread/qos.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -74,7 +76,8 @@ typedef struct thr {
     int native_wait;          // nesting depth of a blocking native HLE wait (G held)
     int host_owned;            // a guest thread the host created itself (dm_guest_thread_spawn): it waits in host code and is not one of the game's threads
     uint64_t wseq;             // Sequence number of wait registration: at equal priority first come, first woken (same order as the Horizon kernel's KThread wait tree)
-    struct thr *next;          // Wait chain
+    struct thr *next, *wprev;  // Global wait chain (O(1) doubly-linked for tests / dumps)
+    struct thr *wb_next, *wb_prev, **whead;   // Bucketed wait chain (g_wait_b[hash] for kinds 1/2/3, g_wait_sync for kind 4)
     struct thr *all;           // All-threads chain (for the state dump)
     int last_svc; uint64_t last_lr;
     int closed, refs;           // Reclaim only after handle close, thread exit and the last reference: synchronization waits and a pause in progress (thr_put)
@@ -143,7 +146,15 @@ static struct { int type; void *obj; } g_h[MAX_H];
 static pthread_key_t g_keythr;
 enum { YRUN_SIGS = 4 };
 static uint64_t g_next_id = 0x51;
-static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization)
+static thr_t *g_wait;          // All waiting threads (lock / condition / address / synchronization; doubly-linked)
+enum { WAIT_BUCKETS = 64, WAIT_MASK = WAIT_BUCKETS - 1 };
+static thr_t *g_wait_b[WAIT_BUCKETS];   // Bucketed by lock/address/condvar key (kinds 1/2/3)
+static thr_t *g_wait_sync;              // Synchronization object waiters (kind 4)
+static inline thr_t **wait_head(int kind, uint64_t a) {
+    if (kind == 4) return &g_wait_sync;
+    uint64_t x = a >> 2;
+    return &g_wait_b[(x ^ (x >> 6) ^ (x >> 12)) & WAIT_MASK];
+}
 
 static uint32_t h_try_new(int type, void *obj) {     // Caller holds G
     for (int i = 1; i < MAX_H; i++) if (!g_h[i].type) { g_h[i].type = type; g_h[i].obj = obj; return 0x1000 + i; }
@@ -317,15 +328,31 @@ void dm_host_lock(pthread_mutex_t *m) {
 }
 
 // ---------- Wait primitives (called holding G) ----------
-static void wait_unlink(thr_t *t) {
-    for (thr_t **p = &g_wait; *p; p = &(*p)->next) if (*p == t) { *p = t->next; break; }
-    t->next = NULL;
+static inline void wait_link(thr_t *t) {
+    t->wprev = NULL; t->next = g_wait;
+    if (g_wait) g_wait->wprev = t;
+    g_wait = t;
+    thr_t **h = wait_head(t->wkind, t->wkind == 2 ? t->wkey : t->waddr);
+    t->whead = h; t->wb_prev = NULL; t->wb_next = *h;
+    if (*h) (*h)->wb_prev = t;
+    *h = t;
+}
+static inline void wait_unlink(thr_t *t) {
+    if (t->whead) {
+        if (t->wb_prev) t->wb_prev->wb_next = t->wb_next; else *t->whead = t->wb_next;
+        if (t->wb_next) t->wb_next->wb_prev = t->wb_prev;
+        t->whead = NULL; t->wb_prev = t->wb_next = NULL;
+    }
+    if (t->wprev) t->wprev->next = t->next;
+    else if (g_wait == t) g_wait = t->next;
+    if (t->next) t->next->wprev = t->wprev;
+    t->wprev = t->next = NULL;
 }
 // Pick a waiter in kernel order: numerically lower priority first, at equal priority the earlier registered first (holding G). kind 1 matches by lock address, 2 by condition key, 3 by address
 static uint64_t g_wseq;
 static thr_t *pick(int kind, uint64_t a) {
     thr_t *b = NULL;
-    for (thr_t *t = g_wait; t; t = t->next) {
+    for (thr_t *t = *wait_head(kind, a); t; t = t->wb_next) {
         if (t->wkind != kind || (kind == 2 ? t->wkey : t->waddr) != a) continue;
         if (!b || t->prio < b->prio || (t->prio == b->prio && t->wseq < b->wseq)) b = t;
     }
@@ -357,7 +384,7 @@ static void wake(thr_t *t, int64_t res) {
 // Suspend until woken or timed out (ns<0 infinite, 0 immediate timeout); returns wres or R_TIMEOUT.
 // Relative timeouts use host time even in replay: this wait may hold up the next present that advances the guest clock.
 static int64_t block(thr_t *t, int kind, int64_t ns) {
-    t->wkind = kind; t->woke = 0; t->next = g_wait; g_wait = t; t->wseq = ++g_wseq;
+    t->wkind = kind; t->woke = 0; t->wseq = ++g_wseq; wait_link(t);
     if (ns == 0) { wait_unlink(t); t->wkind = 0; return R_TIMEOUT; }
     hand_leave(t);
     struct timespec dl;
@@ -380,7 +407,7 @@ static inline int cas32(uint64_t a, uint32_t *exp, uint32_t v) { return __atomic
 static void lock_handoff(uint64_t addr) {
     thr_t *w = pick(1, addr); int more = 0;
     if (!w) { st32(addr, 0); return; }
-    for (thr_t *t = g_wait; t; t = t->next) if (t != w && t->wkind == 1 && t->waddr == addr) { more = 1; break; }
+    for (thr_t *t = *wait_head(1, addr); t; t = t->wb_next) if (t != w && t->wkind == 1 && t->waddr == addr) { more = 1; break; }
     st32(addr, w->wtag | (more ? WAITERS_BIT : 0));
     wake(w, 0);
 }
@@ -394,8 +421,10 @@ static uint32_t lock_acquire_for(thr_t *t, uint64_t addr, uint32_t tag) {
         if (cas32(addr, &v, v | WAITERS_BIT)) break;
     }
     if (!h_peek(v & ~WAITERS_BIT, O_THREAD)) { wake(t, R_BAD_STATE); return v; }   // v & ~WAITERS_BIT is never the pseudo handle, which has that bit
-    t->wkind = 1; t->waddr = addr; t->wtag = tag;      // Still in g_wait, changed to a lock wait
-    t->wseq = ++g_wseq;                                  // The kernel inserts it anew into the lock owner's wait queue: at equal priority it goes after the existing lock waiters
+    wait_unlink(t);
+    t->wkind = 1; t->waddr = addr; t->wtag = tag;      // Re-bucketed from condition wait to lock wait
+    t->wseq = ++g_wseq;                                // The kernel inserts it anew into the lock owner's wait queue: at equal priority it goes after the existing lock waiters
+    wait_link(t);
     return 0;
 }
 
@@ -794,11 +823,10 @@ static int sync_signaled(sync_ref_t ref) {   // holding G
 // Complete each registered wait under G: a clear before the waiter resumes
 // must not erase the notification that already made it runnable.
 static void wake_sync_waiters(const void *obj) {
-    for (thr_t *w = g_wait; w; ) { thr_t *n = w->next;
-        if (w->wkind == 4)
-            for (int i = 0; i < w->wn; i++) if (w->wobjs[i].obj == obj) {
-                w->widx = i; wake(w, 0); break;
-            }
+    for (thr_t *w = g_wait_sync; w; ) { thr_t *n = w->wb_next;
+        for (int i = 0; i < w->wn; i++) if (w->wobjs[i].obj == obj) {
+            w->widx = i; wake(w, 0); break;
+        }
         w = n; }
 }
 // Handle thread / synchronization SVCs; returns 1 = handled
@@ -1008,6 +1036,9 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me);
 // DM_YIELD_BACKOFF=0 turns it off; DM_YIELD_BACKOFF=<cap µs>[:<start µs>] sets the cap and the run length after which it starts (default 250:2000)
 // Read once in svc_thread_main_init, before any other guest thread exists (defaults hold if never called).
 static int64_t g_bo_cap = 250000, g_bo_start = 2000000;
+__attribute__((weak)) int mtl_sw_mode(const char *name, int dflt) { (void)name; return dflt; }   // nvn_mtl.m: the DM_AB phases; none without that graphics layer (the host's unit tests), where ab is off
+__attribute__((weak)) int mtl_sw_on(int mode) { return mode == 1; }
+static int g_yield_pri = 1, g_yield_pri_ab;   // DM_YIELD_PRI: a yield keeps the thread's priority (yield_cpu); the mode when it alternates with the DM_AB phases
 static int g_yield_clock = 2;   // DM_YIELD_CLOCK: 0 = clock waits are yields as any other, 1 = they back off from their start but sleep to no predicted end, 2 (the default) = both
 static int g_spin_on = 1;
 static uint64_t g_spin_poll_ns = 2000000;
@@ -1034,6 +1065,11 @@ static void yield_spin_init(void) {
     }
     if (!g_bo_cap) LOG("DM_YIELD_BACKOFF=0: no back-off on repeated yields (plain sched_yield spin)");
     else if (bo_custom) LOG("DM_YIELD_BACKOFF: back off after %lld µs of repeated yields, sleeping at most %lld µs at a time", (long long)(g_bo_start / 1000), (long long)(g_bo_cap / 1000));
+    e = getenv("DM_YIELD_PRI"); g_yield_pri = 1; g_yield_pri_ab = 0;
+    if (e && !strncmp(e, "ab", 2)) { g_yield_pri_ab = mtl_sw_mode("DM_YIELD_PRI", 0); if (g_yield_pri_ab < 2) { g_yield_pri = g_yield_pri_ab; g_yield_pri_ab = 0; } }
+    else if (e && *e) g_yield_pri = atoi(e) != 0;
+    if (g_yield_pri_ab) LOG("DM_YIELD_PRI=%s: guest yields alternate with the DM_AB phases", e);
+    else if (!g_yield_pri) LOG("DM_YIELD_PRI=0: guest yields are sched_yield, which lowers the thread's priority for up to a scheduler quantum when the core is wanted");
     e = getenv("DM_YIELD_CLOCK"); g_yield_clock = e && *e ? atoi(e) : 2;
     if (g_yield_clock != 2) LOG("DM_YIELD_CLOCK=%d: yield loops that read the clock %s", g_yield_clock, g_yield_clock ? "back off from their start, with no sleep to a predicted end" : "back off after the start, as other yields");
     e = getenv("DM_SPIN"); const char *p = getenv("DM_SPIN_POLL");
@@ -1051,11 +1087,23 @@ static uint64_t yield_backoff_ns(uint64_t run_ns, int clock) {
 static void sleep_precise(uint64_t dl);
 // One back-off sleep of bo ns, counted for the power line
 static void backoff_sleep(thr_t *me, uint64_t bo) { me->nbackoff++; me->sleeping = 1; struct timespec ts = {(time_t)(bo / 1000000000ull), (long)(bo % 1000000000ull)}; nanosleep(&ts, 0); me->sleeping = 0; }
-// sched_yield, or a short sleep once the wait has lasted run_ns past the back-off's start
-static void yield_for(thr_t *me, uint64_t run_ns, int clock) {
-    uint64_t bo = yield_backoff_ns(run_ns, clock);
-    if (bo) backoff_sleep(me, bo); else sched_yield();
+// A guest yield gives up the core without giving up the thread's priority. Darwin's sched_yield is swtch_pri(0): when anything else waits for the core it lowers the caller to
+// the lowest priority there is until it next runs, for a scheduler quantum (10 ms) at most. With the Mac's cores busy with other programs' threads, even ones of lower priority,
+// the yielding thread then ran again only when that time was up: Ocarina of Time's job threads and main thread wait for each other in yield loops (about 180 yields a frame), and
+// in a run with a load average of 80 to 125 from other programs 3.3 yields a frame took 8 ms or more, 10.0 ms most of them, the main thread's own in 25 of 1,425 frames. Horizon's
+// yields do not do that: YieldWithoutCoreMigration (0) and YieldWithCoreMigration (-1) pass the core to threads of the caller's priority or higher, and only YieldToAnyThread (-2)
+// lets lower ones run. thread_switch with no depression is the first two (the kernel runs a waiting thread of the same or a higher priority and comes back otherwise); for the
+// third (any) the depression is kept, bounded to 1 ms. DM_YIELD_PRI=0 yields with sched_yield, as before; ab alternates with the DM_AB phases
+static void yield_cpu(int any) {
+    if (!(g_yield_pri_ab ? mtl_sw_on(g_yield_pri_ab) : g_yield_pri)) { sched_yield(); return; }
+    thread_switch(MACH_PORT_NULL, any ? SWITCH_OPTION_DEPRESS : SWITCH_OPTION_NONE, any ? 1 : 0);
 }
+// A yield of the core (any: one that lets threads of lower priority run too), or a short sleep once the wait has lasted run_ns past the back-off's start
+static void yield_for_(thr_t *me, uint64_t run_ns, int clock, int any) {
+    uint64_t bo = yield_backoff_ns(run_ns, clock);
+    if (bo) backoff_sleep(me, bo); else yield_cpu(any);
+}
+static void yield_for(thr_t *me, uint64_t run_ns, int clock) { yield_for_(me, run_ns, clock, 0); }
 // One yield SVC of the calling thread (me may be NULL); regs = the guest registers at the SVC.
 // A run of yields is a wait only while the loop makes no progress: it also starts again when the caller's callee-saved registers x19–x28 differ from the last yield's. The SDK's
 // YieldThread reaches the SVC through tail branches only (SDK 20: nn::os::YieldThread → ThreadManagerImplByHorizon::YieldThread, mov x0,#-1 → the svc stub), so they are the loop's own:
@@ -1113,7 +1161,8 @@ static inline int yrun_sig_match(uint64_t *arr, uint8_t *cnt, int cap, int same,
 }
 static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict);
 static void thr_yield(thr_t *me, const uint64_t *regs) {
-    if (!me) { sched_yield(); return; }
+    int any = (int64_t)regs[0] == -2;   // YieldToAnyThread
+    if (!me) { yield_cpu(any); return; }
     uint64_t y0 = now_ns(), sig = yield_sig(regs);
     int clk_read = dm_clock_reads != me->yrun_clk;
     int masked = 0;
@@ -1128,7 +1177,7 @@ static void thr_yield(thr_t *me, const uint64_t *regs) {
     me->nyield++; if (!same || moved) me->yrun_t0 = y0; me->yrun_svc = me->nsvc; me->yrun_yield = me->nsvc + 1;
     me->yrun_clk = dm_clock_reads;
     if (clock) { me->nclkyield++; clock_wait(me, sig, y0, g_yield_clock == 2 && !dm_detclock_enabled()); }
-    else if (!moved) yield_for(me, y0 - me->yrun_t0, tick_poll && g_yield_clock != 0);
+    else if (!moved) yield_for_(me, y0 - me->yrun_t0, tick_poll && g_yield_clock != 0, any);
     me->poll_ret = moved ? y0 : now_ns();
     if (clock && sig == me->cw_sig) me->cw_last = me->poll_ret;
     if (me->handle == 0x1001) { g_main_yield_ns += me->poll_ret - y0; g_main_yield_n++; }
@@ -1178,7 +1227,7 @@ static void clock_wait(thr_t *me, uint64_t sig, uint64_t now, int predict) {
     } else if (me->cw_pred) {   // polling after the predicted sleep
         me->cw_after++;
         uint64_t past = now > me->cw_wake ? now - me->cw_wake : 0;
-        if (past < 2 * CW_MARGIN) sched_yield(); else yield_for(me, past - 2 * CW_MARGIN, 1);
+        if (past < 2 * CW_MARGIN) yield_cpu(0); else yield_for(me, past - 2 * CW_MARGIN, 1);
         return;
     }
     yield_for(me, now - me->yrun_t0, 1);
@@ -1596,7 +1645,7 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
             uint64_t a = w->waddr; uint32_t v = lock_acquire_for(w, a, w->wtag);
             if (v && !bad) { bad = v; bad_thread = w->handle; bad_addr = a; }
         }
-        int left = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 2 && w->wkey == key) { left = 1; break; }
+        int left = 0; for (thr_t *w = *wait_head(2, key); w; w = w->wb_next) if (w->wkind == 2 && w->wkey == key) { left = 1; break; }
         if (!left) st32(key, 0);
         g_unlock();
         if (bad) lock_owner_red("SignalProcessWideKey", bad_addr, bad, bad & ~WAITERS_BIT, "waiter", bad_thread, "signalled from", regs[30], "InvalidState to the waiter");
@@ -1622,7 +1671,7 @@ static int svc_thread_impl(int num, uint64_t *regs, thr_t *me) {
     case 0x35: {  // SignalToAddress(x0 address, w1 type, w2 value, w3 count): 0 wake, 1 increment if equal and wake, 2 if equal modify the value by waiter count and wake
         uint64_t addr = regs[0]; int type = (int)regs[1]; int32_t val = (int32_t)regs[2]; int cnt = (int)regs[3];
         g_lock();
-        int nw = 0; for (thr_t *w = g_wait; w; w = w->next) if (w->wkind == 3 && w->waddr == addr) nw++;
+        int nw = 0; for (thr_t *w = *wait_head(3, addr); w; w = w->wb_next) if (w->wkind == 3 && w->waddr == addr) nw++;
         int64_t r = 0;
         if (type != 0) {
             int32_t nv = val + 1;

@@ -6,6 +6,9 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -664,6 +667,29 @@ static void release_fallback(void) {
     fail_mmap = 0;
 }
 // A heap given back reads 0 when it grows again: a fresh mapping in anonymous memory, and SetHeapSize's zeroing with the guest in files (DM_GUEST_FILE), where the pages keep their bytes
+// Wire/unwire individual test pages so background OS sync/pageout cannot clear MINCORE_MODIFIED mid-scan.
+// Under ASan/TSan on Darwin, sanitizer_common DYLD-interposes mlock/munlock into silent no-ops (user_wired_count
+// stays 0, even through dlsym), so call SYS_mlock/SYS_munlock directly there for these 2-4 test pages.
+static int wire_page(const void *addr, size_t len) {
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return syscall(SYS_mlock, addr, len);
+#pragma clang diagnostic pop
+#else
+    return mlock(addr, len);
+#endif
+}
+static int unwire_page(const void *addr, size_t len) {
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return syscall(SYS_munlock, addr, len);
+#pragma clang diagnostic pop
+#else
+    return munlock(addr, len);
+#endif
+}
 // The rule that puts the guest in files: the switch when it is set, otherwise a pool and the host's margin over a known room to the memory limit
 static void file_rule(void) {
     unsetenv("DM_GUEST_FILE_HOST");
@@ -711,15 +737,20 @@ static void file_rule(void) {
 
         size_t dirty0 = 0;
         assert(!guest_file_mincore_range(fm, span, pg, &dirty0) && dirty0 == 0);
-        fm[0] = 0x11;
-        fm[GF_MINCORE_SLICE_BYTES - pg] = 0x22;
-        fm[GF_MINCORE_SLICE_BYTES] = 0x33;
-        fm[span - pg] = 0x44;
+        // Wire the 4 pages before dirtying them so background OS sync/pageout cannot flush them and clear MINCORE_MODIFIED mid-scan.
+        const size_t offs[4] = {0, (size_t)GF_MINCORE_SLICE_BYTES - pg, (size_t)GF_MINCORE_SLICE_BYTES, span - pg};
+        for (int i = 0; i < 4; i++) {
+            assert(!wire_page(fm + offs[i], pg));
+            fm[offs[i]] = (uint8_t)(0x11 * (i + 1));
+        }
         size_t dirty1 = 0;
         assert(!guest_file_mincore_range(fm, span, pg, &dirty1) && dirty1 == 4);
+        for (int i = 0; i < 4; i++) assert(!unwire_page(fm + offs[i], pg));
         assert(!msync(fm, span, MS_SYNC));
+        // Only the written pages have to be clean: a sync can also fill the sparse file's holes, and those pages of zeros, never written here, can still be dirty when msync returns.
         size_t dirty2 = 0;
-        assert(!guest_file_mincore_range(fm, span, pg, &dirty2) && dirty2 == 0);
+        for (int i = 0; i < 4; i++) assert(!guest_file_mincore_range(fm + offs[i], pg, pg, &dirty2));
+        assert(dirty2 == 0);
         assert(!munmap(fm, span));
         close(mfd);
     }
@@ -809,14 +840,21 @@ static void file_bss(void) {
     // Fresh sparse file reads all zero (previous anonymous byte 0x33 is replaced).
     assert(bss[0] == 0 && bss[bss_len - 1] == 0);
 
-    // Touch pages in the first and last chunks: guest_file_dirty counts them and msync allocates file blocks.
-    double d0 = guest_file_dirty(pg);
-    assert(d0 >= 0);
+    // Touch pages in the first and last chunks: guest_file_bss_dirty and guest_file_dirty count them and msync allocates file blocks.
+    // Wire the 2 touched pages while checking dirty counts so background OS sync/pageout cannot flush them mid-scan, and check .bss directly
+    // so concurrent flushing or sweeping of earlier g_as dirty pages cannot mask the +2-page delta.
+    size_t bss_dirty0 = 0;
+    assert(!guest_file_bss_dirty(pg, &bss_dirty0) && bss_dirty0 == 0);
+    assert(!wire_page(bss, pg) && !wire_page(bss + bss_len - pg, pg));
     memset(bss, 0x5a, pg);
     memset(bss + bss_len - pg, 0xa5, pg);
-    double d1 = guest_file_dirty(pg);
-    assert(d1 >= d0 + 2.0 * pg);
+    size_t bss_dirty1 = 0;
+    assert(!guest_file_bss_dirty(pg, &bss_dirty1) && bss_dirty1 == 2);
+    assert(guest_file_dirty(pg) >= 2.0 * pg);
+    assert(!unwire_page(bss, pg) && !unwire_page(bss + bss_len - pg, pg));
     assert(!msync(bss, pg, MS_SYNC) && !msync(bss + bss_len - pg, pg, MS_SYNC));
+    size_t bss_dirty2 = 0;   // of the written pages alone: these files are sparse too (file_rule)
+    assert(!guest_file_mincore_range(bss, pg, pg, &bss_dirty2) && !guest_file_mincore_range(bss + bss_len - pg, pg, pg, &bss_dirty2) && bss_dirty2 == 0);
     double bss_blocks = 0;
     for (int k = 0; k < g_gf_bss[0].nfds; k++) {
         struct stat st;

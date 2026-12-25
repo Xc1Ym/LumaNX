@@ -30,6 +30,19 @@ static void assembly(void) {
     EXPECT("strip count",9,nvn_geo_assemble(5,a,8,1,UINT32_MAX,NULL,0));
     EXPECT("strip write",9,nvn_geo_assemble(5,a,8,1,UINT32_MAX,out,32));
     EXPECT("strip winding and restart",0,memcmp(out,want,sizeof want));
+    {
+        uint32_t strip[]={0,1,2,3,4,5,6,99,7,8,9,10};
+        uint32_t tris[]={0,1,3,0,3,2,2,3,5,2,5,4,7,8,10,7,10,9};
+        EXPECT("quad strip count",18,nvn_geo_assemble(8,strip,12,1,99,NULL,0));
+        EXPECT("quad strip write",18,nvn_geo_assemble(8,strip,12,1,99,out,32));
+        EXPECT("quad strip winding, diagonal and restart",0,memcmp(out,tris,sizeof tris));
+        uint8_t unaligned[sizeof strip + 1];
+        memcpy(unaligned + 1, strip, sizeof strip);
+        EXPECT("quad strip indexed",18,nvn_expand_primitive(out,unaligned+1,12,4,8,1,99));
+        EXPECT("indexed quad strip triangles",0,memcmp(out,tris,sizeof tris));
+        EXPECT("quad strip arrays",12,nvn_expand_primitive(out,NULL,7,0,8,0,0));
+        EXPECT("array quad strip triangles",0,memcmp(out,tris,12*sizeof *out));
+    }
     for(int i=0;i<32;i++) out[i]=123;
     EXPECT("short output rejected",SIZE_MAX,nvn_geo_assemble(5,a,8,1,UINT32_MAX,out,8));
     for(int i=0;i<32;i++) EXPECT("short output untouched",123,out[i]);
@@ -583,10 +596,10 @@ static void replay_local(int mode) {
     mtl_sub_begin();mtl_exec(commands);
     if(mode==0||mode==6){int use_small=mode==0;EXPECT("production draw selects bounded fused path",use_small,g_geo_pack_small-small_before);EXPECT("production large draw retains multi-stage path",!use_small,g_geo_pack_large-large_before);}
     if(mode>=11)EXPECT("only bounded masked geometry omits color",mode>=16?2:mode==11||mode==12?1:0,g_geo_color_omits-omits);
-    if(mode>=16) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); if(!(policy&&!strcmp(policy,"always"))) { EXPECT("geometry run batches consecutive draws",2,g_geo_nrun); EXPECT("geometry run shares depth pass before cover pass",3,g_stat_pass-passes); } }
+    if(mode>=16) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); if(!(policy&&!strcmp(policy,"always"))) { EXPECT("geometry run batches consecutive draws",2,g_geo_nrun); EXPECT("geometry run shares depth pass, which takes the clears, before cover pass",2,g_stat_pass-passes); } }   // the waiting clears stay queued across the run's dispatches (DM_NVN_LAZY_CLEAR)
     if((mode>=1&&mode<=3)||mode>=9) { const char *policy=getenv("DM_NVN_GEOMETRY_WAIT"); EXPECT("static index reads avoid GPU drain",policy&&!strcmp(policy,"always")?(mode>=16?2:1):0,g_mdi_waits-waits); }
     if(mode==7) EXPECT("GPU-copied indices retain drain",1,g_mdi_waits-waits);
-    id<MTLBuffer> b=[g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];res_add(b);
+    id<MTLBuffer> b=[g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];if(!b)abort();res_add(b);
     uint32_t *args=NULL;id<MTLBuffer> argsBuffer;
     for(NvArena *a in g_sub_arenas)if(g_geo_args>=a->gpu&&g_geo_args+20<=a->gpu+a->buf.length){argsBuffer=a->buf;args=(uint32_t*)((char*)argsBuffer.contents+g_geo_args-a->gpu);}
     [blit() copyFromTexture:tex_mtl(&target) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(32,32,1) toBuffer:b destinationOffset:0 destinationBytesPerRow:128 destinationBytesPerImage:4096];

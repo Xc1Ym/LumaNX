@@ -1660,6 +1660,32 @@ int main(void) {
     EXPECT("wait on a sync never fenced since Initialize = already signaled (0)", 0, P(nvnSyncWait)(&s1, 0));   // the console's driver initializes it signalled (docs/reference/nvn-objects.md)
     P(nvnQueueFenceSync)(&q, &s1, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
     EXPECT("wait after fence = already signaled (0)", 0, P(nvnSyncWait)(&s1, 0));
+    {   // 6a. CommandBufferFenceSync before submit: SyncWait returns FAILED (3) until the command list is submitted (CryEngine SBufferPool on Kingdom Come: Deliverance, #4278)
+        NVNsync scb; P(nvnSyncInitialize)(&scb, &dev);
+        EXPECT("never-fenced sync stays ALREADY_SIGNALED (0)", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, P(nvnSyncWait)(&scb, UINT64_MAX));
+        P(nvnCommandBufferBeginRecording)(&cb);
+        P(nvnCommandBufferFenceSync)(&cb, &scb, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        NVNcommandHandle hcb = P(nvnCommandBufferEndRecording)(&cb);
+        EXPECT("CommandBufferFenceSync sets NVN_SYNC_RECORDED", NVN_SYNC_RECORDED, ((sync_t *)&scb)->fenced);
+        EXPECT("SyncWait(0) before submit = FAILED (3)", NVN_SYNC_WAIT_RESULT_FAILED, P(nvnSyncWait)(&scb, 0));
+        EXPECT("SyncWait(0xffffffff) before submit = FAILED (3)", NVN_SYNC_WAIT_RESULT_FAILED, P(nvnSyncWait)(&scb, 0xffffffffu));
+        EXPECT("SyncWait(UINT64_MAX) before submit = FAILED (3)", NVN_SYNC_WAIT_RESULT_FAILED, P(nvnSyncWait)(&scb, UINT64_MAX));
+        P(nvnQueueWaitSync)(&q, &scb);   // waiting on an unsubmitted recorded sync must not stall the queue
+        P(nvnQueueSubmitCommands)(&q, 1, &hcb);
+        EXPECT("submit replaces NVN_SYNC_RECORDED with logical receipt (3)", 3, ((sync_t *)&scb)->fenced);
+        NVNsyncWaitResult r_sub = P(nvnSyncWait)(&scb, 5000000000ull);
+        EXPECT("SyncWait after submit succeeds (0 or 1)", 1, r_sub == NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED || r_sub == NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED);
+        // Re-recording directly over a fenced==3 sync releases its prior receipt and returns FAILED until submitted again
+        P(nvnCommandBufferBeginRecording)(&cb);
+        P(nvnCommandBufferFenceSync)(&cb, &scb, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+        NVNcommandHandle hcb2 = P(nvnCommandBufferEndRecording)(&cb);
+        EXPECT("re-recorded CommandBufferFenceSync sets NVN_SYNC_RECORDED", NVN_SYNC_RECORDED, ((sync_t *)&scb)->fenced);
+        EXPECT("re-recorded SyncWait before submit = FAILED (3)", NVN_SYNC_WAIT_RESULT_FAILED, P(nvnSyncWait)(&scb, 0xffffffffu));
+        P(nvnQueueSubmitCommands)(&q, 1, &hcb2); P(nvnQueueFinish)(&q);
+        NVNsyncWaitResult r_sub2 = P(nvnSyncWait)(&scb, 0);
+        EXPECT("re-recorded SyncWait after submit+finish = ALREADY_SIGNALED (0)", NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED, r_sub2);
+        P(nvnSyncFinalize)(&scb);
+    }
     NVNtexture sc[2]; NVNtextureBuilder tb; P(nvnTextureBuilderSetDevice)(&tb, &dev); P(nvnTextureBuilderSetDefaults)(&tb);
     P(nvnTextureBuilderSetWidth)(&tb, 1280); P(nvnTextureBuilderSetHeight)(&tb, 720); P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA8);
     P(nvnTextureBuilderSetStorage)(&tb, &pool, 0); P(nvnTextureInitialize)(&sc[0], &tb); P(nvnTextureInitialize)(&sc[1], &tb);
@@ -2075,6 +2101,34 @@ int main(void) {
         EXPECT("backed sparse mip chain retains its second mip offset", 512, nvn_tex_level_offset(&t->d, 1));
         EXPECT("backed sparse mip chain retains its flag", NVN_TEXTURE_FLAGS_SPARSE, P(nvnTextureGetFlags)(&texture));
         EXPECT("backed sparse mip chain is tracked", 1, nvn_dirty_tracked(t->mem, t->L.size));
+        P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&pool);
+    }
+
+    // A compressible texture's storage is whole 64 KB pages (GitHub issue #4406). Its packaged data ends with its texels, and a pool that ends there still backs it.
+    {
+        enum { texels = 64 * 64 * 4, guard = 0xa5 };
+        static uint8_t storage[2 * 65536] __attribute__((aligned(16384))), data[65536];
+        memset(storage, guard, sizeof storage); memset(data, 0x3c, texels); memset(data + texels, 0x77, sizeof data - texels);
+        NVNmemoryPoolBuilder pb; NVNmemoryPool pool;
+        P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetStorage)(&pb, storage, 65536 + texels);
+        P(nvnMemoryPoolInitialize)(&pool, &pb);
+        NVNtextureBuilder b; NVNtexture texture;
+        P(nvnTextureBuilderSetDevice)(&b, &dev); P(nvnTextureBuilderSetDefaults)(&b);
+        P(nvnTextureBuilderSetSize2D)(&b, 960, 540); P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
+        P(nvnTextureBuilderSetFlags)(&b, 0x4 | NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+        EXPECT("compressible 960x540 target takes whole 64 KB pages", 0x260000, P(nvnTextureBuilderGetStorageSize)(&b));
+        EXPECT("compressible target is 64 KB aligned", 0x10000, P(nvnTextureBuilderGetStorageAlignment)(&b));
+        P(nvnTextureBuilderSetSize2D)(&b, 64, 64); P(nvnTextureBuilderSetPackagedTextureData)(&b, data);
+        P(nvnTextureBuilderSetStorage)(&b, &pool, 0); P(nvnTextureInitialize)(&texture, &b);
+        EXPECT("compressible texture reports its padded storage", 65536, P(nvnTextureGetStorageSize)(&texture));
+        EXPECT("packaged data reaches the last texel", 0x3c, storage[texels - 1]);
+        EXPECT("packaged data stops at the last texel", guard, storage[texels]);
+        P(nvnTextureFinalize)(&texture);
+        P(nvnTextureBuilderSetPackagedTextureData)(&b, NULL);
+        P(nvnTextureBuilderSetStorage)(&b, &pool, 65536); P(nvnTextureInitialize)(&texture, &b);
+        const tex_t *t = (const tex_t *)&texture;
+        EXPECT("compressible texture at the pool's end is backed to its last texel", texels, t->L.size);
+        EXPECT("and is tracked", 1, nvn_dirty_tracked(t->mem, t->L.size));
         P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&pool);
     }
 
