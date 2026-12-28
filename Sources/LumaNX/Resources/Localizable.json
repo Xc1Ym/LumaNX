@@ -3840,6 +3840,10 @@
     "en": "This update uses base-game assets from the same NUP. Select the base game as well."
   },
   {
+    "source": "此增量更新需要之前版本的资源，请同时选择依赖的本体或更新。",
+    "en": "This incremental update requires assets from an earlier version. Select the required base game or updates as well."
+  },
+  {
     "source": "此 NUP 包含多个程序，需要完整导入。",
     "en": "This NUP contains multiple programs and must be imported whole."
   },

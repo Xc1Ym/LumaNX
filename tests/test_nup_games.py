@@ -163,11 +163,41 @@ class NupGameTests(unittest.TestCase):
         with self.assertRaises(FileNotFoundError): image.find('removed')
         aoc=self.root/'aoc';self.quiet(nup.extract_dlc,self.c,managed,aoc)
         self.assertIsNotNone(rfs.Image(aoc/'1.img').find('addon'))
+        registered = self.root/'registered'
+        self.quiet(nup.extract_registered_dlc, self.c, self.game()['packages'], registered)
+        self.assertIsNotNone(rfs.Image(registered/'1.img').find('addon'))
         tree=self.tree();tree.pop('romfs')
         write_nup(self.source,[(0,int(TITLE,16),0,self.tree(True),b''),(1,int(TITLE,16)+0x800,VERSION,tree,b'')])
         self.imported();out2=self.root/'fallback'
         self.quiet(nup.extract,self.c,self.c.library/self.game()['packages'][0]['path'],VERSION,out2)
         self.assertIsNotNone(rfs.Image(out2/'RomFS.img').find('removed'))
+
+    def test_incremental_romfs_marker_and_package_dependencies(self):
+        # A delta inherits the marker from the previous version unless it
+        # explicitly deletes it. Legacy engines only see the update directory.
+        tree = self.tree()
+        tree['romfs'] = {'other': b'new resource'}
+        tree['REMOVED-FILES.txt'] = b'removed'
+        packages = [(0, int(TITLE,16), 0, self.tree(True), b''),
+                    (1, int(TITLE,16)+0x800, VERSION, tree, self.meta)]
+        write_nup(self.source, packages)
+        with nup.opened(self.c, self.source) as (parser, container):
+            _, _, updates, _ = parser.scan(container)
+            if isinstance(parser.romfs_of(updates[VERSION], None), list):
+                nup.metadata(self.c, parser, container)
+                key = f'update:{VERSION}:{int(TITLE,16)+0x800:016X}'
+                with self.assertRaisesRegex(Failure, '增量更新'):
+                    nup.select_packages(self.c, parser, container, [key])
+                chosen = nup.select_packages(self.c, parser, container, [f'base:0:{TITLE}', key])
+                self.assertEqual(len(chosen), 2)
+            else:
+                with self.assertRaisesRegex(Failure, '资源'):
+                    nup.metadata(self.c, parser, container)
+        tree['REMOVED-FILES.txt'] = b'dir/marker'
+        write_nup(self.source, packages)
+        with self.assertRaisesRegex(Failure, '资源'):
+            self.imported()
+        self.assertEqual(self.c.catalog()['games'], [])
 
     def test_captured_nro_is_revalidated_on_each_resume(self):
         from types import SimpleNamespace
