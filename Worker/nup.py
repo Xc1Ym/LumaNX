@@ -82,6 +82,35 @@ def apply_package_sizes(c, parser, n, packages):
         if value is not None: p.update(value,contentSizeKind='expanded')
 
 
+def check_romfs_marker(parser, n, source, marker):
+    # Older packers return a directory index. New packers return the ordered
+    # packages for a version, including updates that remove inherited files.
+    parts = Path(marker).parts
+    if not parts:
+        return
+    missing = '游戏资源缺少配置指定的文件。'
+    if isinstance(source, list):
+        if len(source) != 1:
+            node = parser.tree(source)
+            for part in parts:
+                name = os.fsencode(part)
+                if not isinstance(node, dict) or name not in node:
+                    raise Failure(missing)
+                node = node[name]
+            return
+        # Keep ordinary previews proportional to the marker path.
+        n, source = source[0].nup, source[0].romfs
+    isdir = True
+    for part in parts:
+        if not isdir:
+            raise Failure(missing)
+        name = os.fsencode(part)
+        child = next(((folder, i) for key, folder, i in n.children(source) if key == name), None)
+        if child is None:
+            raise Failure(missing)
+        isdir, source = child
+
+
 def metadata(c, parser, n):
     app,base,updates,dlc=parser.scan(n);tid=f'{app:016X}'
     profile=profiles(c.engine).get(tid)
@@ -109,14 +138,7 @@ def metadata(c, parser, n):
         if not required.issubset(builds):
             raise Failure('解包目录缺少有效的 NSO 代码模块。')
         # A profile marker may be a file or directory. Check it without unpacking RomFS.
-        directory=parser.romfs_of(k,base)
-        marker=profile.get('romfs_marker','')
-        isdir=True
-        for part in Path(marker).parts:
-            if not isdir: raise Failure('游戏资源缺少配置指定的文件。')
-            child=next(((isdir,i) for name,isdir,i in n.children(directory) if name==os.fsencode(part)),None)
-            if child is None: raise Failure('游戏资源缺少配置指定的文件。')
-            isdir,directory=child
+        check_romfs_marker(parser, n, parser.romfs_of(k, base), profile.get('romfs_marker', ''))
         packages.append(dict(titleId=tid if version==0 else f'{app+0x800:016X}',baseId=tid,
             type='base' if version==0 else 'update',version=version,name=profile['name'],
             display=profile['builds'].get(f'v{version}',{}).get('display',f'v{version}'),builds=builds))
@@ -199,8 +221,14 @@ def select_packages(c, parser, container, selection):
     chosen = [package for key, package in candidates.items() if key in selection]
     if not any(package.kind in (parser.BASE, parser.UPDATE) for package in chosen):
         raise Failure('请选择本体或更新。')
-    if base not in chosen and any(package.kind == parser.UPDATE and package.romfs == parser.NO_DIR for package in chosen):
-        raise Failure('此更新需要同一 NUP 中的本体资源，请同时选择本体。')
+    for package in chosen:
+        if package.kind != parser.UPDATE:
+            continue
+        if getattr(package, 'partial', False):
+            if any(layer not in chosen for layer in parser.romfs_of(package, base)):
+                raise Failure('此增量更新需要之前版本的资源，请同时选择依赖的本体或更新。')
+        elif package.romfs == parser.NO_DIR and base not in chosen:
+            raise Failure('此更新需要同一 NUP 中的本体资源，请同时选择本体。')
     return chosen
 
 
@@ -366,5 +394,7 @@ def extract_registered_dlc(c, packages, destination):
                 if title not in dlc: raise Failure('NUP 中缺少已登记的 DLC。')
                 image = destination / f'{title - container.aoc_base}.img'
                 if image.exists(): raise Failure('NUP DLC 索引冲突。')
-                parser.pack(container, dlc[title].romfs, image, say=lambda _: c.check(), step=lambda _: c.check())
+                source_romfs = parser.romfs_of(dlc[title], None)
+                args = (source_romfs,) if isinstance(source_romfs, list) else (container, source_romfs)
+                parser.pack(*args, image, say=lambda _: c.check(), step=lambda _: c.check())
     if not groups: (destination / '.empty').write_text('no DLC')

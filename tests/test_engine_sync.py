@@ -10,7 +10,7 @@ ROOT=Path(__file__).resolve().parents[1]
 sys.path[:0]=[str(ROOT/'Worker'),str(ROOT/'scripts')]
 from bundled_engine import inventory, verify_bundle
 from engine_fixture import make_engine
-from sync_engine import asset_compression_patches, patch_ci_compatibility, patch_sdk_compatibility, sync
+from sync_engine import asset_compression_patches, patch_ci_compatibility, patch_fullscreen_observer, patch_sdk_compatibility, sync
 
 
 COMPRESSION_FILES = (
@@ -146,6 +146,38 @@ class EngineSyncTests(unittest.TestCase):
             sync(self.source,self.target)
         self.assertEqual(inventory(self.target),before)
         verify_bundle(self.target)
+
+    def test_fullscreen_observer_only_weakens_the_callback_capture(self):
+        cleanup = 'if (enter_obs) { [nc removeObserver:enter_obs]; enter_obs = nil; }'
+        callback = (
+            '            enter_obs = [nc addObserverForName:NSWindowDidEnterFullScreenNotification '
+            'object:win queue:nil usingBlock:^(NSNotification *n) {\n'
+            '                if (finished) return;\n'
+            f'                {cleanup}\n'
+            '                [win toggleFullScreen:nil];\n'
+            '            }];\n'
+        )
+        # Both the finish block and timeout path also remove the same token.
+        with self.front.open('a') as stream:
+            stream.write(cleanup+'\n'+callback+cleanup+'\n')
+        self.commit()
+        sync(self.source, self.target)
+        imported = self.target/'dm/host/front_mac.m'
+        expected = ('            __weak NSNotificationCenter *weakCenter = nc;\n'
+                    + callback.replace('[nc removeObserver:', '[weakCenter removeObserver:'))
+        self.assertTrue(imported.read_text().endswith(cleanup+'\n'+expected+cleanup+'\n'))
+        patch_fullscreen_observer(imported)
+        verify_bundle(self.target)
+
+    def test_ambiguous_fullscreen_callbacks_preserve_previous_snapshot(self):
+        before = sync(self.source, self.target)
+        with self.front.open('a') as stream:
+            stream.write(('            enter_obs = [nc addObserverForName:NSWindowDidEnterFullScreenNotification '
+                          'object:win queue:nil usingBlock:^(NSNotification *n) { [nc removeObserver:enter_obs]; }];\n') * 2)
+        self.commit()
+        with self.assertRaisesRegex(RuntimeError, 'fullscreen observer interface changed'):
+            sync(self.source, self.target)
+        self.assertEqual(verify_bundle(self.target), before)
 
     def test_save_sync_host_test_accepts_virtual_mac_device_name(self):
         path=self.source/'dm/host/tests/t_save_sync.c';path.parent.mkdir(parents=True,exist_ok=True)

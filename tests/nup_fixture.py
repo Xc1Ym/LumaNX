@@ -41,7 +41,7 @@ def write_nup(path, packages, *, update_flags=0):
         return t
     recs = []
     for kind, tid, ver, tree, meta in packages:
-        t = {k: v if k == 'exefs' else nest(v) for k, v in tree.items()}
+        t = {k: v if k == 'exefs' or isinstance(v, bytes) else nest(v) for k, v in tree.items()}
         root = walk('', t)
         sub = {n: s[1] for n, s in zip(sorted(t), slots[dirs[root][1]:dirs[root][1] + dirs[root][2]])}
         recs.append([tid, root, sub.get('exefs', 0xFFFFFFFF), sub.get('romfs', 0xFFFFFFFF), ver, kind, meta])
