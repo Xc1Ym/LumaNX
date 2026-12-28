@@ -56,6 +56,26 @@ def patch_controller(root):
             hid.write_text(fixed)
 
 
+def patch_fullscreen_observer(path):
+    # The center retains the notification block. Capture the registration
+    # center weakly in that block only, leaving finish/timeout cleanup intact.
+    text = path.read_text()
+    registration = r'^([ \t]*)enter_obs = \[nc addObserverForName:NSWindowDidEnterFullScreenNotification\b'
+    matches = list(re.finditer(registration, text, re.MULTILINE))
+    if not matches:
+        return
+    start = matches[0].start()
+    callback, end, after = text[start:].partition('}];')
+    remove = '[nc removeObserver:enter_obs]'
+    if len(matches) != 1 or not end or callback.count(remove) > 1:
+        raise RuntimeError('Upstream fullscreen observer interface changed: '+str(path))
+    if remove not in callback:
+        return  # Already fixed, or upstream no longer captures nc here.
+    weak = matches[0][1] + '__weak NSNotificationCenter *weakCenter = nc;\n'
+    fixed = callback.replace(remove, '[weakCenter removeObserver:enter_obs]')
+    path.write_text(text[:start] + weak + fixed + end + after)
+
+
 def patch_sdk_compatibility(root):
     patch_metalfx_compatibility(root)
     # Runtime availability does not make SDK 27 declarations visible to Xcode 26.
@@ -319,6 +339,7 @@ def sync(checkout, target):
             dest = stage/rel; dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(data)
             if (checkout/rel).stat().st_mode & 0o111: dest.chmod(0o755)
         patch_controller(stage)
+        patch_fullscreen_observer(stage/'dm/host/front_mac.m')
         patch_sdk_compatibility(stage)
         patch_ci_compatibility(stage)
         patch_asset_compression(stage)

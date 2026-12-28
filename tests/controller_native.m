@@ -26,6 +26,8 @@ uint32_t dm_player_npad(int p) {return (uint32_t)p;}
 int dm_players_reported(void) {abort();}
 void dm_touch_set(const dm_touch *t,int n) {(void)t;(void)n;}
 void dm_focus_set(int s) {(void)s;}
+// No modal window should query the front end's focus state in these input tests.
+int dm_focus_now(void) {abort();}
 void dm_audio_suspend(int s) {(void)s;}
 // Window focus pause belongs to the audio and clock services. The controller
 // harness must not enter it. Older snapshots do not reference these stubs.
