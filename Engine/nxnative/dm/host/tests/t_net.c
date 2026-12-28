@@ -97,6 +97,17 @@ static const dm_lan_hooks_t g_mock_hooks = {
     .wifi_ipconfig = mock_lan_wifi_ipconfig,
 };
 
+// A game that asks only IsNetworkAvailable after its SubmitNetworkRequest: which query first says yes (1 = the first), 0 when none of 1,000 does
+static int polls_until_available(void) {
+    for (int i = 1; i <= 1000; i++) if (h_nifm_Available()) return i;
+    return 0;
+}
+// The same for a game that submits again each time the answer is no
+static int submits_until_available(void) {
+    for (int i = 1; i <= 1000; i++) { h_nifm_Submit(); if (h_nifm_Available()) return i; }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     alarm(20);   // a blocked socket or sandboxed send must not hang the run
     int online = argc > 1 && !strcmp(argv[1], "--online");
@@ -400,12 +411,43 @@ int main(int argc, char **argv) {
     CHECK(!h_nifm_OnHold() && h_nifm_Available() == want_internet, "internet SubmitNetworkRequestAndWait settles available only in online mode");
     h_nifm_Cancel();
 
-    // POSIX libc close / fcntl / read / write route open host sockets to dm_sk_* and forward regular nnmusl fds (0..63) to SDK libc.
+    // The request settles whichever question the game asks: IsNetworkRequestOnHold and IsNetworkAvailable read the same state on Horizon, and the service moves it on by itself
+    for (int local = 0; local <= 1; local++) {
+        int ready = online || local ? have : 0;
+        dm_nifm_set_local_mode(local);
+        h_nifm_Submit();
+        int polls = polls_until_available();
+        if (polls != (ready ? 2 : 0)) fprintf(stderr, "local mode %d: IsNetworkAvailable first true at query %d of 1,000 (0 = never)\n", local, polls);
+        CHECK(polls == (ready ? 2 : 0), "polling only IsNetworkAvailable: on hold at the first query, settled at the second");
+        CHECK(!h_nifm_OnHold() && h_nifm_Available() == ready, "a request settled that way is no longer on hold, and stays settled");
+        h_nifm_Cancel();
+        int submits = submits_until_available();
+        if (submits != (ready ? 2 : 0)) fprintf(stderr, "local mode %d: IsNetworkAvailable first true after submission %d of 1,000 (0 = never)\n", local, submits);
+        CHECK(submits == (ready ? 2 : 0), "submitting a request that is on hold again does not start its hold over");
+        h_nifm_Cancel();
+        h_nifm_Submit();
+        CHECK(!h_nifm_Available() && h_nifm_OnHold(), "not available yet is still on hold, never a refused request");
+        CHECK(h_nifm_Available() == ready && !h_nifm_OnHold(), "and settled after both questions");
+        h_nifm_Submit();
+        int first = h_nifm_OnHold(), second = h_nifm_OnHold();
+        CHECK(first && !second && h_nifm_Available() == ready, "waiting on IsNetworkRequestOnHold: on hold once, then settled");
+        h_nifm_Submit();
+        for (int i = 0; i < 3; i++) CHECK(!h_nifm_HandleErr(), "nothing to resolve while the request is on hold");
+        CHECK(h_nifm_OnHold(), "HandleNetworkRequestErrorResult does not settle a request on hold");
+        h_nifm_Submit(); h_nifm_Available(); h_nifm_Cancel();
+        CHECK(polls_until_available() == 0 && !h_nifm_OnHold(), "a request cancelled while on hold is gone");
+    }
+    dm_nifm_set_local_mode(0);
+
+    // POSIX libc close / fcntl / read / write / poll route open host sockets (raw or SDK 21 0x03030000-tagged) to dm_sk_* and forward regular nnmusl fds (0..63) to SDK libc.
     int pf = h_sk_Socket(2, 2, 0);
     CHECK(pf >= DM_NET_FD_BASE, "POSIX routing test socket allocated in network range");
-    CHECK((h_libc_Fcntl(pf, 3, 0) & 0x800) == 0 && h_libc_Fcntl(pf, 4, 0x800) == 0 && (h_libc_Fcntl(pf, 3, 0) & 0x800), "POSIX fcntl configures open host socket");
+    int tpf = pf | SK_NNMUSL_SOCK_TAG;
+    sk_pollfd tpoll = {tpf, SK_POLLOUT, 0};
+    CHECK(h_libc_Poll(&tpoll, 1, 0) == 1 && tpoll.fd == tpf && (tpoll.revents & SK_POLLOUT), "POSIX poll unwraps SDK 21 0x03030000-tagged host socket without mutating fd");
+    CHECK((h_libc_Fcntl(tpf, 3, 0) & 0x800) == 0 && h_libc_Fcntl(tpf, 4, 0x800) == 0 && (h_libc_Fcntl(pf, 3, 0) & 0x800), "POSIX fcntl configures open host socket (raw and SDK 21 tagged)");
     CHECK(g_sdk_fcntl_fd == -1, "POSIX fcntl on host socket does not fall through to SDK");
-    CHECK(h_libc_Close(pf) == 0 && g_sdk_close_fd == -1, "POSIX close closes open host socket without calling SDK");
+    CHECK(h_libc_Close(tpf) == 0 && g_sdk_close_fd == -1, "POSIX close closes open SDK 21 tagged host socket without calling SDK");
     char fbuf[4] = {0};
     CHECK(h_libc_Fcntl(3, 4, 0x800) == 42 && g_sdk_fcntl_fd == 3 && g_sdk_fcntl_cmd == 4 && g_sdk_fcntl_arg == 0x800, "POSIX fcntl forwards non-socket fd to SDK");
     CHECK(h_libc_Read(3, fbuf, sizeof fbuf) == 4 && g_sdk_read_fd == 3 && !memcmp(fbuf, "RRRR", 4), "POSIX read forwards non-socket fd to SDK");

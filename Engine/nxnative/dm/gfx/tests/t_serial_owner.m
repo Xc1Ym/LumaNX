@@ -100,15 +100,17 @@ int main(void) { @autoreleasepool {
         step("shared object");
     }
 
-    {   // one object under two serials: held until both go
+    {   // one object under two serials: held until both go; dropping the first keeps residency, dropping the last retires once (no duplicate drop)
         id o = [NSObject new]; uint64_t s1 = (1ull << 62) + 93011, s2 = s1 + 1;
         tex_put(s1, o); tex_put(s2, o);
+        int keep0_before = ndropped(o, 0), keep1_before = ndropped(o, 1);
         serial_del(s1);
-        CHECK(live_holds(o) && retire(o) == 0 && waiting() == 1, "an object two serials name stays held when one of them goes: a retirement of it waits, the owner keeping it");
+        CHECK(live_holds(o) && ndropped(o, 0) == keep0_before && ndropped(o, 1) == keep1_before + 1, "dropping one of two live serials keeps the object resident (no residency drop)");
+        CHECK(retire(o) == 0 && waiting() == 1, "an external retirement while a serial still holds the object waits in the owner");
         CHECK(retire(o) == 0 && waiting() == 1, "asked again, it waits once");
         int before = ndropped(o, 0);
         serial_del(s2);
-        CHECK(!holds(o) && !waiting() && ndropped(o, 0) == before + 2, "once both have gone it is not held, and besides the entry's own drop the owner hands it back to retirement");
+        CHECK(!holds(o) && !waiting() && ndropped(o, 0) == before + 1, "once the last holder goes, the object is retired once (consuming the pending retirement without a duplicate drop)");
         step("two serials");
     }
 
@@ -537,16 +539,45 @@ int main(void) { @autoreleasepool {
             CHECK(!ghost(gk) && waiting() == 1 && retire(p) == 0, "with the ghost entry evicted, the pin still holds it: it keeps waiting");
             int before = ndropped(p, 0);
             mtl_tex_unpin(pk);
-            CHECK(!waiting() && ndropped(p, 0) == before + 2, "the last unpin hands it back (besides the pin's own drop)");
+            CHECK(!waiting() && ndropped(p, 0) == before + 1, "the last unpin retires it once and clears the pending retirement");
             step("retire: ghost and pin");
-            // a shared texture: when its last entry goes it is not handed back, as the sharing table keeps it resident and retires it itself when it lets it go
+            // a shared texture: g_alias owns its residency directly, so an external retirement returns 0 without waiting, and alias_del retires it once when g_alias lets it go
             share(p, 1); tex_put(lk, p);
-            CHECK(retire(p) == 0, "a shared texture a live entry holds waits");
+            CHECK(retire(p) == 0 && !waiting(), "a shared texture refuses external retirement without parking a duplicate wait");
             before = ndropped(p, 0); serial_del(lk);
-            CHECK(!waiting() && ndropped(p, 0) == before, "its entry gone, the sharing table still keeps it: not handed back");
+            CHECK(!waiting() && ndropped(p, 0) == before, "its entry gone, the sharing table still keeps it: not retired");
             share(p, 0);
             CHECK(ndropped(p, 0) == before + 1 && retire(p) == 1, "the sharing table lets it go and retires it; then it is eligible");
             step("retire: shared");
+            // multi-key alias refcount: one object under two alias keys stays shared and resident until the last key leaves
+            alias_key mk1 = akey(0x5100, 0, NVN_FORMAT_RGBA8), mk2 = akey(0x5100, 1ll << ALIAS_CELL, NVN_FORMAT_RGBA8);
+            os_unfair_lock_lock(&g_smu); own_alias_put_locked(&mk1, p, g_sub); own_alias_put_locked(&mk2, p, g_sub); os_unfair_lock_unlock(&g_smu);
+            before = ndropped(p, 0); int k1_before = ndropped(p, 1);
+            os_unfair_lock_lock(&g_smu); own_alias_del_locked(&mk1); os_unfair_lock_unlock(&g_smu);
+            CHECK(shared(p) && ndropped(p, 0) == before && ndropped(p, 1) == k1_before + 1 && retire(p) == 0, "deleting one of two alias keys keeps the texture shared and resident");
+            os_unfair_lock_lock(&g_smu); own_alias_del_locked(&mk2); os_unfair_lock_unlock(&g_smu);
+            CHECK(!shared(p) && ndropped(p, 0) == before + 1 && retire(p) == 1, "deleting the last alias key retires the texture once");
+            step("retire: multi-key alias");
+            // shared parent dropped while a child view still holds it: keeps residency until the last view goes, then retires once
+            alias_key vp_key = key_of(p);
+            share(p, 1); CHECK(own_view_put(lk, &vp_key, v) == 1, "publish child view on shared parent");
+            before = ndropped(p, 0); k1_before = ndropped(p, 1);
+            share(p, 0);
+            CHECK(!shared(p) && holds(p) && ndropped(p, 0) == before && ndropped(p, 1) == k1_before + 1 && waiting() == 1,
+                  "removing shared parent while child view holds it keeps parent resident and parks retirement");
+            CHECK(own_view_drop_stale(lk, v) == 1 && !holds(p) && !waiting() && ndropped(p, 0) == before + 1,
+                  "dropping the last child view retires the parent once");
+            step("retire: shared parent outlived by view");
+            // replacing one view of p with another view of p never transiently drops p's count to 0
+            id<MTLTexture> v2 = [p newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+            tex_put(lk, v);
+            CHECK(retire(p) == 0 && waiting() == 1, "parent p held by view v waits for retirement");
+            before = ndropped(p, 0);
+            tex_put(lk, v2);
+            CHECK(holds(p) && waiting() == 1 && ndropped(p, 0) == before, "replacing view v with view v2 of the same parent does not prematurely retire p");
+            serial_del(lk);
+            CHECK(!holds(p) && !waiting() && ndropped(p, 0) == before + 1, "removing the replacement view retires p once");
+            step("retire: view replacement on same parent");
             CHECK(own_object_free(p), "nothing holds it: the replay layer may write it over");
             tex_put(lk, v);
             CHECK(!own_object_free(p), "a view's entry holding it: it may not");
@@ -638,9 +669,12 @@ int main(void) { @autoreleasepool {
                 share(t1, 1); tex_put(s1b, t1); tex_put(s2b, v1);
                 CHECK(retire(buf1) == 0 && waiting() == 1, "retiring buf1 while live t1 and ghost v1 hold it defers buf1 in g_retire_wait");
                 before = ndropped(buf1, 0);
+                int before_t1 = ndropped(t1, 0);
                 serial_del(s1b); share(t1, 0);
-                CHECK(holds(buf1) && waiting() == 1 && ndropped(buf1, 0) == before, "buf1 stays waiting while stale ghost view s2b still holds v1");
-                CHECK(own_view_drop_stale(s2b, v1) == 1 && !holds(buf1) && !waiting() && ndropped(buf1, 0) == before + 1, "dropping the last stale view releases buf1 from g_retire_wait");
+                CHECK(holds(buf1) && holds(t1) && waiting() == 2 && ndropped(buf1, 0) == before && ndropped(t1, 0) == before_t1,
+                      "both t1 and buf1 stay waiting while stale ghost view s2b still holds v1");
+                CHECK(own_view_drop_stale(s2b, v1) == 1 && !holds(buf1) && !holds(t1) && !waiting() && ndropped(buf1, 0) == before + 1 && ndropped(t1, 0) == before_t1 + 1,
+                      "dropping the last stale view retires both t1 and buf1 once");
                 step("buffer-backed view dropped");
                 // own_drop_object drops live, ghost, and sharing-table entries naming t2 (or views of it) and releases buf2
                 id<MTLTexture> v2 = [t2 newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
@@ -652,6 +686,15 @@ int main(void) { @autoreleasepool {
                 CHECK(!tex_get(s1) && !tex_get(s2) && !tex_get(s3) && !shared(t2), "own_drop_object removes live, ghost, view, and sharing-table entries");
                 CHECK(!holds(t2) && !holds(buf2) && !waiting() && ndropped(buf2, 0) == before + 1 && ndropped(t2, 0) >= before_t2 + 1, "and retires both t2 and its backing buffer buf2");
                 step("own_drop_object");
+                // Retired buffer texture living in g_alias alone (no live/ghost serial) still keeps its backing MTLBuffer resident until alias_del
+                alias_key rbk = akey(0x5200, 0, NVN_FORMAT_RGBA8);
+                CHECK(own_alias_publish_retired(&rbk, t1) == t1 && shared(t1) && !holds(buf1), "retired buffer texture lives in g_alias without live/ghost serial");
+                CHECK(retire(buf1) == 0 && waiting() == 1, "retiring buf1 while g_alias holds retired buffer texture t1 keeps buf1 resident");
+                before = ndropped(buf1, 0);
+                os_unfair_lock_lock(&g_smu); own_alias_del_locked(&rbk); os_unfair_lock_unlock(&g_smu);
+                CHECK(!shared(t1) && !waiting() && ndropped(buf1, 0) == before + 1 && retire(buf1) == 1,
+                      "evicting the retired buffer texture from g_alias retires its backing buffer buf1 once");
+                step("retired buffer texture alias protects backing buffer");
             }
         }
     }
@@ -785,6 +828,91 @@ int main(void) { @autoreleasepool {
         CHECK(own_alias_take_over_range((const void *)(uintptr_t)(P + 0x100), 0, 16384) == 1 && !has(&big),
               "own_alias_take_over_range evicts idle unheld shared textures in the overwritten range");
         step("alias takeover > 16 and range takeover");
+    }
+
+    {   // Idle unheld NVN_TEXTURE_TARGET_BUFFER pruning (own_alias_trim_buf_locked) and dense-cell batch removal (alias_del_batch / alias_cell_shrink)
+        enum { P = 0xc000 };
+        alias_key (^bkey)(int64_t, uint32_t) = ^(int64_t off, uint32_t w) {
+            alias_key k; memset(&k, 0, sizeof k); k.pool = P; k.off = off;
+            k.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = NVN_FORMAT_RGBA8, .width = w, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+            return k;
+        };
+        // Held/pinned/treg/recent/non-buffer entries are all spared by own_alias_trim_buf_locked, while idle unheld buffer textures are pruned up to max without touching g_ser_gen
+        tex_t slive = texture(98901); tex_live(&slive);
+        alias_key klive = bkey(0, 16), kghost = bkey(64, 16), kpin = bkey(128, 16), ktreg = bkey(192, 16), krec = bkey(256, 16);
+        alias_key k2d = akey(P, 4096, NVN_FORMAT_RGBA8);
+        id olive = [NSObject new], oghost = [NSObject new], opin = [NSObject new], otreg = [NSObject new], orec = [NSObject new], o2d = [NSObject new];
+        own_alias_publish(slive.serial, &klive, olive);
+        own_alias_publish(98902, &kghost, oghost);
+        own_alias_publish(98903, &kpin, opin); mtl_tex_pin(98903); serial_del(98903);
+        own_alias_publish_retired(&ktreg, otreg); own_treg_hold((__bridge const void *)otreg, 1);
+        own_alias_publish_retired(&krec, orec);
+        os_unfair_lock_lock(&g_smu); own_alias_put_locked(&k2d, o2d, g_sub); os_unfair_lock_unlock(&g_smu);
+        // 12 idle unheld buffer textures (crossing single-cell and multi-cell boundaries to exercise alias_del_batch > 4 and multi-cell compaction)
+        enum { NIDLE = 12 };
+        alias_key kidle[NIDLE];
+        for (int i = 0; i < NIDLE; i++) {
+            kidle[i] = bkey(0x10000 + (int64_t)i * 0x4000, i == 0 ? 20000u : 64u);   // i==0 spans 2 cells (80 KB)
+            own_alias_publish_retired(&kidle[i], [NSObject new]);
+        }
+        CHECK(own_alias_buf_any(), "own_alias_buf_any reports buffer textures in g_alias");
+        g_frame += ALIAS_BUF_IDLE - 1;
+        os_unfair_lock_lock(&g_smu); uint32_t t0 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu);
+        CHECK(t0 == 0, "own_alias_trim_buf_locked spares buffer textures one frame short of ALIAS_BUF_IDLE");
+        g_frame++;
+        // Touch krec right before trimming so only krec is recent
+        CHECK(own_alias_take_retired(&krec) == orec, "own_alias_take_retired refreshes recent buffer texture");
+        int gen_before = g_changed_n;
+        os_unfair_lock_lock(&g_smu); uint32_t t1 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, 6); os_unfair_lock_unlock(&g_smu);
+        CHECK(t1 == 6 && g_changed_n == gen_before, "own_alias_trim_buf_locked respects max budget and emits no serial notes");
+        step("buf trim budget");
+        os_unfair_lock_lock(&g_smu); uint32_t t2 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu);
+        CHECK(t2 == NIDLE - 6 && g_changed_n == gen_before, "second pass drains remaining idle unheld buffer textures");
+        int idle_left = 0;
+        for (int i = 0; i < NIDLE; i++) if (has(&kidle[i])) idle_left++;
+        CHECK(idle_left == 0, "all idle unheld buffer textures (including multi-cell) were evicted");
+        CHECK(has(&klive) && has(&kghost) && has(&kpin) && has(&ktreg) && has(&krec) && has(&k2d),
+              "live, ghost, pinned, treg-held, recent, and non-buffer entries all stay");
+        step("buf trim spares held/recent/2d");
+        // With frame standing still, ALIAS_BUF_IDLE_SUBS submissions make krec idle too
+        g_sub += ALIAS_BUF_IDLE_SUBS - 1;
+        os_unfair_lock_lock(&g_smu); uint32_t t3 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu);
+        CHECK(t3 == 0 && has(&krec), "recent buffer texture spared one submission short of ALIAS_BUF_IDLE_SUBS");
+        g_sub++;
+        os_unfair_lock_lock(&g_smu); uint32_t t4 = own_alias_trim_buf_locked(ALIAS_BUF_IDLE, ALIAS_BUF_IDLE_SUBS, ALIAS_BUF_TRIM); os_unfair_lock_unlock(&g_smu);
+        CHECK(t4 == 1 && !has(&krec), "idle unheld buffer texture evicted after ALIAS_BUF_IDLE_SUBS submissions with frame standing still");
+        step("buf trim by submissions");
+        // Dense cell batch takeover: 200 buffer textures packed in one 64 KB cell (10 treg-held survivors, 190 idle victims), evicted in one takeover
+        enum { NDENSE = 200, NSURV = 10 };
+        id surv_objs[NSURV];
+        for (int i = 0; i < NDENSE; i++) {
+            alias_key kd = bkey(0x100000 + (int64_t)i * 64, 16);
+            id o = [NSObject new];
+            own_alias_publish_retired(&kd, o);
+            if (i < NSURV) { surv_objs[i] = o; own_treg_hold((__bridge const void *)o, 1); }
+        }
+        g_frame += ALIAS_IDLE;
+        alias_key cover = bkey(0x100000, 16384);   // covers the full 64 KB cell
+        int gen_take = g_changed_n;
+        id ocover = [NSObject new];
+        CHECK(own_alias_publish_retired(&cover, ocover) == ocover, "dense cell takeover publishes covering buffer texture");
+        CHECK(g_changed_n == gen_take + 1 && g_changed_last == 0, "buffer-only takeover emits own_note(0) without epoch reset");
+        int surv_ok = 0, vic_left = 0;
+        for (int i = 0; i < NDENSE; i++) {
+            alias_key kd = bkey(0x100000 + (int64_t)i * 64, 16);
+            if (i < NSURV) surv_ok += has(&kd);
+            else vic_left += has(&kd);
+        }
+        CHECK(surv_ok == NSURV && vic_left == 0, "dense cell batch takeover evicts all 190 idle victims while preserving all 10 treg-held survivors");
+        step("dense cell batch takeover");
+        // Clean up test pool P
+        for (int i = 0; i < NSURV; i++) own_treg_hold((__bridge const void *)surv_objs[i], -1);
+        own_treg_hold((__bridge const void *)otreg, -1);
+        mtl_tex_unpin(98903);
+        os_unfair_lock_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); os_unfair_lock_unlock(&g_smu);
+        tex_end(&slive);
+        CHECK(!own_alias_buf_any(), "pool finalize clears own_alias_buf_any when no buffer textures remain");
+        step("buf trim cleanup");
     }
 
     printf("serial owner: %d checks, %d failed\n", checks, failed);

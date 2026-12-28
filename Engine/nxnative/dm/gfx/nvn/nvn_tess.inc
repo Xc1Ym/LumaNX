@@ -377,12 +377,8 @@ static int tess_prep_hoist(NvProg *pr, const p_draw *dw, const p_draw_idx *di, c
     if (!tess_init_kernels()) return 0;
     id<MTLRenderPipelineState> cap = geo_capture_pso(vs);
     if (!cap) return 0;
-    if (!hs->geo_pso && !hs->geo_pso_failed) {
-        NSError *e = nil; hs->geo_pso = dev_cps(fn_dev(hs->fn), &e);
-        if (!hs->geo_pso) { hs->geo_pso_failed = 1; MLOG("[RED] hull compute %s: %s", hs->key, e.localizedDescription.UTF8String); }
-    }
     uint32_t threads = (uint32_t)(ps > (int)K ? ps : (int)K);
-    if (!hs->geo_pso || hs->geo_pso.maxTotalThreadsPerThreadgroup < threads) return 0;
+    if (!geo_pso_for(hs, "hull compute", threads, 1)) return 0;
     uint32_t binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
     uint32_t lo = UINT32_MAX, hi = 0;
     uint32_t *cpi = NULL;
@@ -454,7 +450,7 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
     if (!tess_hoist_on() || tess_stages() < 3 || S.tf_on || !g_exec_next || g_ret_n > 8) return 0;
     uint64_t check_used = 0;
     if (!tess_prep_hoist(pr0, dw0, di0, g_exec_cur, &g_tess_run[0], &check_used, 0)) return 0;
-    lc_land(); rp_flush(); rp_end(); ubd_land();
+    sub_flush_passes();
     geo_big_reset();
     uint64_t big_used = 0;
     if (!tess_prep_hoist(pr0, dw0, di0, g_exec_cur, &g_tess_run[0], &big_used, 1)) return 0;
@@ -477,9 +473,7 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
     g_tess_nrun = n;
     if (n > 1) { g_tess_hoisted += (uint64_t)(n - 1); g_tess_hoist_runs++; }
     // 1. All control-point vertex captures in one 1x1 render encoder
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
-    id<MTL4RenderCommandEncoder> re = enc_r_begin(rd);
+    id<MTL4RenderCommandEncoder> re = side_render();
     S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
     op_cursor c1 = {.p = g_exec_next, .ret_n = g_ret_n};
     if (n > 1) memcpy(c1.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
@@ -488,13 +482,21 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
         const tess_job *j = &g_tess_run[i];
         g_draw_binst = j->binst;
         memset(g_vbuf_need, 0, sizeof g_vbuf_need);
-        enc_r_pso(re, j->cap);
-        bind_vbufs(re, &j->vs->rf, &j->range, NULL);
-        vconv_bind(re, j->vs, 1, &j->range, NULL);
-        args_dirty_all(); encode_args(re, j->vs, 0, 1); enc_r_vbuf(re, 13, j->g_cap);
+        g_sb_flip = 0;
+        for (int tries = 0;; tries++) {
+            if (!g_side_enc) re = side_render();   // ended by the previous draw's or this one's arguments; the captures already encoded stay in the pass before
+            enc_r_pso(re, j->cap);
+            bind_vbufs(re, &j->vs->rf, &j->range, NULL);
+            vconv_bind(re, j->vs, 1, &j->range, NULL);
+            args_dirty_all(); encode_args(re, j->vs, 0, 1);
+            if (!side_lost(tries)) break;
+        }
+        if (!g_side_enc) continue;
+        if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; id<MTLRenderPipelineState> rps = geo_capture_pso(j->vs); if (rps) enc_r_pso(re, rps); }
+        enc_r_vbuf(re, 13, j->g_cap);
         enc_r_draw_instanced(re, MTLPrimitiveTypePoint, j->lo, j->span, j->ni, j->binst);
     }
-    enc_r_end(re);
+    side_end();
     // 2. All hull kernels, one dispatch barrier, then all expansion kernels in one compute encoder
     S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
     op_cursor c2 = {.p = g_exec_next, .ret_n = g_ret_n};
@@ -506,7 +508,8 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
         g_draw_binst = j->binst;
         args_dirty_all(); g_args_hull = 1; encode_args(ce, j->hs, 3, 0); g_args_hull = 0;
         ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
-        enc_c_pso(ce, j->hs->geo_pso);
+        id<MTLComputePipelineState> hps = geo_pso_for(j->hs, "hull compute", j->threads, 1); if (!hps) continue;
+        enc_c_pso(ce, hps);
         enc_c_args(ce, j->g_idx, 24); enc_c_args(ce, j->g_cap_buf, 25); enc_c_args(ce, j->g_out + j->lev_off, 26);
         enc_c_args(ce, j->g_out + j->patch_off, 27); enc_c_args(ce, j->g_out, 28); enc_c_args(ce, j->g_par, 29);
         [ce setThreadgroupMemoryLength:((NSUInteger)j->ps * j->hs->tess_in_bytes + 15) & ~(NSUInteger)15 atIndex:0];
@@ -521,7 +524,7 @@ static int tess_hoist_draw(NvProg *pr0, const p_draw *dw0, const p_draw_idx *di0
         enc_c_dispatch(ce, MTLSizeMake((j->np + 31u) / 32u, 1, 1), MTLSizeMake(32, 1, 1));
     }
     args_dirty_all();
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    enc_close_blit();
     g_wr_epoch++; g_mdx_epoch++;
     // 3. Restore state and rasterize draw 0; draws 1..n-1 rasterize inline in the same pass as mtl_exec reaches them
     S = s0; R = r0; g_pso_dirty = pd; g_dss_dirty = dd; g_ed_dirty = ed; state_restore_caches(); prog_resolve();
@@ -597,7 +600,7 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
         if (!lcap) { tess_refuse(pr, dw, di, "geometry shader after the domain: scratch"); return; }
     }
     uint32_t binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);
-    lc_land(); rp_flush(); rp_end(); ubd_land();
+    sub_flush_passes();
     ua_prepare_prog(pr, 0x1f);
     if (__builtin_expect(g_nrtmd != 0, 0) && rtmd_conflict_prog(pr, dw, di)) rt_mirror_drain();
     // GPU-side indexed control-point setup: when reading the index buffer on the CPU would force a synchronous GPU drain (mdi_wait),
@@ -699,25 +702,32 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
     id<MTLRenderPipelineState> cap = geo_capture_pso(vs); if (!cap) { tess_refuse(pr, dw, di, "vertex capture pipeline"); return; }
     p_draw range = {.first = (int32_t)lo, .count = (int32_t)span, .instances = (int32_t)ni, .base_instance = (int32_t)binst};
     vbuf_prepare(&vs->rf, gpu_idx ? NULL : &range, gpu_idx ? di : NULL);
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    enc_close_blit();
     g_draw_binst = binst;
-    MTL4RenderPassDescriptor *rd = [MTL4RenderPassDescriptor new]; rd.renderTargetWidth = rd.renderTargetHeight = rd.defaultRasterSampleCount = 1;
-    id<MTL4RenderCommandEncoder> re = enc_r_begin(rd); enc_r_pso(re, cap); bind_vbufs(re, &vs->rf, gpu_idx ? NULL : &range, gpu_idx ? di : NULL);
-    vconv_bind(re, vs, 1, gpu_idx ? NULL : &range, gpu_idx ? di : NULL); args_dirty_all(); encode_args(re, vs, 0, 1); enc_r_vbuf(re, 13, g_cap);
+    id<MTL4RenderCommandEncoder> re;
+    g_sb_flip = 0;
+    for (int tries = 0;; tries++) {
+        re = side_render(); enc_r_pso(re, cap); bind_vbufs(re, &vs->rf, gpu_idx ? NULL : &range, gpu_idx ? di : NULL);
+        vconv_bind(re, vs, 1, gpu_idx ? NULL : &range, gpu_idx ? di : NULL); args_dirty_all(); encode_args(re, vs, 0, 1);
+        if (!side_lost(tries)) break;
+    }
+    if (!g_side_enc) { tess_refuse(pr, dw, di, "vertex capture pass"); return; }
+    if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; id<MTLRenderPipelineState> rps = geo_capture_pso(vs); if (rps) enc_r_pso(re, rps); }
+    enc_r_vbuf(re, 13, g_cap);
     if (gpu_idx) enc_r_draw_indirect(re, MTLPrimitiveTypePoint, g_cap_args);
     else enc_r_draw_instanced(re, MTLPrimitiveTypePoint, lo, span, ni, binst);
-    enc_r_end(re);
+    side_end();
     if (tess_stages() < 2) { g_tess_draws++; return; }
     // 2. the hull shader, one threadgroup per patch
-    if (!hs->geo_pso && !hs->geo_pso_failed) {
-        NSError *e = nil; hs->geo_pso = dev_cps(fn_dev(hs->fn), &e);   // fn_dev: a hull that samples has the border corrections' constant (as geometry kernels, nvn_geometry.inc)
-        if (!hs->geo_pso) { hs->geo_pso_failed = 1; MLOG("[RED] hull compute %s: %s", hs->key, e.localizedDescription.UTF8String); }
-    }
     uint32_t threads = (uint32_t)(ps > (int)K ? ps : (int)K);
-    if (!hs->geo_pso || hs->geo_pso.maxTotalThreadsPerThreadgroup < threads) { tess_refuse(pr, dw, di, "hull pipeline"); return; }
+    if (!geo_pso_for(hs, "hull compute", threads, 1)) { tess_refuse(pr, dw, di, "hull pipeline"); return; }
     // the shared compute / copy encoder, as dispatch(): a texture upload or upgrade encode_args needs lands in this same open encoder
     id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
-    enc_c_pso(ce, hs->geo_pso); args_dirty_all(); g_args_hull = 1; encode_args(ce, hs, 3, 0); g_args_hull = 0;
+    args_dirty_all(); g_args_hull = 1; encode_args(ce, hs, 3, 0); g_args_hull = 0;
+    ce = (id<MTL4ComputeCommandEncoder>)dispatch_enc();
+    id<MTLComputePipelineState> hps = geo_pso_for(hs, "hull compute", threads, 1);
+    if (!hps) { tess_refuse(pr, dw, di, "hull pipeline"); return; }
+    enc_c_pso(ce, hps);
     enc_c_args(ce, g_idx, 24); enc_c_args(ce, g_cap_buf, 25); enc_c_args(ce, g_out + lev_off, 26); enc_c_args(ce, g_out + patch_off, 27); enc_c_args(ce, g_out, 28); enc_c_args(ce, g_par, 29);
     [ce setThreadgroupMemoryLength:((NSUInteger)ps * hs->tess_in_bytes + 15) & ~(NSUInteger)15 atIndex:0];
     enc_c_dispatch(ce, MTLSizeMake(np, 1, 1), MTLSizeMake(threads, 1, 1));
@@ -732,16 +742,22 @@ static void tess_draw(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0) {
         enc_c_dispatch(ce, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
     }
     args_dirty_all();
-    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }   // the draw's render pass follows; its full barrier orders it after the kernels
+    enc_close_blit();   // the draw's render pass follows; its full barrier orders it after the kernels
     swrite_note(pr); g_wr_epoch++; g_mdx_epoch++;
     if (tess_stages() < 3) { g_tess_draws++; return; }
     if (ggs) {   // 4. a geometry shader after the domain: the domain's capture of every listed vertex, the geometry kernel and compaction, the geometry path's draw
-        MTL4RenderPassDescriptor *gd = [MTL4RenderPassDescriptor new]; gd.renderTargetWidth = gd.renderTargetHeight = gd.defaultRasterSampleCount = 1;
-        id<MTL4RenderCommandEncoder> ge = enc_r_begin(gd); enc_r_pso(ge, gj.capture);
-        g_draw_binst = binst; args_dirty_all(); encode_args(ge, ds, 4, 1);
+        id<MTL4RenderCommandEncoder> ge;
+        g_sb_flip = 0;
+        for (int tries = 0;; tries++) {
+            ge = side_render(); enc_r_pso(ge, gj.capture);
+            g_draw_binst = binst; args_dirty_all(); encode_args(ge, ds, 4, 1);
+            if (!side_lost(tries)) break;
+        }
+        if (!g_side_enc) { tess_refuse(pr, dw, di, "domain capture pass"); return; }
+        if (__builtin_expect(g_sb_flip, 0)) { g_sb_flip = 0; id<MTLRenderPipelineState> rps = geo_capture_pso(ds); if (rps) enc_r_pso(ge, rps); }
         enc_r_vbuf(ge, 13, gj.capture_info); enc_r_vbuf(ge, 14, g_out); enc_r_vbuf(ge, 15, g_par + 16);
-        enc_r_draw_indirect(ge, MTLPrimitiveTypePoint, g_ka); enc_r_end(ge);
-        id<MTL4ComputeCommandEncoder> gc2 = enc_c_begin(); geo_gs_gpu(gc2, &gj, gpack); enc_c_end(gc2);
+        enc_r_draw_indirect(ge, MTLPrimitiveTypePoint, g_ka); side_end();
+        side_compute(); geo_gs_gpu(&gj, gpack); side_end();
         args_dirty_all(); g_enc_pso = nil; g_enc_dss = nil; g_ed.ok = 0;
         geo_raster(&gj, 1);
         g_tess_draws++; g_tess_patches += np;

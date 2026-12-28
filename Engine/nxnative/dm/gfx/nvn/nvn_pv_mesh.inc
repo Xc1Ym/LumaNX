@@ -127,8 +127,8 @@ static id<MTLFunction> pv_vs_fn(NvShader *vs) {
 }
 
 // Whole Metal 4 mesh descriptor (never specialized from an unspecialized base: #3274 / #3275).
-static MTL4MeshRenderPipelineDescriptor *pv_mesh_desc4(MTLRenderPipelineDescriptor *d, id<MTLFunction> mfn, uint32_t prims, id<MTLFunction> ffn, uint64_t off) {
-    MTL4FunctionDescriptor *mf = fn4_of_b(mfn, off & FN_OFF_MASK), *f4 = fn4_of_b(ffn, off);
+static MTL4MeshRenderPipelineDescriptor *pv_mesh_desc4(MTLRenderPipelineDescriptor *d, id<MTLFunction> mfn, uint32_t prims, id<MTLFunction> ffn, uint64_t off, uint32_t sb_m, uint32_t sb_f) {
+    MTL4FunctionDescriptor *mf = fn4_of_b_sb(mfn, off & FN_OFF_MASK, sb_m), *f4 = fn4_of_b_sb(ffn, off, sb_f);
     if (!mf || !f4) return nil;
     MTL4MeshRenderPipelineDescriptor *m = [MTL4MeshRenderPipelineDescriptor new];
     m.meshFunctionDescriptor = mf; m.fragmentFunctionDescriptor = f4;
@@ -151,7 +151,8 @@ static id<MTLRenderPipelineState> pv_mesh_build(const pso_key *k, NvShader *vs, 
     uint32_t prims = vs->rf.pvm_prims;
     pso4_init();
     uint64_t off = pso_off(k, fs, 0);
-    MTL4MeshRenderPipelineDescriptor *m4 = g_comp4 ? pv_mesh_desc4(d, mfn, prims, ffn, off) : nil;
+    uint32_t sb_m = sb_mask_for(vs, k->sb_checked), sb_f = sb_mask_for(fs, k->sb_checked);
+    MTL4MeshRenderPipelineDescriptor *m4 = g_comp4 ? pv_mesh_desc4(d, mfn, prims, ffn, off, sb_m, sb_f) : nil;
     if (m4) {
         int from_run = 0; MTL4PipelineDescriptor *fb_used = nil;
         id<MTLRenderPipelineState> ps = arch_lookup_sparse_ex(m4, 0, &from_run, NULL, &fb_used);
@@ -160,14 +161,14 @@ static id<MTLRenderPipelineState> pv_mesh_build(const pso_key *k, NvShader *vs, 
             return ps;
         }
     }
-    MTL4FunctionDescriptor *mfd = (off & FN_OFF_SPARSE) ? fn4_of_b(mfn, off & FN_OFF_MASK) : nil;
-    MTL4FunctionDescriptor *ffd = (off & FN_OFF_SPARSE) ? fn4_of_b(ffn, off) : nil;
+    MTL4FunctionDescriptor *mfd = (off & FN_OFF_SPARSE) ? fn4_of_b_sb(mfn, off & FN_OFF_MASK, sb_m) : nil;
+    MTL4FunctionDescriptor *ffd = (off & FN_OFF_SPARSE) ? fn4_of_b_sb(ffn, off, sb_f) : nil;
     int has_sp = fd_sparse_off_true(mfd) || fd_sparse_off_true(ffd);
     MTL4MeshRenderPipelineDescriptor *m4_fb = m4 ? (MTL4MeshRenderPipelineDescriptor *)mtl4_desc_sparse_off_false(m4) : nil;
     id<MTLRenderPipelineState> (^build_dev)(uint64_t, NSError **) = ^id<MTLRenderPipelineState>(uint64_t o, NSError **err) {
         MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
-        m.meshFunction = fn_dev_b(mfn, o & FN_OFF_MASK);
-        m.fragmentFunction = fn_dev_b(ffn, o);
+        m.meshFunction = fn_dev_b_sb(mfn, o & FN_OFF_MASK, sb_m);
+        m.fragmentFunction = fn_dev_b_sb(ffn, o, sb_f);
         m.maxTotalThreadsPerMeshThreadgroup = 3u * prims;
         m.rasterSampleCount = d.rasterSampleCount;
         m.alphaToCoverageEnabled = d.alphaToCoverageEnabled;
@@ -313,7 +314,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
             return 1;
         }
     }
-    if (g_enc && g_pass_vbar) rp_end();   // an in-pass vertex barrier does not order mesh stages
+    if (g_enc && g_rp.vbar) rp_end();   // an in-pass vertex barrier does not order mesh stages
     uint64_t ia = dw ? dw->ind : di->ind;
     uint64_t mdx_cnt = dw ? dw->mdi_cnt : di->mdi_cnt;
     uint32_t extra = ((uint32_t)prim << 4) | (P << 8) | (mdx_cnt ? 0u : 8u);
@@ -330,8 +331,7 @@ static int pv_mesh_draw(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         if (di) {
             uint64_t bytes = (uint64_t)di->count << di->itype;
             if (!di->ibuf || bytes > UINT64_MAX - di->ibuf) PVM_NO("quad strip index address out of range");
-            if (g_nubd && (ubd_hits(di->ibuf, di->ibuf + bytes) || nvn_sparse_alias(di->ibuf, di->ibuf + bytes))) ubd_land();
-            if (g_nrtmd && rtmd_hits_range(di->ibuf, di->ibuf + bytes)) rt_mirror_drain();
+            sub_haz_span(di->ibuf, bytes, SUB_HAZ_BUF_READ | SUB_HAZ_SPARSE);
             src = index_cpu_view_(di, 1);
             if (!src) {
                 int drained = 0;

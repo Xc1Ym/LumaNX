@@ -19,18 +19,18 @@
 //               finalized (ghost) serial entries naming the texture; a takeover spares live entries and pins and drops finalized ghost entries naming the texture.
 //               With it: an index by pool and 64 KB cell (the takeover's candidates, the image families' lookup), the frame and submission of each key's last lookup, and the set of its textures
 //   waiting     retired objects an entry still holds (own_retire_locked), retained until the last entry lets them go
-// Every live entry and every texture pin counts its object, and each parent of a view, in the live held count; every ghost entry in the ghost held count and in the ghost
-// object index (object → ghost serials naming it or a view of it). The sharing table holds its textures apart from those counts. own_check_locked checks the counts and ghost
-// index against the tables, the sharing table's index, set and last lookups, and the waiting objects.
+// Every live entry, texture pin, ghost entry, and sharing-table entry counts its object (and each parent of a view and any backing buffer) in one per-object ownership record
+// (own_res_t in g_res_tbl), which also holds the object's pin count, sharing count, g_treg buffer-texture hold count, ghost-serial reverse index, and any pending retirement.
+// own_check_locked verifies every field of every own_res_t against the tables, plus the ghost LRU list, the pool index, and the sharing table's spatial/pool/seen indexes.
 //
 // Lifetime of what a lookup returns: borrowed. The owner never releases an object it lets go: it hands it to the replay layer (own_hook_drop), which releases it once the submission in
 // flight has completed (defer_obj_release / defer_obj_unref). So an object looked up while encoding stays valid at least until the submission it is encoded in completes. A caller that
 // keeps one longer retains it (a strong reference).
 //
-// Retirement: GPU completion and eligibility are two conditions. The replay layer's queue waits for the first (the fence of the submission in flight at the retirement); then it asks
-// the owner for the second (own_retire_locked: no entry, pin or view's entry holds the object). An object held waits in the owner, which hands it back to the queue
-// (own_hook_drop(o, 0), behind the submission then in flight) when its last count goes, unless it is pinned or shared by then. The queue entry's reference is released by the drain;
-// the owner's by the hand-back; at quit nothing is drained (the process exits with both).
+// Retirement: GPU completion and eligibility are two conditions. Dropping one owner hold while another hold remains passes keep_resident=1 (defer_obj_unref); only the last hold
+// reaching zero passes keep_resident=0 (defer_obj_release) once, avoiding spurious residency removals and duplicate drops. For external retirements (NvPkg, sparse run buffers, or
+// parent textures outlived by child views), the replay layer's queue waits for the GPU fence, then asks own_retire_locked (no live, ghost, pin, sharing, or view hold remains). An
+// object still held waits in its own_res_t record and is handed back once (own_hook_drop(o, 0)) when its last hold leaves. At quit nothing is drained.
 //
 // Generation: g_ser_gen counts every change of what a serial resolves to; own_note names the serial, own_epoch names none (every cache entry is checked again).
 //
@@ -94,7 +94,10 @@ void own_ghost_touch_batch(const uint64_t *serials, size_t n);   // refresh ghos
 typedef struct { uint64_t pool; int64_t off; nvn_texdesc d; } alias_key;
 enum { ALIAS_CELL = 16,          // the index's cells: 64 KB of a pool
        ALIAS_IDLE = 8,           // frames without a lookup that make a shared entry idle to a takeover (frames: a game makes many submissions a frame, Ocarina of Time about 25)
-       ALIAS_IDLE_SUBS = 512 };  // or submissions without one, so a stretch with no present (the frame stands still) still lets a takeover reclaim scratch storage
+       ALIAS_IDLE_SUBS = 512,    // or submissions without one, so a stretch with no present (the frame stands still) still lets a takeover reclaim scratch storage
+       ALIAS_BUF_IDLE = 180,     // frames without a lookup before an unheld buffer texture is pruned (~3 s at 60 fps, ~6 s at 30 fps)
+       ALIAS_BUF_IDLE_SUBS = 4096, // or submissions without one when the frame stands still
+       ALIAS_BUF_TRIM = 4096 };  // unheld idle buffer textures pruned at most per periodic pass
 // Resolution: each takes g_smu, and a texture it publishes under a serial is published in the same hold as the lookup or the check (borrowed, as a serial lookup)
 id own_alias_take(uint64_t serial, const alias_key *k);                 // k's shared texture, marked looked up and published under serial (tex_put); nil (nothing changed) when k has none
 id own_alias_publish(uint64_t serial, const alias_key *k, id o);        // registration: o takes k's bytes over (the entries of the pool it overlaps under another description go, unless a
@@ -104,7 +107,7 @@ id own_alias_take_retired(const alias_key *k);                          // k's s
 id own_alias_publish_retired(const alias_key *k, id o);                 // same as own_alias_publish without a g_ghost entry (retired buffer textures live in g_alias alone)
 uint32_t own_alias_take_over_range(const void *pool, int64_t lo, int64_t hi);   // evict idle unheld shared textures in pool overlapping [lo, hi) (e.g. overwritten by an NvPkg CPU upload)
 int own_alias_touch_serial_locked(uint64_t serial, const alias_key *k, const uint8_t *twins);   // refresh g_alias_seen for k (or a twin) when live serial names it or a view of it (caller holds g_smu)
-void own_treg_hold(const void *obj, int delta);                         // refcount of active g_treg buffer-texture roots (leaf lock, safe under g_rmu)
+void own_treg_hold(const void *obj, int delta);                         // refcount of active g_treg buffer-texture roots (updates own_res_t under g_smu; safe under g_rmu)
 id own_alias_peek(const alias_key *k);                                  // k's shared texture (not marked looked up)
 int own_alias_has_any(const alias_key *k, const uint8_t *twins);        // whether k or any of its sRGB/linear twin formats (up to 4, zero-terminated) has a shared texture
 int own_alias_has_any_locked(const alias_key *k, const uint8_t *twins); // same; caller holds g_smu
@@ -130,6 +133,10 @@ typedef struct { uint32_t n, serials, pinned; uint64_t bytes; } own_dead_stats; 
 // covered entry of its pool with independent backing wrote after that last use, goes, max of them at most: from every serial entry that names it or a view of it (each a note), then from the sharing table
 // (retired). use_of is asked of every non-buffer entry. *serials (malloc'ed, the caller frees it; NULL when none) lists the serials whose entries went, *nserials of them. Caller holds g_smu
 own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, uint32_t alias_idle, own_use_fn use_of, uint32_t max, uint64_t **serials, uint32_t *nserials);
+int own_alias_buf_any(void);   // lock-free hint: whether g_alias currently holds any NVN_TEXTURE_TARGET_BUFFER entries
+// Unheld buffer-texture views (not held by live/ghost serials, pins, or g_treg) idle for at least idle_frames frames or idle_subs submissions leave g_alias (up to max per call),
+// bounding g_alias, g_alias_cells, and MTLResidencySet across long sessions without serial-epoch churn. Caller holds g_smu. → how many went
+uint32_t own_alias_trim_buf_locked(uint32_t idle_frames, uint32_t idle_subs, uint32_t max);
 // Caller holds g_smu
 // A pool's Finalize: its sharing-table entries go (retired, own_hook_drop; a new epoch), so do the entries of its live texture objects, whatever they hold, and every serial entry,
 // live or ghost, that names one of those textures, one of `also` (may be NULL) or a part of one (own_hook_parts), or a view of one (each a note). → how many sharing-table entries

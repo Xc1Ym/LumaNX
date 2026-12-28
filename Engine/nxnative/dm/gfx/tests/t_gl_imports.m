@@ -447,6 +447,45 @@ static void test_packed_uploads(void) {
     puts("GL packed uploads (RGB10_A2, R11F_G11F_B10F): OK");
 }
 
+static void test_unpack_skip(void) {
+    // 4x4 RGBA8 source atlas where pixel (x, y) is (x, y, 0x55, 0xff); upload the 2x2 sub-rect at (2, 1).
+    uint8_t atlas[4 * 4 * 4];
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+        uint8_t *p = &atlas[(y * 4 + x) * 4];
+        p[0] = (uint8_t)x; p[1] = (uint8_t)y; p[2] = 0x55; p[3] = 0xff;
+    }
+    GLint row_len = -1, skip_rows = -1, skip_pixels = -1;
+    h_glPixelStorei(GL_UNPACK_ROW_LENGTH, 4);
+    h_glPixelStorei(GL_UNPACK_SKIP_ROWS, 1);
+    h_glPixelStorei(GL_UNPACK_SKIP_PIXELS, 2);
+    h_glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_len);
+    h_glGetIntegerv(GL_UNPACK_SKIP_ROWS, &skip_rows);
+    h_glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
+    assert(row_len == 4 && skip_rows == 1 && skip_pixels == 2 && h_glGetError() == GL_NO_ERROR);
+    // Negative unpack parameters raise GL_INVALID_VALUE without changing state.
+    h_glPixelStorei(GL_UNPACK_SKIP_PIXELS, -1);
+    assert(h_glGetError() == GL_INVALID_VALUE);
+    h_glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &skip_pixels);
+    assert(skip_pixels == 2);
+
+    GLuint name;
+    h_glGenTextures(1, &name); h_glBindTexture(GL_TEXTURE_2D, name);
+    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, atlas);
+    assert(h_glGetError() == GL_NO_ERROR);
+    tex_t *t = tex_of(name);
+    assert(t && tex_make(t, 0));
+    uint8_t got[2 * 2 * 4] = {0};
+    [t->tex getBytes:got bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 2, 2) mipmapLevel:0];
+    const uint8_t want[16] = {2, 1, 0x55, 0xff,  3, 1, 0x55, 0xff,  2, 2, 0x55, 0xff,  3, 2, 0x55, 0xff};
+    assert(!memcmp(got, want, sizeof want));
+    h_glDeleteTextures(1, &name);
+    h_glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    h_glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    h_glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    assert(h_glGetError() == GL_NO_ERROR);
+    puts("GL unpack skip rows/pixels and glGetIntegerv queries: OK");
+}
+
 // What DOOM 3's renderer (id Tech 4's BFG Edition) needs of the layer: its ARB names and extension check, named uniform blocks bound by range, two-sided stencil, frame copies into
 // a texture, streamed compressed images, byte-swapped 16-bit images, programs with a vertex shader alone, sync queries and wireframe
 static void test_doom3(void) {
@@ -2053,6 +2092,52 @@ static void test_rg_texture_uploads(void) {
     puts("GL texture uploads: RED/RG expansion, typed components, row length and byte swapping: OK");
 }
 
+// Ask whether the query is ready as a game's wait loop does, with a limit in place of its endless loop: 1 when it became ready
+static int query_poll(GLuint q, unsigned *polls) {
+    const uint64_t end = now_ns() + 5000000000ull;
+    for (*polls = 1;; ++*polls) {
+        GLuint ready = 0;
+        h_glGetQueryObjectuiv(q, GL_QUERY_RESULT_AVAILABLE, &ready);
+        if (ready) return 1;
+        if (now_ns() > end) return 0;
+        usleep(100);
+    }
+}
+// A loop on GL_QUERY_RESULT_AVAILABLE ends without a glFlush (ARB_occlusion_query, issue "Will polling a query without a Flush possibly cause an infinite loop?"), at the price of one
+// commit however many queries and polls there are, and of none for work already submitted. Draws the caller's triangle: one pixel per viewport
+static void test_query_polling(void) {
+    GLuint q[3], result = 0; unsigned polls;
+    h_glGenQueries(3, q);
+    h_glDisable(GL_TEXTURE_2D);
+    h_glClearColor(0, 0, 0, 1); h_glClear(GL_COLOR_BUFFER_BIT);
+    h_glBeginQuery(GL_SAMPLES_PASSED, q[0]);
+    h_glViewport(0, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+    h_glEndQuery(GL_SAMPLES_PASSED);
+    h_glBeginQuery(GL_ANY_SAMPLES_PASSED, q[1]); h_glDrawArrays(GL_TRIANGLES, 0, 3); h_glEndQuery(GL_ANY_SAMPLES_PASSED);
+    h_glBeginQuery(GL_SAMPLES_PASSED, q[2]); h_glEndQuery(GL_SAMPLES_PASSED);
+    uint64_t serial = g_serial;
+    h_glGetQueryObjectuiv(q[2], GL_QUERY_RESULT_AVAILABLE, &result); assert(result == 1 && g_serial == serial);   // it covered no draw: ready at once
+    int ready = query_poll(q[0], &polls);
+    printf("GL query polled in the frame that draws it: %s after %u polls, %llu commits\n", ready ? "ready" : "NOT READY (gave up after 5 s)", polls, (unsigned long long)(g_serial - serial));
+    assert(ready && query_poll(q[1], &polls) && g_serial == serial + 1);
+    h_glGetQueryObjectuiv(q[0], GL_QUERY_RESULT, &result); assert(result == 1);
+    h_glGetQueryObjectuiv(q[1], GL_QUERY_RESULT, &result); assert(result == 1);
+    h_glGetQueryObjectuiv(q[2], GL_QUERY_RESULT, &result); assert(result == 0 && g_serial == serial + 1);
+
+    // The frame goes on after that commit: the next draw keeps what the framebuffer held
+    h_glBeginQuery(GL_SAMPLES_PASSED, q[0]);
+    h_glViewport(1, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+    h_glEndQuery(GL_SAMPLES_PASSED);
+    h_glFlush();
+    serial = g_serial;
+    assert(query_poll(q[0], &polls) && g_serial == serial);   // submitted already, as a query of an earlier frame is: no commit
+    uint8_t px[8];
+    h_glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+    assert(px[0] == 255 && px[1] == 0 && px[4] == 255 && px[5] == 0);
+    h_glEnable(GL_TEXTURE_2D);
+    h_glDeleteQueries(3, q); assert(h_glGetError() == GL_NO_ERROR);
+}
+
 static void test_fixed_function(int gpu) {
     const EGLint core[] = {0x3098, 3, 0x30fb, 2, 0x3038};
     const EGLint compat[] = {0x3098, 3, 0x30fb, 2, 0x30fd, 2, 0x3038};
@@ -2135,6 +2220,7 @@ static void test_fixed_function(int gpu) {
         h_glGetQueryObjectuiv(q, GL_QUERY_RESULT, &result); assert(result == 40);
         h_glGetQueryObjectuiv(q, GL_QUERY_RESULT_AVAILABLE, &result); assert(result == 1);
         h_glDeleteQueries(1, &q);
+        test_query_polling();
 
         h_glClearColor(0, 0, 1, 1); h_glClear(GL_COLOR_BUFFER_BIT);
         h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0);
@@ -2310,8 +2396,15 @@ static int test_capture_shaders(void) {
                          "void main() { gl_Position = vec4(position.x, position.y * vpFlip, 0.0, 1.0); }";
     const GLchar *frag = "#version 120\nuniform vec4 color;\nvoid main() { gl_FragColor = color; }";
     const GLchar *invalid = "#version 120\nuniform float guess;\nvoid main() { invalid; }";
+    const GLchar *empty = "";
     GLuint vs = h_glCreateShader(GL_VERTEX_SHADER), fs = h_glCreateShader(GL_FRAGMENT_SHADER), pr = h_glCreateProgram();
     GLint status;
+    // Empty GLSL source cannot translate and must not write a 0-byte capture file.
+    h_glShaderSource(fs, 1, &empty, NULL); h_glCompileShader(fs);
+    h_glGetShaderiv(fs, GL_COMPILE_STATUS, &status); assert(!status);
+    char empty_path[PATH_MAX];
+    snprintf(empty_path, sizeof empty_path, "%s/e3b0c44298fc1c14.frag", g_capture_dir);
+    assert(access(empty_path, F_OK) != 0);
     h_glShaderSource(vs, 1, &invalid, NULL); h_glCompileShader(vs); h_glAttachShader(pr, vs); h_glLinkProgram(pr);
     h_glGetShaderiv(vs, GL_COMPILE_STATUS, &status); assert(!status);
     h_glGetProgramiv(pr, GL_LINK_STATUS, &status); assert(!status);
@@ -3739,6 +3832,7 @@ int main(int argc, char **argv) {
     test_dsa();
     test_doom3();
     test_packed_uploads();
+    test_unpack_skip();
     if (!cpu && test_framebuffer_srgb()) return 1;
     if (!cpu) test_lod_bias();
     test_sampler_objects(!cpu);

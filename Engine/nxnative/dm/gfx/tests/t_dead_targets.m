@@ -179,6 +179,37 @@ int main(void) { @autoreleasepool {
         atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
         CHECK(!pool_mark_off(), "pool_mark_off stays disabled at >=75% working set");
 
+        // At 74% (bp == 0), tu_tick_step keeps TU_IDLE (3 s); at 76% (bp == 1), it uses the 0.5 s warn cutoff
+        // without waiting for 85% mem_trim, while sparing targets still below 0.5 s (critical-only 0.2 s).
+        {
+            g_pm_skipped_since_tu = 0; g_pm_probe_tu = 0;
+            g_budget_trim_last = 0; g_budget_trim_lv = 0;
+            at(390);
+            tex_t t1a = target(&pool, 97026, (6 << 20) + (512 << 10), NVN_FORMAT_RGBA8, 64), t1b = target(&pool, 97027, (6 << 20) + (512 << 10), NVN_FORMAT_R32F, 64);
+            id<MTLTexture> mt1a = tex_mtl(&t1a); drawn(mt1a);
+            at(391);
+            id<MTLTexture> mt1b = tex_mtl(&t1b); drawn(mt1b);
+            at(393);
+            tex_t t2a = target(&pool, 97028, (6 << 20) + (640 << 10), NVN_FORMAT_RGBA8, 64), t2b = target(&pool, 97029, (6 << 20) + (640 << 10), NVN_FORMAT_R32F, 64);
+            id<MTLTexture> mt2a = tex_mtl(&t2a); drawn(mt2a);
+            at(394);
+            id<MTLTexture> mt2b = tex_mtl(&t2b); drawn(mt2b);
+            atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
+            CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "bp==1 tick setup submission completes");
+            mtl_sub_begin();
+            at(396);   // t1a idle 0.6 s (>= 0.5 s warn, < 3 s), t2a idle 0.3 s (< 0.5 s warn)
+            g_tu_last = 385;
+            atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 74ull);
+            tu_tick_step();
+            CHECK(shared(mt1a) && shared(mt2a), "74% (bp==0) tu_tick_step keeps 0.6 s idle target under 3 s TU_IDLE");
+            g_tu_last = 385;
+            atomic_store(&g_res_alloc_bytes, (real_ws / 100ull) * 76ull);
+            tu_tick_step();
+            CHECK(!shared(mt1a) && shared(mt1b) && shared(mt2a) && g_budget_trim_lv == 0,
+                  "76% (bp==1) tu_tick_step evicts 0.6 s drawn-over target while sparing 0.3 s target and without triggering 85% mem_trim");
+            mtl_tex_release(&t1a); mtl_tex_release(&t1b); mtl_tex_release(&t2a); mtl_tex_release(&t2b);
+        }
+
         g_pm_skipped_since_tu = 0; g_pm_probe_tu = 0;
         g_budget_trim_last = 0; g_budget_trim_lv = 0;
         at(400);
@@ -435,6 +466,34 @@ int main(void) { @autoreleasepool {
         CHECK(g_tu_n - n0 == N, "every target drawn over goes, TU_MAX a pass");
         CHECK(ms < 20, "a pass stays short");
         for (int k = 0; k < 2 * N; k++) mtl_tex_release(&ts[k]);
+    }
+    {   // Periodic tu_pass prunes idle unheld NVN_TEXTURE_TARGET_BUFFER views from g_alias while sparing g_treg-held ones and leaving g_tu_n unchanged
+        void *bmem = NULL; posix_memalign(&bmem, 16384, 1 << 20); memset(bmem, 0, 1 << 20);
+        pool_t bpool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = bmem, .size = 1 << 20};
+        mtl_pool_add(bmem, bpool.size); nvn_dirty_add_range(bmem, bpool.size);
+        tex_t b_idle = {.magic = MAGIC('T','E','X',0), .serial = 99501, .pool = &bpool, .mem = bmem, .off = 0};
+        b_idle.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&b_idle.d, &b_idle.L); mtl_tex_init(&b_idle);
+        tex_t b_held = {.magic = MAGIC('T','E','X',0), .serial = 99502, .pool = &bpool, .mem = (uint8_t *)bmem + 4096, .off = 4096};
+        b_held.d = b_idle.d;
+        nvn_tex_layout(&b_held.d, &b_held.L); mtl_tex_init(&b_held);
+        id<MTLTexture> t_bi = tex_mtl(&b_idle), t_bh = tex_mtl(&b_held);
+        CHECK(t_bi && t_bh && shared(t_bi) && shared(t_bh), "buffer textures published to sharing table");
+        mtl_reg_tex(20, &b_held, NULL);
+        mtl_tex_release(&b_idle); mtl_tex_release(&b_held);
+        os_unfair_lock_lock(&g_rmu); void *v20 = NULL; tex_fast_rid(20, &v20); os_unfair_lock_unlock(&g_rmu);
+        CHECK(v20 != NULL, "retired registered buffer texture has a cached treg view");
+        uint64_t tu_n_before = g_tu_n;
+        atomic_fetch_add(&g_cur_frame, ALIAS_BUF_IDLE);
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "buffer-trim setup submission completes");
+        mtl_sub_begin();
+        at(600); g_tu_last = 590; tu_pass();
+        CHECK(!shared(t_bi) && shared(t_bh), "tu_pass prunes idle unheld buffer texture while sparing treg-held retired buffer texture");
+        CHECK(g_tu_n == tu_n_before, "buffer-texture pruning does not distort overwritten render-target counter g_tu_n");
+        mtl_reg_tex(20, NULL, NULL);
+        mtl_alias_drop_pool(&bpool); nvn_dirty_remove_range(bmem); mtl_pool_del(bmem); free(bmem);
+        os_unfair_lock_lock(&g_smu); char why3[256] = ""; int ok3 = own_check_locked(why3, sizeof why3); os_unfair_lock_unlock(&g_smu);
+        CHECK(ok3, why3);
     }
     mtl_tex_release(&a); mtl_tex_release(&b); mtl_tex_release(&c); mtl_tex_release(&d); mtl_tex_release(&e); mtl_tex_release(&f); mtl_tex_release(&g); mtl_tex_release(&h); mtl_tex_release(&i);
     mtl_sub_commit(); mtl_drain(); CHECK(!mtl_last_commit_error(), "no GPU error");
