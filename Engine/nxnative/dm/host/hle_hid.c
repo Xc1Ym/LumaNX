@@ -50,7 +50,7 @@ _Static_assert(sizeof(NpadState) == 0x28, "NpadState");
 static _Atomic uint64_t g_btn, g_axes, g_latch, g_sc_btn[DM_PLAYERS], g_sc_axes[DM_PLAYERS], g_sc_latch[DM_PLAYERS], g_pad_btn[DM_PLAYERS], g_pad_axes[DM_PLAYERS], g_pad_latch[DM_PLAYERS];
 static _Atomic uint64_t g_peek_latch;   // presses since the last dm_input_peek (the applet's reader)
 static _Atomic uint64_t g_joy_btn[DM_PLAYERS][2], g_joy_latch[DM_PLAYERS][2], g_joy_axes[DM_PLAYERS][2];   // each Joy-Con of a pad (dm_joy_set), beside the pad's merged state
-static _Atomic int g_hold;              // an applet holds the input (dm_input_hold)
+static _Atomic int g_hold;              // applets that hold the input (dm_input_hold)
 static _Atomic int g_stick_motion_on;
 static _Atomic int64_t g_sampling = 1 << 16;   // starts high so the history entries below the newest keep positive sampling numbers
 static uint64_t pack(int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
@@ -69,21 +69,44 @@ static void shake_note(void) {
     if (on) { if (t >= atomic_load(&g_shake_end)) atomic_store(&g_shake_t0, t); atomic_store(&g_shake_end, UINT64_MAX); }
     else { uint64_t t0 = atomic_load(&g_shake_t0); atomic_store(&g_shake_end, t0 + ((t - t0) / SHAKE_CYCLE_NS + 1) * SHAKE_CYCLE_NS); }
 }
+// A source's buttons (g_btn, g_sc_btn, g_pad_btn, g_joy_btn) are one word: those that count, and BTN_WAIT bits above them those that were down when an applet gave the input back
+// (dm_input_hold). The press that closes a web page is still down when the game reads again, and a source reports its whole state at every change, so such a button counts again only
+// once its source has reported it let go
+#define BTN_BITS 0x0f00ffffull   // the NpadButtons a source can press: 0..15 and the rail buttons
+enum { BTN_WAIT = 32 };
+_Static_assert(((BTN_BITS << BTN_WAIT) >> BTN_WAIT) == BTN_BITS &&
+               ((BTN_BITS << BTN_WAIT) & (BTN_BITS | DM_BTN_GL | DM_BTN_GR | DM_BTN_SHAKE)) == 0, "BTN_WAIT layout");
+static uint64_t src_set(_Atomic uint64_t *btn, _Atomic uint64_t *latch, uint64_t buttons) {   // a source's new state; returns what it pressed, which is in its latch now
+    uint64_t old = atomic_load(btn), wait;
+    do wait = old >> BTN_WAIT & BTN_BITS & buttons; while (!atomic_compare_exchange_weak(btn, &old, (buttons & ~wait) | wait << BTN_WAIT));
+    uint64_t pressed = buttons & ~wait & ~old;
+    atomic_fetch_or(latch, pressed);
+    return pressed;
+}
+static void src_wait(_Atomic uint64_t *btn, _Atomic uint64_t *latch) {
+    uint64_t old = atomic_load(btn);
+    while (!atomic_compare_exchange_weak(btn, &old, (old & ~BTN_BITS) | (old & BTN_BITS) << BTN_WAIT)) {}
+    atomic_store(latch, 0);
+}
 void dm_input_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
-    uint64_t old = atomic_exchange(&g_btn, buttons); atomic_fetch_or(&g_latch, buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_axes, pack(lx, ly, rx, ry));
+    atomic_fetch_or(&g_peek_latch, src_set(&g_btn, &g_latch, buttons)); atomic_store(&g_axes, pack(lx, ly, rx, ry));
     shake_note();
 }
 void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     if (p < 0 || p >= DM_PLAYERS) return;
-    uint64_t old = atomic_exchange(&g_pad_btn[p], buttons); atomic_fetch_or(&g_pad_latch[p], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_pad_axes[p], pack(lx, ly, rx, ry));
+    atomic_fetch_or(&g_peek_latch, src_set(&g_pad_btn[p], &g_pad_latch[p], buttons)); atomic_store(&g_pad_axes[p], pack(lx, ly, rx, ry));
     if (!p) shake_note();
 }
 static int32_t pick(int32_t a, int32_t b);
 static int32_t ax(uint64_t v, int i);
 void dm_input_hold(int on) {
-    if (atomic_exchange(&g_hold, on) == on) return;
-    atomic_store(&g_latch, 0);   // a press made for the applet is not the game's
-    for (int p = 0; p < DM_PLAYERS; p++) { atomic_store(&g_sc_latch[p], 0); atomic_store(&g_pad_latch[p], 0); for (int s = 0; s < 2; s++) atomic_store(&g_joy_latch[p][s], 0); }
+    if (on) { atomic_fetch_add(&g_hold, 1); return; }
+    if (atomic_load(&g_hold) <= 0) return;
+    // A press made for the applet is not the game's: neither one it has not read nor one still held. Before the hold goes, so that no read comes between
+    src_wait(&g_btn, &g_latch);
+    for (int p = 0; p < DM_PLAYERS; p++) { src_wait(&g_sc_btn[p], &g_sc_latch[p]); src_wait(&g_pad_btn[p], &g_pad_latch[p]); for (int s = 0; s < 2; s++) src_wait(&g_joy_btn[p][s], &g_joy_latch[p][s]); }
+    int h = atomic_load(&g_hold);
+    while (h > 0 && !atomic_compare_exchange_weak(&g_hold, &h, h - 1)) {}
 }
 void dm_input_peek(uint64_t *buttons, int32_t axes[4]) {
     uint64_t b = atomic_load(&g_btn) | atomic_exchange(&g_peek_latch, 0), k = atomic_load(&g_axes);
@@ -98,7 +121,7 @@ void dm_input_peek(uint64_t *buttons, int32_t axes[4]) {
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { dm_pad_set_player(0, buttons, lx, ly, rx, ry); }
 static void script_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     if (p < 0 || p >= DM_PLAYERS) return;
-    uint64_t old = atomic_exchange(&g_sc_btn[p], buttons); atomic_fetch_or(&g_sc_latch[p], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_sc_axes[p], pack(lx, ly, rx, ry));
+    atomic_fetch_or(&g_peek_latch, src_set(&g_sc_btn[p], &g_sc_latch[p], buttons)); atomic_store(&g_sc_axes[p], pack(lx, ly, rx, ry));
     if (!p) shake_note();
 }
 static void script_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { script_set_player(0, buttons, lx, ly, rx, ry); }
@@ -572,20 +595,39 @@ static void bench_clear(uint32_t clear_mask) {   // unbench pads after moving th
     }
     pthread_mutex_unlock(&g_style_lock);
 }
+// The player whose npads deliver each pad (a nibble per pad: that player's index + 1, 0 for none; a pad merged into player 1 is player 1's): its merged state, its left and its right
+// Joy-Con. A pad's latches hold every press until a read takes it, so those of a pad no npad delivers (player 3 in a game for two, a pad the controller applet left out, a slot whose
+// controller left) are presses nobody was asked for: they go when the pad gets a reader, or another one. A player who keeps theirs loses nothing. With g_style_lock held
+static uint32_t g_readers[3] = {1, 1, 1};
+static void readers_set(const uint32_t now[3]) {
+    for (int p = 0; p < DM_PLAYERS; p++) {
+        if ((now[0] ^ g_readers[0]) >> (4 * p) & 15u) atomic_store(&g_pad_latch[p], 0);
+        for (int s = 0; s < 2; s++) if ((now[1 + s] ^ g_readers[1 + s]) >> (4 * p) & 15u) atomic_store(&g_joy_latch[p][s], 0);
+    }
+    memcpy(g_readers, now, sizeof g_readers);
+}
 static int style_slot(uint32_t id) { return id < DM_PLAYERS ? (int)id : id == NPAD_HANDHELD ? DM_PLAYERS : -1; }
 static void styles_sync(void) {
     pthread_mutex_lock(&g_style_lock);
     seats_settle(atomic_load(&g_players), atomic_load(&g_benched), 0);
-    uint32_t changed = 0, single_joy_rumble[2] = {0};
+    uint32_t changed = 0, single_joy_rumble[2] = {0}, readers[3] = {0};
     for (int i = 0; i < STYLE_SLOTS; i++) {
         uint32_t id = i < DM_PLAYERS ? (uint32_t)i : NPAD_HANDHELD;
         npad_ref ref = npad_resolve(id);
         uint32_t st = kind_style(ref, id);
+        uint32_t src = ref.kind != KIND_NONE ? pad_sources(ref.pad) : 0;
+        for (int p = 0; p < DM_PLAYERS; p++) if (src >> p & 1) {
+            uint32_t who = (uint32_t)(ref.pad + 1) << (4 * p);
+            readers[0] |= who;
+            if (p != ref.pad || ref.kind != KIND_RIGHT) readers[1] |= who;
+            if (p != ref.pad || ref.kind != KIND_LEFT) readers[2] |= who;
+        }
         if (ref.kind == KIND_PAD && single_joy_style(st)) single_joy_rumble[st == STYLE_JOYRIGHT] |= pad_sources(ref.pad);
         if (st == g_style_told[i]) continue;
         g_style_told[i] = st;
         changed |= 1u << i;
     }
+    readers_set(readers);   // before the events: the game may read on one
     uint32_t reset = (single_joy_rumble[0] ^ g_single_joy_rumble[0]) | (single_joy_rumble[1] ^ g_single_joy_rumble[1]);
     memcpy(g_single_joy_rumble, single_joy_rumble, sizeof g_single_joy_rumble);
     for (int p = 0; p < DM_PLAYERS; p++) if (reset >> p & 1) dm_haptics_clear(p);
@@ -695,7 +737,7 @@ void dm_joy_attach(int p, uint32_t sides) {
 }
 void dm_joy_set(int p, int side, uint64_t buttons, int32_t sx, int32_t sy) {
     if (p < 0 || p >= DM_PLAYERS || (side != 0 && side != 1)) return;
-    uint64_t old = atomic_exchange(&g_joy_btn[p][side], buttons); atomic_fetch_or(&g_joy_latch[p][side], buttons & ~old);
+    src_set(&g_joy_btn[p][side], &g_joy_latch[p][side], buttons);
     atomic_store(&g_joy_axes[p][side], pack(sx, sy, 0, 0));
     uint64_t l = atomic_load(&g_joy_btn[p][0]), r = atomic_load(&g_joy_btn[p][1]);
     if (joy_active(p) && joy_split(p) &&
@@ -902,13 +944,13 @@ static void pad_latches_drop(int pl) {   // what fill reads for a whole controll
 }
 // A Joy-Con style npad (JoyDual: both Joy-Cons of pad r.pad; JoyLeft / JoyRight: one): each Joy-Con's own buttons, rail buttons included, and its own stick, in the stick field of its side
 static void fill_joy(NpadState *s, npad_ref r) {
-    uint64_t b = 0; int32_t a[4] = {0}; int left = r.kind != KIND_RIGHT, right = r.kind != KIND_LEFT;
+    uint64_t b = 0; int32_t a[4] = {0}; int left = r.kind != KIND_RIGHT, right = r.kind != KIND_LEFT, held = atomic_load(&g_hold);
     for (int side = 0; side < 2; side++) if (side == 0 ? left : right) {
         b |= atomic_load(&g_joy_btn[r.pad][side]) | atomic_exchange(&g_joy_latch[r.pad][side], 0);
         uint64_t v = atomic_load(&g_joy_axes[r.pad][side]); a[2 * side] = ax(v, 0); a[2 * side + 1] = ax(v, 1);
     }
     pad_latches_drop(r.pad);
-    if (atomic_load(&g_hold)) { b = 0; memset(a, 0, sizeof a); }   // an applet is in front: as in fill
+    if (held) { b = 0; memset(a, 0, sizeof a); }   // an applet is in front: as in fill
     stick_circle(a);
     s->lx = a[0]; s->ly = a[1]; s->rx = a[2]; s->ry = a[3];
     s->buttons = (b & 0x0f00ffffull) | stick_dirs(a);
@@ -971,6 +1013,7 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
     // Player 1: keyboard / touch, its controller, the players merged into it and its scripted path; another player: its own controller and scripted paths
     uint32_t src = pad_sources(pl);
     uint64_t b = 0; int32_t a[4] = {0};
+    int held = atomic_load(&g_hold);   // before the buttons: those of an applet that ends during this read are not the game's
     keys_sync();   // DM_KEYS frame steps due in this frame, before the read
     if (!pl) {
         b = atomic_load(&g_btn) | atomic_exchange(&g_latch, 0);
@@ -986,7 +1029,7 @@ static void fill(NpadState *s, uint32_t id, uint32_t style) {
         rec_read(pl, (b & (0xffffull | DM_BTN_RSL | DM_BTN_RSR)) | (!pl ? ((atomic_load(&g_btn) | atomic_load(&g_pad_btn[0])) & DM_BTN_SHAKE) : 0), a);
     b |= atomic_load(&g_sc_btn[pl]) | atomic_exchange(&g_sc_latch[pl], 0);
     uint64_t c = atomic_load(&g_sc_axes[pl]); for (int i = 0; i < 4; i++) a[i] = pick(a[i], ax(c, i));
-    if (atomic_load(&g_hold)) { b = 0; memset(a, 0, sizeof a); }   // an applet is in front: the game reads nothing (the latches were taken all the same)
+    if (held) { b = 0; memset(a, 0, sizeof a); }   // an applet is in front: the game reads nothing (the latches were taken all the same)
     if (!pl && dm_stick_motion_enabled()) a[2] = a[3] = 0;
     uint32_t halves = ATTR_LEFT_CONN | ATTR_RIGHT_CONN;
     if (single_joy_style(shown)) {
@@ -1568,7 +1611,6 @@ static live_motion *motion_pick(int p, motion_state *out) {
     if (best && out && !motion_copy(best, out)) best = NULL;   // gone stale since: none
     return best;
 }
-static int motion_live(int p, motion_state *out) { return motion_pick(p, out) != NULL; }
 // One Joy-Con's sensor: its own stream while fresh; NULL (the host's flat sensor) once it has reported its own motion and is still attached but its stream went quiet (a
 // Joy-Con 2 skipping reports, for any length of time), as the pad's merged stream holds the controller in another frame (a sideways Joy-Con's, a quarter turn away); else
 // the pad's merged one (a controller that reports no per-Joy-Con motion, or a Joy-Con not attached)
@@ -2509,10 +2551,12 @@ HLE_FORCE("_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-axi
     if (imu_log_setup_due(&stop_count)) LOG("six stop h=%#x", h ? *h : 0u);
 }
 HLE_FORCE("_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE", "six-axis sensor current state", void, h_hid_SixState, SixAxisState *s, const uint32_t *h) { six_states(s, 1, *h); }
-HLE_FORCE("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", "six-axis sensor at rest: yes unless player 1's is shaking or a live controller is turning", unsigned, h_hid_SixRest, const uint32_t *h) {
-    int pl = player_of(*h >> 8 & 0xff); motion_state ms;
-    if (motion_live(pl, &ms)) return fabsf(ms.gyro[0]) + fabsf(ms.gyro[1]) + fabsf(ms.gyro[2]) < 0.01f && !(pl == 0 && shaking(guest_ns()));
-    return pl != 0 || !shaking(guest_ns());
+HLE_FORCE("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", "six-axis sensor at rest: yes unless this sensor is turning or shaking", unsigned, h_hid_SixRest, const uint32_t *h) {
+    if (!h || !six_connected(*h)) return 1;
+    npad_ref ref = npad_resolve(*h >> 8 & 0xff); motion_state ms;
+    live_motion *m = six_stream(*h, ref, ref.pad);
+    int still = !m || !motion_copy(m, &ms) || fabsf(ms.gyro[0]) + fabsf(ms.gyro[1]) + fabsf(ms.gyro[2]) < 0.01f;
+    return still && !(ref.pad == 0 && ref.kind < KIND_DUAL && shaking(guest_ns()));
 }
 // SDK 4's ConsoleSixAxisSensor is the console's built-in sensor, separate from the Npad sensors.
 // The SDK's standard getter writes the 32-bit handle 0x13. The host provides no console sensor to

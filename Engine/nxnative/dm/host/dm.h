@@ -216,12 +216,12 @@ int dm_guest_file_active(void);   // 1 when the guest's memory reservation or gi
 int dm_guest_file_map_bss(const char *name, void *base, size_t len);   // map sparse guest files over a front-patch module's bss when DM_GUEST_FILE is active (hle_svc.c); 1 if file-backed, 0 if left anonymous
 void *module_sym(module_t *m, const char *name);
 int dm_sdk_modules(module_t **out, int max);   // modules holding Nintendo's SDK: sdk first, then subsdk0, subsdk1, ... (loader.c)
-int dm_sdk_major(void);   // SDK major version from the SDK modules' version string (loader.c); 0 = unknown
+int dm_sdk_major(void);   // SDK major version from the SDK modules' version string (loader.c); -1 = unknown
 int dm_sdk_ounce(void);   // 1 when an SDK module was built for the Switch 2 (its spec string "spec: Ounce", loader.c)
 int dm_sdk_nvn1_minor(void);   // the minor version from older NVN's own nvnDeviceGetInteger switch, or -1 if its layout is unrecognized
 int dm_sdk_nvn2_item(unsigned item, int *out);   // a constant NVN2's own nvnDeviceGetInteger answers for item, read from the SDK modules (loader.c); 0 when it has none
 size_t dm_sdk_swkbd_workbuf_offset(void);   // ShowKeyboardArg.workBuf offset decoded from the SDK's SetInitialText(Utf8), or 0 if unrecognized (loader.c)
-#define DM_SDK_OLD(major) ((major) > 0 && (major) <= 10)   // SDK 10 and older: NVN API 53, the shared-font address points at the TTF itself
+#define DM_SDK_OLD(major) ((major) >= 0 && (major) <= 10)   // SDK 10 and older (including 0.x): NVN API 53, the shared-font address points at the TTF itself
 int dm_game_imports(const char *prefix);   // main or an NRO imports a symbol whose name starts with prefix (loader.c)
 void *guest_sym(const char *name);
 void *guest_lookup_symbol(const char *name);   // nn::ro global lookup, including forced replacements
@@ -258,13 +258,14 @@ void dm_movie_active(int active);   // iOS movie decoder recovery waits for acti
 enum { DM_CLOCK_APPLET = 5, DM_CLOCK_MAC_FOCUS = 6 };   // AlwaysSuspend library applet; Mac focus pause
 void guest_clock_freeze_for(int reason, int on);   // Freeze by reason (hle_os.c)
 void guest_clock_read_wait(void);     // A guest read of the system counter: counts it in dm_clock_reads and waits during suspension or preparation
+void guest_clock_wait(void);          // The wait alone, for a 32-bit game's counter read, which is not counted (hle_arm32.c)
 void dm_clock_poll(uint64_t site, const uint64_t *regs);   // Tight clock-polling spin loop back-off (hle_thread.c)
 void guest_applet_wait(void);         // Before returning from a guest SVC or spin-wait gate (AlwaysSuspend applet or Mac focus pause)
 extern __thread uint64_t dm_clock_reads;   // the calling thread's guest reads of the system counter (hle_os.c; thr_yield tells clock waits by them)
 extern __thread uint64_t dm_clock_ticks[4];   // last four guest_ticks() values returned on this thread (hle_os.c; thr_yield masks live tick registers)
 void dm_guest_frame_tick(void);        // Called on every present (NVN, Vulkan, OpenGL): runs dm_cheats_present and, when DM_DETCLOCK is on, advances the guest clock
 uint64_t dm_nvn_frame_count(void);
-uint64_t dm_nvn_sub_cpu_ns(void);     // Cumulative CPU nanoseconds of submit (excluding present)
+uint64_t dm_nvn_sub_cpu_ns(void);     // Cumulative CPU nanoseconds for submit and queue replay, including present replay
 void dm_backtrace(uint64_t fp);
 void crash_watch_progress(uint32_t tick, const char *stage);
 void crash_watch_frame(void);
@@ -306,6 +307,8 @@ void dm_res_report_register(void (*fn)(uint32_t tick, const char *why));   // Re
 void (*dm_res_report_cb(void))(uint32_t tick, const char *why);   // Get the registered resource count callback (null if not registered)
 void dm_guest_write_prepare(void *addr, size_t len);
 int dm_guest_as_contains(uintptr_t a);   // hle_svc.c: the address lies in the reserved guest address block
+void dm_guest_regions(uint64_t *as, uint64_t *as_n, uint64_t *stack, uint64_t *stack_n);   // hle_svc.c: guest AS and stack region bounds
+uint64_t dm_guest_as_resolve_36(uint64_t a36, uint64_t size);   // hle_svc.c: restore bits 36+ of an SDK 0 truncated guest address from backed guest memory
 int dm_stack_region_matches(uint64_t start, uint64_t end);   // hle_svc.c: [start, end) is the guest stack region
 uint64_t dm_stack_alloc(size_t size, size_t align, size_t align_offset, size_t guard_size);   // hle_svc.c: deterministic placement in the guest stack region (0 when none fits)
 // hle_exl.c: exlaunch code plugins (a mod's exefs/subsdk<N>). The process handle GetInfo 65001 answers; the stand-in rtld below the modules and its QueryMemory regions;

@@ -23,39 +23,77 @@ def _locate_idtech_offline_blas(module):
         raise MatchError('multiple r_accelerationStructureEnableOfflineKiwi strings')
 
     ws = module.text
-    starts = sorted(module.functions)
+    fn_of, _ = locator_searches(module)
+    targets_cache = {}
 
-    def fn_of(addr):
-        i = bisect.bisect_right(starts, addr) - 1
-        if i >= 0 and starts[i] <= addr < module.functions[starts[i]]:
-            return starts[i]
-        return None
+    def fn_targets(fn_start):
+        got = targets_cache.get(fn_start)
+        if got is None:
+            got = Function(module, fn_start, []).branch_targets()
+            targets_cache[fn_start] = got
+        return got
+
+    def writes_or_breaks(word_idx, reg):
+        """True if ws[word_idx] cannot preserve `reg` on fall-through (clobbers `reg`, calls, jumps unconditionally, or is undecodable)."""
+        w = ws[word_idx]
+        if _is_branch_or_ret(w):
+            if (w & 0xff000010) != 0x54000000 and (w & 0x7e000000) not in (0x34000000, 0x36000000):
+                return True
+        insns = list(module.md.disasm(struct.pack('<I', w), word_idx * 4))
+        if len(insns) != 1:
+            return True
+        op = insns[0]
+        if op.mnemonic in (
+            'b', 'bl', 'br', 'blr', 'braa', 'brab', 'braaz', 'brabz',
+            'blraa', 'blrab', 'blraaz', 'blrabz', 'ret', 'retaa', 'retab',
+            'svc', 'hvc', 'smc', 'brk', 'hlt', 'udf',
+        ):
+            return True
+        try:
+            _, w_ids = op.regs_access()
+        except Exception:
+            return True
+        return any(_reg_num(op.reg_name(r)) == reg for r in w_ids)
 
     # Find idCVar::Init(x0=&cvar, x1="r_accelerationStructureEnableOfflineKiwi", ...) to recover the CVar's global address.
     cvar_addrs = set()
     str_page, str_off = pos & ~0xfff, pos & 0xfff
     for idx, w in enumerate(ws):
         page = adrp(w, idx * 4)
-        if page is None or page[1] != str_page:
+        if page is None or page[1] != str_page or page[0] == 31 or idx + 1 >= len(ws):
             continue
         r_str = page[0]
-        if idx + 1 >= len(ws):
-            continue
         w1 = ws[idx + 1]
         if (w1 & 0xffc003ff) != (0x91000000 | (r_str << 5) | 1) or ((w1 >> 10) & 0xfff) != str_off:
             continue
-        # Look nearby (within 8 instructions before/after) for adrp xR + add x0, xR, #imm computing &cvar.
-        lo = max(0, idx - 8)
-        hi = min(len(ws) - 1, idx + 8)
+        bounds = fn_of(idx * 4)
+        fn_lo, fn_hi = (bounds[0] // 4, bounds[1] // 4) if bounds is not None else (0, len(ws))
+        targets = fn_targets(bounds[0]) if bounds is not None else ()
+        if idx + 1 >= fn_hi or (idx + 1) * 4 in targets:
+            continue
+        # Look nearby (within 8 instructions before/after, same call setup) for adrp xR + add x0, xR, #imm computing &cvar.
+        lo = max(fn_lo, idx - 8)
+        hi = min(fn_hi - 1, idx + 8)
         for j in range(lo, hi):
             p0 = adrp(ws[j], j * 4)
-            if p0 is None:
+            if p0 is None or p0[0] == 31:
                 continue
             r0, pg0 = p0
-            for k in range(j + 1, min(len(ws), j + 5)):
+            for k in range(j + 1, min(fn_hi, j + 5)):
+                if k * 4 in targets:
+                    break
                 wk = ws[k]
                 if (wk & 0xffc003ff) == (0x91000000 | (r0 << 5) | 0):
-                    cvar_addrs.add(pg0 + ((wk >> 10) & 0xfff))
+                    span_lo, span_hi = min(j, idx), max(k, idx + 1)
+                    if not any(
+                        (m > span_lo and m * 4 in targets)
+                        or (m > k and writes_or_breaks(m, 0))
+                        or (m > idx + 1 and writes_or_breaks(m, 1))
+                        for m in range(span_lo, span_hi + 1)
+                    ):
+                        cvar_addrs.add(pg0 + ((wk >> 10) & 0xfff))
+                    break
+                if writes_or_breaks(k, r0):
                     break
 
     if len(cvar_addrs) != 1:
@@ -67,32 +105,45 @@ def _locate_idtech_offline_blas(module):
     by_fn = {}
     for idx, w in enumerate(ws):
         p = adrp(w, idx * 4)
-        if p is None or p[1] != cvar_page:
+        if p is None or p[1] != cvar_page or p[0] == 31:
             continue
         reg = p[0]
+        bounds = fn_of(idx * 4)
+        fn_end_i = bounds[1] // 4 if bounds is not None else len(ws)
+        targets = fn_targets(bounds[0]) if bounds is not None else ()
         ldr_idx = None
-        for k in range(idx + 1, min(len(ws), idx + 6)):
+        for k in range(idx + 1, min(fn_end_i, idx + 6)):
+            if k * 4 in targets:
+                break
             ld = ldr64(ws[k])
             if ld is not None and ld[0] == reg and ld[1] == reg and ld[2] == cvar_off:
                 ldr_idx = k
+                break
+            if writes_or_breaks(k, reg):
                 break
         if ldr_idx is None:
             continue
         # Match ldr wR, [xR, #8] (0xb9400800 | (reg << 5) | reg) followed by cbz/cbnz wR.
         want_ldr32 = 0xb9400800 | (reg << 5) | reg
         val_idx = None
-        for k in range(ldr_idx + 1, min(len(ws), ldr_idx + 5)):
+        for k in range(ldr_idx + 1, min(fn_end_i, ldr_idx + 5)):
+            if k * 4 in targets:
+                break
             if ws[k] == want_ldr32:
                 val_idx = k
                 break
-        if val_idx is None or val_idx + 1 >= len(ws):
+            if writes_or_breaks(k, reg):
+                break
+        if val_idx is None or val_idx + 1 >= fn_end_i:
             continue
         br = ws[val_idx + 1]
         if (br & 0xfe00001f) != (0x34000000 | reg):  # cbz / cbnz wR
             continue
-        fn = fn_of(val_idx * 4)
-        if fn is None:
+        if bounds is None:
+            if fn_of(val_idx * 4) is not None:
+                continue
             raise MatchError(f'r_accelerationStructureEnableOfflineKiwi read at {val_idx * 4:#x} outside any function')
+        fn = bounds[0]
         mov0 = 0x52800000 | reg  # mov wR, #0
         by_fn.setdefault(fn, []).append((
             val_idx * 4 - fn,
@@ -899,6 +950,318 @@ sword_shield_timing_binding = [
         'why': 'The battle .bseq reader calls tick twice per update, all three battle task lists pass a hardcoded step of 1, and 5 battle tasks ignore w1 and count calls directly; gating via TIMING_PAGE keeps 30 fps unchanged.',
     },
 ]
+
+
+def _swsh_path_counter(module, pointers, primary, secondary, subobject, retain_slot, release_slot):
+    """Follow both virtual calls on the constructed path, including Release's final dispatch."""
+    def body(address, size):
+        if not address or module.functions.get(address) != address + size:
+            raise MatchError('unexpected path reference method')
+        return list(module.text[address // 4:(address + size) // 4])
+
+    retain = pointers.get(secondary + retain_slot)
+    release = pointers.get(secondary + release_slot)
+    inc, dec = body(retain, 24), body(release, 48)
+    counter = _dec_add_x_imm(inc[0])
+    if not counter or counter[1] != 0:
+        raise MatchError('path retain does not address a field of this')
+    bias = counter[2]
+    saved = dec[0] & 31
+    if (bias < 8 or bias % 4 or subobject + bias >= 4096 or saved in (0, 31)
+            or dec[:3] != [nso_asm.MOVX(saved, 0), nso_asm.SUBI(0, 0, subobject), nso_asm.ADDI(saved, saved, bias)]):
+        raise MatchError('path retain and release disagree on the object or count')
+    for address, loop, operation in ((counter[0], inc[1:5], 0x11000400), (saved, dec[3:7], 0x71000400)):
+        value, status = loop[0] & 31, (loop[2] >> 16) & 31
+        registers = {address, value, status}
+        if (len(registers) != 3 or min(registers) == 0 or max(registers) >= 18
+                or loop != [0x885ffc00 | address << 5 | value, operation | value << 5 | value,
+                            0x8800fc00 | status << 16 | address << 5 | value, nso_asm.CBNZW(status, 12, 0)]):
+            raise MatchError('expected an exclusive path reference increment or decrement')
+    table, target = dec[8] & 31, ldr64(dec[9])
+    if (inc[-1] != 0xd65f03c0 or dec[-1] != 0xd65f03c0 or dec[7] != 0x54000081  # b.ne ret
+            or table in (0, 31) or dec[8] != nso_asm.LDRX(table, 0) or not target or target[1] != table
+            or target[0] in (0, 31) or dec[10] != nso_asm.BR(target[0])):
+        raise MatchError('missing path final release dispatch')
+    return subobject + bias, pointers.get(primary + target[2])
+
+
+def _swsh_path_tables(module, pointers, ctor, subobject):
+    """Pair the two vptrs written from one relocated table with the zeroed count."""
+    words, writes = _fn_written_regs(module, ctor, module.functions[ctor])
+
+    def definition(register, before):
+        return next((pos for pos in range(before - 1, -1, -1) if register in writes[pos]), None)
+
+    def vptr(register, before):
+        pos = definition(register, before)
+        add = _dec_add_x_imm(words[pos]) if pos is not None else None
+        if add:
+            source = definition(add[1], pos)
+            if source:
+                page, load = adrp(words[source - 1], ctor + 4 * (source - 1)), ldr64(words[source])
+                if page and load and load[:2] == (add[1], page[0]):
+                    return pointers.get(page[1] + load[2]), add[2]
+        return None, None
+
+    tables = []
+    for index, store in enumerate(words):
+        owner = (store >> 5) & 31
+        if store != nso_asm.STRX(store & 31, owner, subobject // 8):
+            continue
+        saved = definition(owner, index)
+        if saved is None or words[saved] != nso_asm.MOVX(owner, 0):
+            continue
+        base, secondary = vptr(store & 31, index)
+        if not base:
+            continue
+        for pos in range(saved + 1, index):
+            zero, pair = words[pos], words[pos + 1]
+            if (zero & 0xffc003ff != 0xb900001f | owner << 5
+                    or pair != nso_asm.STP(pair & 31, (pair >> 10) & 31, owner, 0)):
+                continue
+            other, primary = vptr(pair & 31, pos + 1)
+            if base == other and primary is not None:
+                tables.append((base + primary, base + secondary, ((zero >> 10) & 0xfff) * 4))
+    if len(tables) != 1:
+        raise MatchError('expected a unique path constructor with two related vtables')
+    primary, secondary, count = tables[0]
+    if not (module.text_end <= primary < secondary - 16 < len(module.image) - 8) or struct.unpack_from('<q', module.image, secondary - 16)[0] != -subobject:
+        raise MatchError('path secondary vtable has a different offset to top')
+    return primary, secondary, count
+
+
+def _swsh_path_lock(function, before, unlock):
+    """Require the same manager lock around table lookup and erasure."""
+    words, writes = _fn_written_regs(function.module, function.start, function.end)
+    end = (unlock - function.start) // 4
+    if not 0 < end <= len(words) - 3:
+        raise MatchError('path unlock outside function')
+    load, store, retry = words[end:end + 3]
+    lock, status = (load >> 5) & 31, (store >> 16) & 31
+    if (not 19 <= lock <= 28 or load != 0xc85f7c1f | lock << 5 or store != 0xc800fc1f | status << 16 | lock << 5
+            or retry != nso_asm.CBNZW(status, 8, 0)):
+        raise MatchError('missing path unlock loop')
+    owners = _entry_x0_regs(words, writes)
+    for index in range(before - 4):
+        add = _dec_add_x_imm(words[index])
+        if not add or add[0] != lock or add[1] not in owners[index]:
+            continue
+        test, busy, take, retry = words[index + 1:index + 5]
+        if (test & ~31 == 0xc85ffc00 | lock << 5 and busy & 0xff00001f == 0xb5000000 | (test & 31)
+                and take & 0xffe0ffe0 == 0xc8007c00 | lock << 5 and retry == nso_asm.CBNZW((take >> 16) & 31, 12, 0)
+                and not any(lock in changed for changed in writes[index + 1:end])):
+            return add[2], add[1], writes
+    raise MatchError('missing path table lock')
+
+
+def _swsh_path_lookup_flow(lookup, hit, miss, tail, output):
+    """The miss must replace the same table entry and preserve the caller's result pointer."""
+    words = lookup.words
+    lock, manager, writes = _swsh_path_lock(lookup, hit - 4, lookup.start + tail * 4)
+
+    def definition(register, before):
+        for pos in range(before - 1, -1, -1):
+            if register in writes[pos]:
+                return pos
+        raise MatchError('missing path argument')
+
+    # Both find-or-insert calls pass the same manager member and stack key in x0/x1.
+    first, second = hit - 4, tail - 2
+    table = _dec_mov_x(words[definition(0, first)])
+    key = _dec_add_x_imm(words[definition(1, first)])
+    if (not table or not key or key[:2] != (1, 31) or not 19 <= table[1] <= 28
+            or _dec_mov_x(words[definition(0, second)]) != table or _dec_add_x_imm(words[definition(1, second)]) != key):
+        raise MatchError('path lookup and insertion do not use the same table and key')
+    source = definition(table[1], first)
+    member = _dec_add_x_imm(words[source])
+    if not member or member[1] != manager or source != definition(table[1], second):
+        raise MatchError('path table address changed before insertion')
+    saved = definition(output, tail - 3)
+    if words[saved] != nso_asm.MOVX(output, 8) or any(8 in changed for changed in writes[:saved]):
+        raise MatchError('path lookup lost the indirect result pointer')
+
+    # The expired path rejoins a null miss with a stale x0 and the stub's x8-x10.
+    # Require fresh arguments before the first call, which kills the scratch registers.
+    live = {0, 8, 9, 10}
+    for pos, ins in enumerate(lookup._decoded()[miss:tail], miss):
+        if words[pos] & 0xfc000000 == 0x94000000 and not live.intersection((0, 8)):
+            return lock
+        if _is_branch_or_ret(words[pos]):
+            break
+        reads, _ = ins.regs_access()
+        if any(_reg_num(ins.reg_name(reg)) in live for reg in reads):
+            break
+        live -= writes[pos]
+        if not live:
+            return lock
+    raise MatchError('path miss may consume registers changed by the hit stub')
+
+
+def _swsh_path_erase(module, destroy, lock, find):
+    if destroy not in module.functions:
+        raise MatchError('missing path destructor')
+    destructor, written = _fn_written_regs(module, destroy, module.functions[destroy])
+    calls = [(pos, _bl_target(word, destroy + 4 * pos)) for pos, word in enumerate(destructor) if word & 0xfc000000 == 0x94000000]
+    if len(calls) != 1 or calls[0][0] < 2 or calls[0][1] not in module.functions:
+        raise MatchError('expected a single call to remove the path')
+    call, erase = calls[0]
+    if 1 not in _entry_x0_regs(destructor, written)[call]:
+        raise MatchError('path destructor does not pass this to removal')
+
+    # The two copies of the identity test must rejoin at the same unlink
+    # and unlock blocks. Only the second copy has a branch back to the first.
+    removal = Function(module, erase, [])
+    words = removal.words
+    checks = []
+    for pos in range(1, len(words) - 3):
+        load = ldr64(words[pos])
+        if not load or words[pos - 1] != nso_asm.MOVX(load[1], 31):
+            continue
+        owner = (words[pos + 1] >> 16) & 31
+        branch = _relative(words[pos + 2])
+        if (words[pos + 1] == nso_asm.CMPR(load[0], owner) and nso_asm.MOVX(owner, 1) in words[:pos]
+                and branch and words[pos + 2] & 0xff00001f == 0x54000001):
+            checks.append((4 * pos, 4 * (pos + 2) + branch[1], load, owner))
+    if len(checks) != 2 or checks[0][1:] != checks[1][1:]:
+        raise MatchError('expected matching path identity tests')
+    compare, unlock, load, owner = checks[0]
+    second = checks[1][0]
+    # The identity check must read the exact value field returned by the table's find-or-insert.
+    result = [add for word in Function(module, find, []).words if (add := _dec_add_x_imm(word)) and add[0] == 0]
+    if (len(result) != 1 or result[0][2] != load[2] or load[1] in (owner, 31)
+            or words[second // 4 + 3] != nso_asm.B(second + 12, compare + 12)
+            or _swsh_path_lock(removal, compare // 4, erase + unlock)[0] != lock
+            or removal.branch_targets() & {erase + compare + 4, erase + compare + 8}
+            or not compare + 16 < second
+            or not second + 12 < unlock < compare + (1 << 20)):
+        raise MatchError('inconsistent path removal control flow')
+    return erase, (compare, second - 4, unlock, load[1], words[compare // 4], words[compare // 4 + 1])
+
+
+def _locate_sword_shield_path_lifetime(module):
+    """Recognize the intern table by its callers and the path type constructed on a miss."""
+    text, pointers = module.text, got_values(module.image)
+    fn_of, scan = locator_searches(module)
+    matches = []
+    for address in scan([nso_asm.LDRX(0, 0)]):
+        index = address // 4
+        # Return the slot value through the saved indirect-result register.
+        if index + 7 >= len(text) or text[index + 1] & 0xfffffc1f != nso_asm.STRX(0, 0):
+            continue
+        output = (text[index + 1] >> 5) & 31
+        bounds = fn_of(address)
+        branch = _relative(text[index + 2])
+        if not bounds or not 19 <= output <= 28 or not branch or text[index + 2] & 0xff00001f != 0xb4000000:  # cbz x0, miss
+            continue
+        start, end = bounds
+        if address < start + 4 or address + 32 >= end:
+            continue
+        lookup = Function(module, start, [])
+        words = lookup.words
+        hit = (address - start) // 4 + 3
+        find = _bl_target(words[hit - 4], address - 4)
+        if (find not in module.functions or nso_asm.MOVX(output, 8) not in words[:hit - 4]
+                or words[hit + 3] & 0xfc000000 != 0x14000000):
+            continue
+        # The path hash starts at 0xcbf29ce484222645, loaded into one register.
+        if not any(words[pos:pos + 4] == [part | (word & 31) for part in (0xd284c8a0, 0xf2b08440, 0xf2d39c80, 0xf2f97e40)]
+                   for pos, word in enumerate(words[:hit - 4]) if word & ~31 == 0xd284c8a0):
+            continue
+        miss = hit - 1 + branch[1] // 4
+        unlock = _swsh_branch_target(text, address + 24)
+        if unlock is None or not address + 28 <= start + miss * 4 < unlock < end:
+            continue
+        tail = (unlock - start) // 4
+        path = words[tail - 1] & 31
+        if (not 19 <= path <= 28 or path == output or words[tail - 1] != nso_asm.STRX(path, 0)
+                or words[tail - 3] != nso_asm.STRX(path, output)
+                or _bl_target(words[tail - 2], unlock - 8) != find):
+            continue
+        lock = _swsh_path_lookup_flow(lookup, hit, miss, tail, output)
+        # The live hit and the newly constructed object use the same retain slot.
+        # The original miss path releases the old result through that same vptr.
+        calls = []
+        for pos in range(hit, tail - 2):
+            base = _dec_ldr_x_pre(words[pos])
+            slot = ldr64(words[pos + 1])
+            if (base and base[1] == 0 and slot and slot[1] == base[0] and words[pos + 2] == nso_asm.BLR(slot[0])):
+                calls.append((pos, base[2], slot[2]))
+        if len(calls) != 3:
+            raise MatchError('incomplete path reference calls')
+        (_, subobject, retain), (create, new_base, new_slot), (drop, old_base, release) = calls
+        if (calls[0][0] != hit or not 0 < subobject < 256 or subobject % 8 or create <= miss
+                or (new_base, new_slot) != (subobject, retain) or old_base != subobject or retain == release
+                or words[create - 1] != nso_asm.MOVX(0, path) or words[drop - 2] != nso_asm.LDRX(0, output)
+                or words[drop - 1] != 0xb40000a0  # cbz x0, skip the release and result clear
+                or words[drop + 3] != nso_asm.STRX(31, output)
+                or lookup.branch_targets() & {start + hit * 4 + 4, start + hit * 4 + 8}):
+            raise MatchError('inconsistent path retain and release calls')
+        ctors = [_bl_target(words[pos], start + pos * 4) for pos in range(miss + 2, create)
+                 if words[pos - 2] == nso_asm.MOVX(0, path) and words[pos] & 0xfc000000 == 0x94000000]
+        if len(ctors) != 1 or ctors[0] not in module.functions:
+            raise MatchError('missing or ambiguous path constructor')
+        primary, secondary, initialized = _swsh_path_tables(module, pointers, ctors[0], subobject)
+        count, destroy = _swsh_path_counter(module, pointers, primary, secondary, subobject, retain, release)
+        if count != initialized:
+            raise MatchError('path reference count differs from its initializer')
+        erase, removal = _swsh_path_erase(module, destroy, lock, find)
+        found = {'hit': hit * 4, 'miss': miss * 4, 'load': words[hit], 'output': output, 'count': count, 'removal': removal}
+        matches.append((start, found, {'erase': erase}))
+    if len(matches) != 1:
+        raise MatchError(f'expected one Sword/Shield intern table, got {len(matches)}')
+    return matches[0]
+
+
+def _sword_shield_path_lifetime_stub(ctx):
+    # The last owner drops the count before taking the intern table lock.
+    # A hit under that lock still points to allocated memory, but zero means
+    # the destructor has committed to freeing it. Only retain a live entry.
+    found = ctx.found
+    hit = ctx.base + found['hit']
+    compare, absent, unlock, node, load, check = found['removal']
+    erase = ctx.others['erase']
+    compare, absent, unlock = erase + compare, erase + absent, erase + unlock
+    ctx.site(hit, struct.pack('<I', found['load']).hex())
+    ctx.site(compare, struct.pack('<II', load, check).hex())
+    ctx.site(absent, struct.pack('<I', nso_asm.MOVX(node, 31)).hex())
+
+    entry = ctx.here()
+    ctx.emit(nso_asm.ADDI(8, 0, found['count']))           # path reference count
+    ctx.emit(0x885ffd09)                                    # ldaxr w9, [x8]
+    ctx.emit(0x340000a9)                                    # cbz w9, expired
+    ctx.emit(0x11000529)                                    # add w9, w9, #1
+    ctx.emit(0x880afd09)                                    # stlxr w10, w9, [x8]
+    ctx.emit(nso_asm.CBNZW(10, ctx.here(), entry + 4))
+    ctx.emit(nso_asm.B(ctx.here(), hit + 12))              # original unlock branch
+    ctx.emit(0xd5033f5f)                                    # expired: clrex
+    ctx.emit(nso_asm.STRX(31, found['output']))            # clear the borrowed result before the miss path
+    ctx.emit(nso_asm.B(ctx.here(), ctx.base + found['miss']))
+    ctx.put(hit, [nso_asm.B(hit, entry)], 'retain an interned path only while its count is positive')
+
+    # The old destructor checks pointer identity before erasing a replacement.
+    # The replacement may itself have gone away. Both not-found paths must
+    # unlock without dereferencing an end iterator. Reuse the second compare.
+    ctx.put(compare, [0xb4000000 | node | ((unlock - compare) << 3), nso_asm.B(compare + 4, absent + 4)],
+            'skip path removal for an empty chain and keep the identity check')
+    ctx.put(absent, [nso_asm.B(absent, unlock)], 'unlock if the replacement path was already removed')
+
+
+sword_shield_path_lifetime = {
+    'name': 'Pokémon Sword and Shield interned path lifetime',
+    'anchor': 'path constructor, virtual retain/release and table removal under the lookup lock',
+    'locate': _locate_sword_shield_path_lifetime,
+    'others': ('erase',),
+    'stub': _sword_shield_path_lifetime_stub,
+    'reviewed': [{'hit': 0xc8, 'miss': 0xd8, 'load': 0xf8448c08, 'output': 20, 'count': 0x50,
+                  'removal': (0x120, 0x160, 0x26c, 1, 0xf9400c29, 0xeb14013f)}],
+}
+
+sword_shield_path_binding = {
+    'what': sword_shield_path_lifetime['name'], 'now': 'game', 'goal': 'engine', 'purpose': 'race',
+    'blocked': 'only Sword 1.3.2 verified so far; Shield, Sword 1.0.0 and other Game Freak titles remain unchecked',
+    'checked': 'Sword 1.3.2 on Mac, including the path vtables, shared reference count, final release and both removal paths',
+    'why': 'The file loader can acquire a path whose last owner has already started destruction. Treat an expired entry as a miss and preserve any replacement.',
+}
 
 
 # Trinity's refreshRate default is FPS30 (1) when the configuration has no
@@ -4521,7 +4884,148 @@ def _locate_boot_sysload_hold(module):
     return matches[0]
 
 
+_unity_fmod_double_start = 'Unity 6000.0 FMOD OutputAudioStream::init: drop duplicate OutputPolled::start'
+
+
+def _is_x0_reg_setup(w):
+    """True for `mov x0, xR` or `add/sub x0, xR, #imm` with a non-SP source register."""
+    if (w & 0xffe0ffff) == 0xaa0003e0:
+        return ((w >> 16) & 31) != 31
+    if (w & 0xff80001f) in (0x91000000, 0xd1000000):
+        return ((w >> 5) & 31) != 31
+    return False
+
+
+def _locate_unity_fmod_output_stream_double_start(module):
+    """Locate Unity 6000.0's FMOD Switch 2 OutputAudioStream::init premature start sequence.
+
+    Unity 6000.0's built-in FMOD Switch 2 backend calls GetOutputStreamState / StartOutputStream /
+    OutputPolled::start inside OutputAudioStream::init() even though FMOD::SystemI::init() calls
+    OutputAudioStream::startCallback() (which runs the same sequence) right afterward. That spawns
+    two 'FMOD mixer thread's on the same OutputPolled object and shared mix buffer; Horizon masks
+    the race by pinning both equal-priority threads to core 1, whereas concurrent Darwin pthreads
+    race in OutputPolled::mixThread and drop ~50% of 1024-frame blocks in WriteOutputStream.
+    Unity 6000.3 (Harvest Moon: Echoes of Teradea 6000.3.7f1) fixed this upstream by removing the
+    7-instruction premature start block from OutputAudioStream::init().
+    """
+    open_sym = '_ZN2nn5audio16OpenOutputStreamEPNS0_16OutputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi'
+    state_sym = '_ZN2nn5audio20GetOutputStreamStateEPKNS0_16OutputStreamTypeE'
+    start_sym = '_ZN2nn5audio17StartOutputStreamEPNS0_16OutputStreamTypeE'
+
+    imports = set(module._import_slots().values())
+    if not {open_sym, state_sym, start_sym}.issubset(imports):
+        raise MatchError('not a polling OutputStream binary')
+
+    start_callers = module.callers(start_sym)
+    if len(start_callers) < 2:
+        raise MatchError(f'expected at least 2 StartOutputStream callers, found {len(start_callers)}')
+
+    ws = module.text
+    plt_cache = {}
+
+    def plt_name(target):
+        if target not in plt_cache:
+            plt_cache[target] = module._plt_import(target)
+        return plt_cache[target]
+
+    init_candidates = []
+    cb_targets = set()
+
+    for fn_start, start_offs in start_callers.items():
+        fn_end = module.functions[fn_start]
+        fn_size = fn_end - fn_start
+        fn_i0 = fn_start // 4
+        fn_n = fn_size // 4
+
+        open_offs = []
+        for idx in range(fn_n):
+            w = ws[fn_i0 + idx]
+            if (w & 0xfc000000) == 0x94000000:
+                target = fn_start + idx * 4 + _signed(w & 0x3ffffff, 26) * 4
+                if plt_name(target) == open_sym:
+                    open_offs.append(idx * 4)
+
+        for start_off in start_offs:
+            if start_off < 16:
+                continue
+            k = start_off // 4
+            w_state = ws[fn_i0 + k - 4]
+            if (w_state & 0xfc000000) != 0x94000000:
+                continue
+            state_addr = fn_start + start_off - 16
+            if plt_name(state_addr + _signed(w_state & 0x3ffffff, 26) * 4) != state_sym:
+                continue
+            if ws[fn_i0 + k - 3] != 0x7100041f:  # cmp w0, #1 (Stopped)
+                continue
+            if ws[fn_i0 + k - 2] != 0x54000061:  # b.ne +0xc
+                continue
+            if not _is_x0_reg_setup(ws[fn_i0 + k - 1]):
+                continue
+
+            if any(o < start_off - 16 for o in open_offs):
+                if start_off + 12 >= fn_size:
+                    continue
+                if not _is_x0_reg_setup(ws[fn_i0 + k + 1]):
+                    continue
+                w_poll = ws[fn_i0 + k + 2]
+                if (w_poll & 0xfc000000) != 0x94000000:
+                    continue
+                poll_addr = fn_start + start_off + 8
+                poll_target = poll_addr + _signed(w_poll & 0x3ffffff, 26) * 4
+                if poll_target not in module.functions or plt_name(poll_target) is not None:
+                    continue
+                if ws[fn_i0 + k + 3] != 0x2a1f03e0:  # mov w0, wzr (FMOD_OK)
+                    continue
+                # Reject if any branch outside [state_addr, poll_addr] targets the interior of the 7-word cut.
+                interior = range(state_addr + 4, poll_addr + 4, 4)
+                has_external_entry = False
+                for idx in range(fn_n):
+                    addr = fn_start + idx * 4
+                    if state_addr <= addr <= poll_addr:
+                        continue
+                    rel = _relative(ws[fn_i0 + idx])
+                    if rel is not None and (addr + rel[1]) in interior:
+                        has_external_entry = True
+                        break
+                if has_external_entry:
+                    continue
+                init_candidates.append((fn_start, start_off - 16, poll_target))
+            elif not open_offs:
+                for step in range(1, min(13, fn_n - k)):
+                    w = ws[fn_i0 + k + step]
+                    if (w & 0x7c000000) == 0x14000000:  # b or bl
+                        cb_target = fn_start + (k + step) * 4 + _signed(w & 0x3ffffff, 26) * 4
+                        if cb_target in module.functions and plt_name(cb_target) is None:
+                            cb_targets.add(cb_target)
+                        break
+                    if _relative(w) is not None or w in (0xd65f03c0, 0xd65f0bff, 0xd65f0fff) or (w & 0xfffffc1f) in (0xd61f0000, 0xd63f0000):
+                        break
+
+    matched = [(fn_start, state_off) for fn_start, state_off, poll_target in init_candidates if poll_target in cb_targets]
+    if len(matched) != 1:
+        raise MatchError(f'expected 1 Unity 6000.0 FMOD OutputAudioStream::init double start, found {len(matched)}')
+
+    fn_start, state_off = matched[0]
+    cut_addr = fn_start + state_off
+    # Split at +20 (where the internal `b.ne +0xc` lands) so neither cut has an interior branch target.
+    orig_stream = bytes(module.image[cut_addr:cut_addr + 20]).hex()
+    orig_poll = bytes(module.image[cut_addr + 20:cut_addr + 28]).hex()
+    return fn_start, [
+        (state_off, orig_stream, '1f2003d5' * 5, _unity_fmod_double_start),
+        (state_off + 20, orig_poll, '1f2003d5' * 2, _unity_fmod_double_start),
+    ]
+
+
 MATCH_CUTS = {'main': [
+    # Unity 6000.0's Switch 2 FMOD backend (OutputAudioStream::init) calls GetOutputStreamState / StartOutputStream / OutputPolled::start before returning, and
+    # FMOD::SystemI::init then calls OutputAudioStream::startCallback() which calls OutputPolled::start() a second time on the same OutputPolled object. Both
+    # 'FMOD mixer thread's are pinned to Horizon core 1 at priority 30, so Horizon serializes them; on Darwin pthreads they race in OutputPolled::mixThread,
+    # sharing one mix buffer and dropping ~50% of 1024-frame blocks in WriteOutputStream (constant 46.875 Hz static with 0 underruns; GitHub issue #4617).
+    # NOPping those 7 instructions in OutputAudioStream::init matches Unity 6000.3.7f1's upstream fix (Harvest Moon: Echoes of Teradea).
+    # Checked: Dave the Diver Switch 2 v1.0.5.1111 (Unity 6000.0.52f1, main+0x1e1a4ec) and Overcooked 2 Switch 2 1.0.19 (Unity 6000.0.46f1, main+0x234502c);
+    # Harvest Moon: Echoes of Teradea 1.1.0 (Unity 6000.3.7f1) has no premature start in init and is cleanly skipped.
+    {'name': _unity_fmod_double_start, 'locate': _locate_unity_fmod_output_stream_double_start},
+
     # Gust's Atelier Lydie & Suelle boot scene (original and DX) stalls in state 2 waiting on the 1.0 s "Loading System Data" banner timer when SaveLoadNX_ExecuteSystemLoad
     # finishes reading SYSTEM_DATA in under one 60 Hz frame on fast storage so the banner never opens. NOPping the timer-wait cbnz lets state 2 run dialog->Close() (a no-op
     # when unopened) and advance to state 3.

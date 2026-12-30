@@ -48,6 +48,14 @@ class ProvisionalVersionSelection(unittest.TestCase):
     def test_current_profile_uses_numeric_newest_input(self):
         self.assertEqual(nsp.provisional_version({"v0": None, "v9": None, "v10": None}, {"v0": {}, "v9": {}, "v10": {}}, "", Path("cached-profile")), "v10")
 
+    def test_input_version_uses_numeric_max_and_rejects_missing(self):
+        have = {"v0": None, "v9": None, "v10": None}
+        self.assertEqual(nsp.input_version(have, ""), "v10")
+        self.assertEqual(nsp.input_version(have, None), "v10")
+        self.assertEqual(nsp.input_version(have, "v0"), "v0")
+        with self.assertRaisesRegex(nsp.BuildError, "not in the input folder"):
+            nsp.input_version(have, "v99")
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -274,6 +282,32 @@ class DeriveProfile(Base):
         self.derive()
         self.assertFalse(copied.exists())
 
+    def test_derived_profile_keeps_generated_gl_capture_list_across_copied_file_refresh(self):
+        self.derive()
+        self.later_stages()
+        generated = '# GLSL shader stages captured during GLSLC boot\n5af104ec5292c8b1.vert\nb415201fc53812c3.frag\n'
+        (self.pdir / 'gl_capture.tsv').write_text(generated)
+
+        # Updating or removing a copied file keeps both the NVN split tables and the derived build's own GL capture list.
+        (self.src / 'pso_manifest.tsv').write_text('S\tk3\tpixel\n')
+        self.derive()
+        self.assert_kept()
+        self.assertEqual((self.pdir / 'gl_capture.tsv').read_text(), generated)
+        self.assertEqual((self.pdir / 'pso_manifest.tsv').read_text(), 'S\tk3\tpixel\n')
+
+        (self.src / 'pso_manifest.tsv').unlink()
+        (self.src / 'gl_capture.tsv').write_text('0123456789abcdef.vert\n')   # registered list stays ignored by another build
+        self.derive()
+        self.assert_kept()
+        self.assertEqual((self.pdir / 'gl_capture.tsv').read_text(), generated)
+        self.assertFalse((self.pdir / 'pso_manifest.tsv').exists())
+
+        # Changing a split input still starts fresh without carrying the previous build's capture list.
+        (self.src / 'game.tsv').write_text((self.src / 'game.tsv').read_text() + 'pad_layout\tfull\n')
+        self.derive()
+        self.assert_fresh()
+        self.assertFalse((self.pdir / 'gl_capture.tsv').exists())
+
     def test_derived_main_without_frame_step_stubs_keeps_the_games_step(self):
         source = self.src / 'game.tsv'; source.write_text(source.read_text() + 'fps_target\t60\n')
         (self.src / 'patches.py').write_text(f'def frame_step(ctx): pass\nFRAME_STEP = {{"{BID}": frame_step}}\n')   # stubs for the registered main only, never run
@@ -352,6 +386,46 @@ class DeriveProfile(Base):
         self.assertEqual(aliases, ['0x80000000', '0x50000000'])   # the second boot runs on the resized layout, and there is no third
         self.assertEqual((g.get('mem_alias'), g.values('mem_used')), ('0x50000000', []))   # the host charges the used memory it reports: no module size to make up for
         self.assertIn('the heap request did not fit, then the heap did not fit the app pool less used memory; set mem_alias', g.table('game.tsv').read_text())
+
+    def test_a_heap_check_whose_boot_stopped_early_runs_again(self):   # its stamp counted as a finished check, so every later build kept the guessed heap (GitHub issues #4157 and #3782: exit 0 before nnMain)
+        with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0x118000000\nmem_reserve\t0x140000000\nmem_stack\t0x10000000\napp_pool\t0xcd500000\n')
+        logs = self.tmp / 'logs'; logs.mkdir(); patched = self.tmp / 'work/patched_v65536'; patched.parent.mkdir(); patched.with_name(patched.name + '.key').write_text('a' * 64 + '\n')
+        too_big = ('>>> nninitStartup\n[dm] SetHeapSize OOM: req 0xc6600000 > cap 0x8000000\n', 134); fits = ('>>> nninitStartup\n[dm] [mem] heap 3.10 GB (heap region 3.12 GB)\n', None)
+        def build(*boots):   # main's rule: the check runs unless the profile's stamp says it is done. boots: the host log and exit code (None: still running) of each boot to come; (boots taken, mem_alias after them)
+            left, g = list(boots), game.Game(self.pdir)
+            def boot(*args): text, rc = left.pop(0); (logs / 'heap_check.log').write_text(text); return rc
+            with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
+                if not nsp.heap_checked(g): g = nsp.heap_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, g)
+            return len(boots) - len(left), g.get('mem_alias')
+        def stamps(): return [l.split(', ', 1)[1] for l in (self.pdir / 'game.tsv').read_text().splitlines() if l.startswith('# heap check: ')]
+        for how, first, sized, then, last in (
+                ('the host stopped before nnMain (exit 0)', [('>>> nninitStartup\n[dm] svcExitProcess\n', 0)], '0x118000000', [too_big, fits], 'the heap request did not fit, then heap 3.10 GB; set mem_alias'),
+                ('no nnMain within the time limit', [('>>> nninitStartup\n', None)], '0x118000000', [too_big, fits], 'the heap request did not fit, then heap 3.10 GB; set mem_alias'),
+                ('the heap request did not fit, then the host stopped before nnMain (exit 1); set mem_alias', [too_big, ('>>> nninitStartup\n', 1)], '0x58000000', [fits], 'heap 3.10 GB'),
+                ('the host stopped before the end of the check window (exit 134)', [('>>> nnMain\n', 134)], '0x118000000', [too_big, fits], 'the heap request did not fit, then heap 3.10 GB; set mem_alias')):
+            with self.subTest(how):
+                shutil.rmtree(self.pdir, ignore_errors=True); self.derive(); nsp.PROG.reset_mock()
+                self.assertEqual(build(*first), (len(first), sized)); said, end, stamped = nsp.PROG.say.call_args, nsp.PROG.end.call_args, stamps()
+                with (self.pdir / 'game.tsv').open('a') as f: f.write(f'\n# address regions: 2026-12-27, no address regions (rewrite {"a" * 12})\n')   # the region check of the same build
+                self.assertEqual(build(*then), (len(then), '0x58000000'), 'the next build, whose host gets the game to its heap request')
+                self.assertEqual((stamped, stamps()), ([how], [last]))   # one stamp, which says how the last check ended
+                self.assertEqual(nsp.region_checked(game.Game(self.pdir), patched), 'set ' not in last)   # another layout: the region check runs again
+                self.assertEqual(build(fits), (0, '0x58000000'), 'the check is done')
+                self.assertIn('[RED] heap check: ' + how.partition('; ')[0] + ': the next build checks again', said.args[0]); self.assertTrue(end.kwargs['warn'])
+        shutil.rmtree(self.pdir); self.derive()   # a game that sets no heap: still running at the end of its time in nnMain, so the check is done
+        self.assertEqual((build(('>>> nnMain\n', None)), stamps(), build(fits)), ((1, '0x118000000'), ['no heap set'], (0, '0x118000000'))); self.assertFalse(nsp.PROG.end.call_args.kwargs.get('warn'))
+
+    def test_a_finished_heap_check_stays_done(self):   # the stamps of earlier versions too; only one whose last boot stopped early is not
+        for how, done in (('heap 3.10 GB', True), ('no heap set; set stdalloc_cap', True), ('the heap request did not fit, then heap 3.10 GB; set mem_alias, depth_mode', True),
+                          ('the heap request did not fit', True), ('the heap request did not fit, then the heap did not fit the app pool less used memory; set mem_alias', True),
+                          ('the host stopped before nnMain (exit 0)', False), ('the host stopped before nnMain (exit 134); set depth_mode', False), ('no nnMain within the time limit', False),
+                          ('the heap request did not fit, then the host stopped before nnMain (exit -6); set mem_alias', False)):
+            with self.subTest(how):
+                self.derive(); p = self.pdir / 'game.tsv'; text = p.read_text()
+                self.assertFalse(nsp.heap_checked(game.Game(self.pdir)))
+                p.write_text(text + f'\n# heap check: 2026-12-17, {how}\n')
+                self.assertEqual(nsp.heap_checked(game.Game(self.pdir)), done)
+                p.write_text(text)
 
     def check_boot(self, name, log):   # a check on the derived profile, whose boot writes this log; the profile after it
         logs = self.tmp / 'logs'; logs.mkdir(exist_ok=True); patched = self.tmp / 'work/patched_v65536'
@@ -2325,6 +2399,75 @@ class GlslcCapture(Base):
         self.assertEqual(seen['DM_KEYS'], nsp.GLSLC_KEYS)
         self.assertEqual(nsp.record_gl_capture(g, cap, 'at run time'), ['5af104ec5292c8b1.vert'])
         self.assertEqual(nsp.capture_wanted(g, 'gl'), {'5af104ec5292c8b1.vert'})
+
+        # An explicit gl_capture_route still takes precedence over default_keys.
+        (self.src / 'game.tsv').write_text((self.src / 'game.tsv').read_text() + 'gl_capture_route\t24:Down,25:A\n')
+        shutil.rmtree(ex / 'gl_capture')
+        seen.clear()
+        with (mock.patch.object(nsp, 'require_glslang'), mock.patch.object(nsp, 'build_mac_host'),
+              mock.patch.object(nsp, 'boot_mac', side_effect=boot), mock.patch.object(nsp, 'PROG'),
+              mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(returncode=1, stdout='', stderr=''))):
+            nsp.capture_shaders(REPO, ex, self.tmp / 'patched', self.tmp / 'work', {}, logs, game.Game(self.src), 'gl', default_keys=nsp.GLSLC_KEYS)
+        self.assertEqual(seen['DM_KEYS'], '24:Down,25:A')
+
+    def test_nvn_gl_recapture_default_keys_follow_own_profile(self):
+        class Stop(Exception): pass
+        dump = self.tmp / 'dump'; (dump / 'base/exefs').mkdir(parents=True); (dump / 'base/romfs').mkdir(parents=True)
+        npdm = bytearray(0xa0); npdm[0:4] = b'META'; npdm[0xc] = 1
+        npdm[0x70:0x78] = (0x80).to_bytes(4, 'little') + (0x20).to_bytes(4, 'little')
+        npdm[0x80:0x84] = b'ACI0'; npdm[0x90:0x98] = TID.to_bytes(8, 'little')
+        (dump / 'base/exefs/main.npdm').write_bytes(bytes(npdm))
+        (dump / 'base/romfs/placeholder').write_bytes(b'x')
+        (self.src / 'game.tsv').write_text((self.src / 'game.tsv').read_text() + 'ipa\tTest.ipa\n')
+        src_stub = {'graphics': ('nvn', 'NVN'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''),
+                    'gl_capture': (False, ''), 'gl_fixed': (False, ''), 'ue_decode': (False, ''),
+                    'oodle_packs': (False, ''), 'ue_legacy': (False, '')}
+
+        def run_to_gl_capture(label, bid, *, preseed_derived=False, trigger_shader_only=False):
+            work = self.tmp / f'work_{label}'
+            nso(dump / 'base/exefs/main', bid)
+            seen = {}
+            def fake_extract(ex, ver, src, app, total=None):
+                d = ex / ver; (d / 'ExeFS').mkdir(parents=True, exist_ok=True); (d / 'RomFS').mkdir(exist_ok=True)
+                nso(d / 'ExeFS/main', bid)
+                if preseed_derived:
+                    pdir = work / 'profile' / f'{TID:016X}'
+                    nsp.derive_profile(game.Game(self.src), pdir, ver, d, ['main'])
+                    (pdir / 'gl_capture.tsv').write_text('5af104ec5292c8b1.vert\n')
+                return d
+            def fake_split(*a, **k):
+                if trigger_shader_only:
+                    a[11]()   # derive_dlc -> derive_shader_tables sets derived on a registered shader-only build
+                return 'pkey'
+            def fake_capture(*a, **k):
+                seen['default_keys'] = k.get('default_keys', '')
+                return work / 'extract/v0/gl_capture'
+            args = nsp.parse_args([str(dump), '--platform', 'mac', '--work-dir', str(work), '--title-id', f'{TID:016X}'])
+            with mock.patch.dict(os.environ, {'DM_GAMES_DIR': str(self.tmp / 'games')}), \
+                 mock.patch.multiple(
+                     nsp, find_repo=mock.Mock(return_value=REPO), WORK_DIR='', PROD_KEYS='', PROFILE_OUT='',
+                     apple_silicon=mock.Mock(return_value=True), check_prereqs=mock.Mock(), check_metal=mock.Mock(),
+                     extract_dump=mock.Mock(side_effect=fake_extract), check_formats=mock.Mock(),
+                     check_versions_aarch64=mock.Mock(), build_sources=mock.Mock(return_value=src_stub),
+                     extract_aoc=mock.Mock(return_value=None), rewrite=mock.Mock(side_effect=lambda *a, **k: a[6]),
+                     chain_header=mock.Mock(), split_shaders=mock.Mock(side_effect=fake_split),
+                     build_shaders=mock.Mock(return_value=work / 'shader'),
+                     capture_shaders=mock.Mock(side_effect=fake_capture),
+                     record_gl_capture=mock.Mock(side_effect=AssertionError('should not overwrite existing gl_capture.tsv')),
+                     build_gl_shaders=mock.Mock(side_effect=Stop()),
+                     ask=mock.Mock(side_effect=AssertionError('asked')),
+                 ):
+                with self.assertRaises(Stop): nsp.main(args)
+            return seen
+
+        # Derived build (own=True) whose generated gl_capture.tsv survived a fresh extraction still gets GLSLC_KEYS.
+        got_derived = run_to_gl_capture('derived', BID2, preseed_derived=True)
+        self.assertEqual(got_derived['default_keys'], nsp.GLSLC_KEYS)
+
+        # Registered build (own=False) that derives shader-only tables mid-split keeps empty default_keys.
+        (self.src / 'gl_capture.tsv').write_text('5af104ec5292c8b1.vert\n')
+        got_shader_only = run_to_gl_capture('shader_only', BID, trigger_shader_only=True)
+        self.assertEqual(got_shader_only['default_keys'], '')
 
 
 class GlslcCacheCoverage(Base):

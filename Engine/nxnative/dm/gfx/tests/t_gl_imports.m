@@ -2657,6 +2657,131 @@ static int test_framebuffer_srgb(void) {
     printf("GL framebuffer sRGB: %d pixel checks passed\n", checks); return 0;
 }
 
+// The pass open on a framebuffer object goes on only while the object keeps its images: a red draw, one change, a green draw, and nothing between them that would end the pass by itself (a
+// clear, a readback). pass_ensure compares a sum of change counts: a renderbuffer counts one once it has storage, a texture one once it was given another size. An image that left took its
+// count along, which hid the change, and the second draw went into the old images
+static void draw_flat(GLfloat r, GLfloat g, GLfloat z) {
+    const GLfloat v[] = {-1, -1, z, 3, -1, z, -1, 3, z};
+    h_glVertexPointer(3, GL_FLOAT, 0, v); h_glColor4f(r, g, 0, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+static int test_framebuffer_attachment_change(void) {
+    enum { SAME, OTHER, NAMED, READ, NO_DEPTH_STENCIL, NO_DEPTH, RESIZE };
+    enum { NONE = 0xff000000u, RED = 0xff0000ffu, GREEN = 0xff00ff00u };
+    static const struct { const char *name; int change, resized; GLenum depth; uint32_t a, b; unsigned passes; } cases[] = {
+        {"A attached again", SAME, 1, 0, GREEN, NONE, 1},
+        {"A, then B", OTHER, 0, 0, RED, GREEN, 2},
+        {"A given another size before, then B", OTHER, 1, 0, RED, GREEN, 2},
+        {"the same by glNamedFramebufferTexture, another framebuffer bound", NAMED, 1, 0, RED, GREEN, 2},
+        {"the same through GL_READ_FRAMEBUFFER, another framebuffer bound for drawing", READ, 1, 0, RED, GREEN, 2},
+        {"A with a depth-stencil renderbuffer, then B without one", NO_DEPTH_STENCIL, 0, GL_DEPTH_STENCIL_ATTACHMENT, RED, GREEN, 2},
+        {"depth renderbuffer detached, then a draw behind the first", NO_DEPTH, 0, GL_DEPTH_ATTACHMENT, GREEN, NONE, 2},
+        {"A given another size while attached", RESIZE, 0, 0, GREEN, NONE, 2},
+    };
+    dev_init();
+    EGLContext ctx = h_eglCreateContext(NULL, NULL, NULL, NULL); assert(ctx);
+    assert(h_eglMakeCurrent(NULL, NULL, NULL, ctx) && g_ctx_fixed);
+    GLuint vao; h_glGenVertexArrays(1, &vao); h_glBindVertexArray(vao); h_glEnableClientState(GL_VERTEX_ARRAY);
+    h_glClearColor(0, 0, 0, 1);
+    unsigned bad = 0, n = sizeof cases / sizeof *cases;
+    for (unsigned i = 0; i < n; i++) {
+        GLuint tex[2], fb[2], rb; uint32_t got[2][64];
+        h_glGenTextures(2, tex); h_glGenFramebuffers(2, fb); h_glGenRenderbuffers(1, &rb);
+        h_glBindFramebuffer(GL_FRAMEBUFFER, fb[0]); h_glViewport(0, 0, 4, 4);
+        for (int k = 1; k >= 0; k--) {   // B, then A: both black, and A stays attached
+            h_glBindTexture(GL_TEXTURE_2D, tex[k]);
+            if (!k && cases[i].resized) h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+            h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[k], 0);
+            h_glClear(GL_COLOR_BUFFER_BIT);
+        }
+        if (cases[i].depth) {
+            h_glBindRenderbuffer(GL_RENDERBUFFER, rb); h_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 4, 4);
+            h_glFramebufferRenderbuffer(GL_FRAMEBUFFER, cases[i].depth, GL_RENDERBUFFER, rb);
+            h_glEnable(GL_DEPTH_TEST); h_glClear(GL_DEPTH_BUFFER_BIT);
+        }
+        uint64_t pass0 = g_n_pass;
+        draw_flat(1, 0, -0.5f);
+        switch (cases[i].change) {
+            case SAME: h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0); break;
+            case OTHER: h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0); break;
+            case NO_DEPTH_STENCIL:
+                h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0);
+                h_glFramebufferRenderbuffer(GL_FRAMEBUFFER, cases[i].depth, GL_RENDERBUFFER, 0);
+                break;
+            case NAMED: h_glBindFramebuffer(GL_FRAMEBUFFER, fb[1]); h_glNamedFramebufferTexture(fb[0], GL_COLOR_ATTACHMENT0, tex[1], 0); break;
+            case READ: h_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb[1]); h_glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[1], 0); break;
+            case NO_DEPTH: h_glFramebufferRenderbuffer(GL_FRAMEBUFFER, cases[i].depth, GL_RENDERBUFFER, 0); break;
+            case RESIZE: h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL); h_glViewport(0, 0, 8, 8); break;
+        }
+        h_glBindFramebuffer(GL_FRAMEBUFFER, fb[0]);
+        draw_flat(0, 1, 0.5f);
+        unsigned passes = (unsigned)(g_n_pass - pass0);
+        for (int k = 0; k < 2; k++) { h_glBindTexture(GL_TEXTURE_2D, tex[k]); h_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got[k]); }
+        if (got[0][0] != cases[i].a || got[1][0] != cases[i].b || passes != cases[i].passes) {
+            fprintf(stderr, "attachment change (%s): A %08x, B %08x, %u render passes; expected %08x, %08x, %u\n",
+                    cases[i].name, got[0][0], got[1][0], passes, cases[i].a, cases[i].b, cases[i].passes);
+            bad++;
+        }
+        h_glDisable(GL_DEPTH_TEST);
+        h_glDeleteFramebuffers(2, fb); h_glDeleteTextures(2, tex); h_glDeleteRenderbuffers(1, &rb);
+    }
+    h_glDeleteVertexArrays(1, &vao); assert(h_glGetError() == GL_NO_ERROR);
+    assert(h_eglReleaseThread());
+    assert(h_eglDestroyContext(NULL, ctx));
+    printf("GL framebuffer attachment changes: %u of %u right\n", n - bad, n); return bad != 0;
+}
+
+// glClipControl: an upper-left origin turns what is drawn over within the viewport, and nothing else. The viewport and scissor rectangles stay on their rows, and a triangle keeps its
+// face, since GL changes the sign of its area with the origin (ARB_clip_control, issue 4). Every draw covers the upper half of clip space, in a viewport over rows 1 and 2 of four
+static void test_clip_control(int gpu) {
+    void (*clip)(GLenum, GLenum) = import("glClipControl");
+    assert(h_eglGetProcAddress("glClipControlEXT") == (void *)clip);
+    dev_init();
+    EGLContext ctx = h_eglCreateContext(NULL, NULL, NULL, NULL); assert(ctx);
+    assert(h_eglMakeCurrent(NULL, NULL, NULL, ctx) && g_ctx_fixed);
+#define CLIP_IS(O, D) do { GLint o_ = 0, d_ = 0; h_glGetIntegerv(GL_CLIP_ORIGIN, &o_); h_glGetIntegerv(GL_CLIP_DEPTH_MODE, &d_); assert(o_ == (O) && d_ == (D)); } while (0)
+    CLIP_IS(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+    clip(GL_UPPER_LEFT, GL_ZERO_TO_ONE); assert(h_glGetError() == GL_NO_ERROR); CLIP_IS(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
+    clip(GL_ZERO_TO_ONE, GL_ZERO_TO_ONE); assert(h_glGetError() == GL_INVALID_ENUM);
+    clip(GL_LOWER_LEFT, GL_UPPER_LEFT); assert(h_glGetError() == GL_INVALID_ENUM); CLIP_IS(GL_UPPER_LEFT, GL_ZERO_TO_ONE);
+    clip(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE); CLIP_IS(GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE);
+#undef CLIP_IS
+    if (gpu) {
+        GLuint tex, fb, vao; uint8_t px[16];
+        h_glGenTextures(1, &tex); h_glBindTexture(GL_TEXTURE_2D, tex);
+        h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        h_glGenFramebuffers(1, &fb); h_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        h_glGenVertexArrays(1, &vao); h_glBindVertexArray(vao); h_glEnableClientState(GL_VERTEX_ARRAY);
+        const GLfloat ccw[] = {-1, 0, 3, 0, -1, 2}, cw[] = {-1, 0, -1, 2, 3, 0};
+        h_glClearColor(0, 0, 0, 1); h_glViewport(0, 1, 1, 2);
+#define DRAW(V, R, G) do { h_glVertexPointer(2, GL_FLOAT, 0, V); h_glColor4f(R, G, 0, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3); } while (0)
+#define ROWS(C, R0, R1, R2, R3) do { h_glReadPixels(0, 0, 1, 4, GL_RGBA, GL_UNSIGNED_BYTE, px); \
+        assert(px[C] == (R0) && px[4 + C] == (R1) && px[8 + C] == (R2) && px[12 + C] == (R3)); } while (0)
+        // both origins in one pass: red above, then green below
+        h_glClear(GL_COLOR_BUFFER_BIT); DRAW(ccw, 1, 0); clip(GL_UPPER_LEFT, GL_NEGATIVE_ONE_TO_ONE); DRAW(ccw, 0, 1);
+        ROWS(0, 0, 0, 255, 0); ROWS(1, 0, 255, 0, 0);
+        // the scissor rectangle is in window coordinates: row 1 takes the red draw, row 2 nothing of the green one
+        h_glClear(GL_COLOR_BUFFER_BIT); h_glEnable(GL_SCISSOR_TEST);
+        h_glScissor(0, 1, 1, 1); DRAW(ccw, 1, 0); h_glScissor(0, 2, 1, 1); DRAW(ccw, 0, 1);
+        ROWS(0, 0, 255, 0, 0); ROWS(1, 0, 0, 0, 0);
+        h_glDisable(GL_SCISSOR_TEST);
+        // back faces culled: the same triangle is drawn with either origin
+        h_glEnable(GL_CULL_FACE); h_glCullFace(GL_BACK);
+        for (int up = 0; up < 2; up++) for (int front_cw = 0; front_cw < 2; front_cw++) {
+            clip(up ? GL_UPPER_LEFT : GL_LOWER_LEFT, GL_NEGATIVE_ONE_TO_ONE); h_glFrontFace(front_cw ? GL_CW : GL_CCW);
+            int row1 = up ? 255 : 0, row2 = up ? 0 : 255;
+            h_glClear(GL_COLOR_BUFFER_BIT); DRAW(ccw, 1, 0); DRAW(cw, 0, 1);
+            ROWS(front_cw, 0, row1, row2, 0); ROWS(!front_cw, 0, 0, 0, 0);
+        }
+#undef DRAW
+#undef ROWS
+        h_glDeleteVertexArrays(1, &vao); h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(1, &tex); assert(h_glGetError() == GL_NO_ERROR);
+    }
+    assert(h_eglReleaseThread());
+    assert(h_eglDestroyContext(NULL, ctx));
+}
+
 static void test_image_copies(void) {
     const uint8_t block[16] = {255, 255, 0, 0, 0, 0, 0, 0, 0, 0xf8};   // one red BC3 block
     GLuint tex[3]; h_glGenTextures(3, tex);
@@ -3076,6 +3201,111 @@ static void test_delete_framebuffer_flushes_deferred_clear(void) {
         h_glDeleteTextures(1, &tex);
     }
     h_glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+// A whole-image glClear waits to become the next pass's load action. What writes the cleared texture from the CPU meanwhile, and glGenerateMipmap, which reads it, come after the clear in GL's
+// order: each case has to give the picture it gives with a glFlush right after the clear. The cleared texture is 4x4; an upload into a part covers its 2x2 corner
+static int test_upload_after_clear(void) {
+    enum { SUB, SUB_NAMED, IMAGE, IMAGE_RESIZE, SECOND, FACE, LAYER, LAYERS, DEPTH, MIPMAP };
+    enum { GREY = 0xff808080u, RED = 0xff0000ffu, BLUE = 0xffff0000u, D25 = 0x3e800000u /* 0.25f */, D75 = 0x3f400000u /* 0.75f */ };
+    static const struct { const char *name; int how; GLenum target, fmt; uint32_t corner, rest; } cases[] = {
+        {"glTexSubImage2D", SUB, GL_TEXTURE_2D, GL_RGBA8, BLUE, RED},
+        {"glTexSubImage2D, sRGB texture", SUB, GL_TEXTURE_2D, GL_SRGB8_ALPHA8, BLUE, RED},
+        {"glTextureSubImage2D", SUB_NAMED, GL_TEXTURE_2D, GL_RGBA8, BLUE, RED},
+        {"glTexImage2D of the same size", IMAGE, GL_TEXTURE_2D, GL_RGBA8, BLUE, BLUE},
+        {"glTexImage2D of another size", IMAGE_RESIZE, GL_TEXTURE_2D, GL_RGBA8, BLUE, BLUE},
+        {"glTexSubImage2D into the second colour image", SECOND, GL_TEXTURE_2D, GL_RGBA8, BLUE, RED},
+        {"glTexSubImage2D into a cube face", FACE, GL_TEXTURE_CUBE_MAP, GL_RGBA8, BLUE, RED},
+        {"glTexSubImage3D into an array layer", LAYER, GL_TEXTURE_2D_ARRAY, GL_RGBA8, BLUE, RED},
+        {"glTexImage3D of the same size", LAYERS, GL_TEXTURE_2D_ARRAY, GL_RGBA8, BLUE, BLUE},
+        {"glTexSubImage2D into a depth texture", DEPTH, GL_TEXTURE_2D, GL_DEPTH_COMPONENT32F, D75, D25},
+        {"glGenerateMipmap, level 1", MIPMAP, GL_TEXTURE_2D, GL_RGBA8, RED, RED},
+    };
+    dev_init();
+    EGLContext ctx = h_eglCreateContext(NULL, NULL, NULL, NULL); assert(ctx);
+    assert(h_eglMakeCurrent(NULL, NULL, NULL, ctx));
+    uint32_t grey[2 * 16], up[64]; GLuint tex[2], fb;
+    for (int i = 0; i < 32; i++) grey[i] = GREY;
+    h_glClearColor(1, 0, 0, 1); h_glClearDepthf(0.25f);
+    unsigned bad = 0, n = sizeof cases / sizeof *cases;
+    for (unsigned i = 0; i < n; i++) for (int flush = 1; flush >= 0; flush--) {
+        const int how = cases[i].how, array = how == LAYER || how == LAYERS, size = how == IMAGE_RESIZE ? 8 : 4, level = how == MIPMAP, slice = how == FACE ? 2 : array;
+        const GLenum target = cases[i].target, fmt = cases[i].fmt, image = how == FACE ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + 2 : target;
+        const GLenum format = how == DEPTH ? GL_DEPTH_COMPONENT : GL_RGBA, type = how == DEPTH ? GL_FLOAT : GL_UNSIGNED_BYTE;
+        for (int k = 0; k < 64; k++) up[k] = cases[i].corner;
+        h_glGenTextures(2, tex); h_glGenFramebuffers(1, &fb); h_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        for (int k = how == SECOND; k >= 0; k--) {   // tex[0] is the one written to
+            const GLenum slot = how == DEPTH ? GL_DEPTH_ATTACHMENT : GL_COLOR_ATTACHMENT0 + (how == SECOND && !k);
+            h_glBindTexture(target, tex[k]);
+            if (array) h_glTexImage3D(target, 0, (GLint)fmt, 4, 4, 2, 0, format, type, grey);
+            else for (GLenum f = 0; f < (how == FACE ? 6 : 1); f++) h_glTexImage2D(how == FACE ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + f : target, 0, (GLint)fmt, 4, 4, 0, format, type, grey);
+            if (array) h_glFramebufferTextureLayer(GL_FRAMEBUFFER, slot, tex[k], 0, slice);
+            else h_glFramebufferTexture2D(GL_FRAMEBUFFER, slot, image, tex[k], 0);
+        }
+        if (how == SECOND) { const GLenum both[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1}; h_glDrawBuffers(2, both); }
+        h_glClear(how == DEPTH ? GL_DEPTH_BUFFER_BIT : GL_COLOR_BUFFER_BIT); assert(g_pend_clear.bits);
+        if (flush) h_glFlush();
+        switch (how) {
+            case SUB_NAMED: h_glTextureSubImage2D(tex[0], 0, 0, 0, 2, 2, format, type, up); break;
+            case IMAGE: case IMAGE_RESIZE: h_glTexImage2D(target, 0, (GLint)fmt, size, size, 0, format, type, up); break;
+            case LAYER: h_glTexSubImage3D(target, 0, 0, 0, slice, 2, 2, 1, format, type, up); break;
+            case LAYERS: h_glTexImage3D(target, 0, (GLint)fmt, 4, 4, 2, 0, format, type, up); break;
+            case MIPMAP: h_glGenerateMipmap(target); break;
+            default: h_glTexSubImage2D(image, 0, 0, 0, 2, 2, format, type, up); break;
+        }
+        h_glFinish(); assert(tex_make(tex_of(tex[0]), 0));   // storage of another size is made at its first use
+        const int w = size >> level; uint32_t wrong = 0, corner, rest;
+        id<MTLBuffer> out = [g_dev newBufferWithLength:64 * 4 options:MTLResourceStorageModeShared]; const uint32_t *px = out.contents;
+        id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromTexture:tex_of(tex[0])->tex sourceSlice:slice sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, w, 1)
+                  toBuffer:out destinationOffset:0 destinationBytesPerRow:w * 4 destinationBytesPerImage:w * w * 4];
+        [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        corner = px[0]; rest = px[w * w - 1];
+        for (int y = 0; y < w; y++) for (int x = 0; x < w; x++) wrong += px[y * w + x] != (x < 2 && y < 2 ? cases[i].corner : cases[i].rest);
+        if (wrong) {
+            fprintf(stderr, "clear, %s%s: corner %08x, rest %08x; expected %08x, %08x\n", flush ? "glFlush, " : "", cases[i].name, corner, rest, cases[i].corner, cases[i].rest);
+            bad++;
+        }
+        h_glBindTexture(target, 0); h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(2, tex);
+    }
+
+    // Respecifying a cleared texture without data (glTexImage2D(..., NULL)) also flushes the pending clear before dropping its old storage, so sibling attachments still get cleared
+    h_glGenTextures(2, tex); h_glGenFramebuffers(1, &fb); h_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+    for (int k = 0; k < 2; k++) {
+        h_glBindTexture(GL_TEXTURE_2D, tex[k]);
+        h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, grey);
+        h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k, GL_TEXTURE_2D, tex[k], 0);
+    }
+    const GLenum both[] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT0 + 1}; h_glDrawBuffers(2, both);
+    h_glClear(GL_COLOR_BUFFER_BIT); assert(g_pend_clear.bits);
+    h_glBindTexture(GL_TEXTURE_2D, tex[0]);
+    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 8, 8, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    assert(!g_pend_clear.bits);
+    h_glFinish();
+    uint32_t got[16] = {0};
+    h_glBindTexture(GL_TEXTURE_2D, tex[1]);
+    h_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    for (int i = 0; i < 16; i++) assert(got[i] == RED);
+    h_glBindFramebuffer(GL_FRAMEBUFFER, 0); h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(2, tex);
+
+    // A clear that does not cover the texture goes on waiting: one of the window, one of another texture, and one that leaves the texture out by glDrawBuffers
+    EGLSurface win = h_eglCreateWindowSurface(NULL, NULL, NULL, NULL); assert(win);
+    h_glGenTextures(2, tex); h_glGenFramebuffers(1, &fb);
+    for (int k = 0; k < 2; k++) { h_glBindTexture(GL_TEXTURE_2D, tex[k]); h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, grey); }   // tex[1] stays bound
+    for (int k = 0; k < 3; k++) {
+        h_glBindFramebuffer(GL_FRAMEBUFFER, k ? fb : 0);
+        if (k) h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k - 1, GL_TEXTURE_2D, tex[k - 1], 0);
+        h_glClear(GL_COLOR_BUFFER_BIT); assert(g_pend_clear.bits);
+        uint64_t passes = g_n_pass;
+        h_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 2, GL_RGBA, GL_UNSIGNED_BYTE, up); h_glGenerateMipmap(GL_TEXTURE_2D);
+        assert(g_pend_clear.bits && g_n_pass == passes);
+    }
+    h_glBindFramebuffer(GL_FRAMEBUFFER, 0); h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(2, tex);
+    assert(h_glGetError() == GL_NO_ERROR);
+    assert(h_eglDestroySurface(NULL, win));
+    assert(h_eglReleaseThread());
+    assert(h_eglDestroyContext(NULL, ctx));
+    printf("GL uploads and mipmaps after a clear: %u of %u right\n", 2 * n - bad, 2 * n); return bad != 0;
 }
 
 static void test_framebuffer_attachment_ownership(void) {
@@ -3833,7 +4063,9 @@ int main(int argc, char **argv) {
     test_doom3();
     test_packed_uploads();
     test_unpack_skip();
+    if (!cpu && test_upload_after_clear()) return 1;
     if (!cpu && test_framebuffer_srgb()) return 1;
+    if (!cpu && test_framebuffer_attachment_change()) return 1;
     if (!cpu) test_lod_bias();
     test_sampler_objects(!cpu);
     test_extension_names_and_egl();
@@ -3850,6 +4082,7 @@ int main(int argc, char **argv) {
     test_core_gl_completeness();
     test_fate_calls();
     test_fixed_function(!cpu);
+    test_clip_control(!cpu);
     if (!cpu) {
         test_image_copies(); test_multiple_draw_buffers(); test_texture_buffer_storage(); test_timestamps(); test_swizzle_and_layout_binding(); test_delete_framebuffer_flushes_deferred_clear(); test_framebuffer_attachment_ownership(); test_framebuffer_completeness(); test_window_surface_zero_init(); test_pixel_pack_pbo_and_unsupported_stage();
         int gl_ticks0 = atomic_load(&g_gl_frame_ticks);

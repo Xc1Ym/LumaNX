@@ -3,6 +3,7 @@
 #include "front.h"
 #include "session_events.h"
 #include "dm_lan_peers.h"
+#include "sysprof.h"
 const char *dm_sh_chain(void);
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdatomic.h>
@@ -65,6 +66,7 @@ static void guest_main(void) {
     run_module_inits();   // rtld callback B: each module's DT_INIT (global constructors)
     { void dm_oodle_serve_maybe(int); dm_oodle_serve_maybe(1); }   // DM_OODLE_SERVE with a decoder that needs the game's malloc (LZ5, hle_oodle.c)
     { void dm_oodle_job_maybe(void); dm_oodle_job_maybe(); }   // DM_OODLE_JOB: decode a job file with the game's own Oodle and exit (hle_oodle.c, for the offline shader tools)
+    { void dm_glslc_serve_maybe(void); dm_glslc_serve_maybe(); }   // DM_GLSLC_SERVE: compile GLSL sources on stdin with the game's own GLSLC module and exit (hle_glslc.c)
     LOG(">>> nnMain"); ((fn0)req("nnMain"))();
     LOG("nnMain returned");
 }
@@ -114,11 +116,13 @@ static int profile_modules(const char *dir, const char **names) {
 // Host loading (independent of UIKit / Metal): read the NSO, relocate, forced take-over, probes / tick gate / keys, start prefetch. By default it runs synchronously in main;
 // the iOS front end can call dm_host_preload_start(same arguments) at the very start of the App's main() so that it runs first on a background thread, in parallel with the UIKit startup chain (⓪ + ① ≈ max(UIKit chain, host loading)).
 static void host_preload(int argc, char **argv) {
-    dm_game_init(argc >= 2 ? argv[1] : NULL);
+    if (!dm_game_init(argc >= 2 ? argv[1] : NULL))
+        die("missing or invalid game_profile.tsv (set DM_GAME_PROFILE or place game_profile.tsv beside dmhost or the rewritten modules)");
     dm_net_set_lan_hooks(dm_lan_hooks());
     g_t0_ns = proc_start_mono_ns();
     flags_init();
     { void dm_diag_samplers_start(void); dm_diag_samplers_start(); }   // DM_MEMSTAT / DM_THRCPU (memstat.m): after the iOS front end has set the env files' switches
+    dm_sysprof_start();                                                // DM_SYSPROF (sysprof.m, Mac): started here so memstat.m stays standalone for unit tests
     if (argc < 2) die("usage: dmhost <dir> [mod...] [-- game arguments...]");
     // Time zone: a game gets local time from nn::time (ToCalendarTime / ToPosixTime, hle_time.c), which converts with the host's zone, so its screens show this machine's time.
     // The guest C library's localtime / mktime stay UTC, as on a Switch. Only deterministic comparison (DM_FIXED_TIME) pins the host to UTC: the same replay must convert to the same
@@ -129,7 +133,7 @@ static void host_preload(int argc, char **argv) {
         rlim_t was = rl.rlim_cur; rl.rlim_cur = rl.rlim_max < 4096 ? rl.rlim_max : 4096;
         if (setrlimit(RLIMIT_NOFILE, &rl)) LOG("open file limit %llu could not be raised", (unsigned long long)was);
     }
-    dm_session_events_init(NULL, DM_GAME_ID, 1);
+    dm_session_events_init(NULL, DM_GAME_APP_TITLE_ID, 1);
     crash_install();
     {   // Which build this is: the commit the packer stamped into the app (DMCommit; a run outside an app has none), the shader chain the host loads, the profile
         CFBundleRef b = CFBundleGetMainBundle(); CFTypeRef c = b ? CFBundleGetValueForInfoDictionaryKey(b, CFSTR("DMCommit")) : NULL; char cs[64] = "not recorded";
@@ -175,7 +179,9 @@ void dm_host_preload_start(int argc, char **argv) {
 }
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--check-tables")) { int dm_check_tables(void); return dm_check_tables(); }   // build-time check of the linked __DATA,swforce table (loader.c)
-    dm_game_init(argc >= 2 ? argv[1] : NULL);
+    if (argc < 2 && !getenv("DM_PSO_PREBUILD")) die("usage: dmhost <dir> [mod...] [-- game arguments...]");
+    if (!dm_game_init(argc >= 2 ? argv[1] : NULL))
+        die("missing or invalid game_profile.tsv (set DM_GAME_PROFILE or place game_profile.tsv beside dmhost or the rewritten modules)");
     { int mtl_pso_prebuild_tool(void); int r = mtl_pso_prebuild_tool(); if (r) return r == 2; }   // DM_PSO_PREBUILD=tool: what a first start would build, made with no game (nvn_mtl.m)
     if (getenv("DM_PRELOAD")) dm_host_preload_start(argc, argv);   // Exercise the early-start path on Mac (on iOS it is called from the App's main())
     if (atomic_load(&g_pre.started)) {

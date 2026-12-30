@@ -5,7 +5,7 @@
 # and of every shader's cache key (dmsh_build.py CODE_FP): what they find goes into the shader's library and its reflection json.
 import bisect
 import itertools
-import re, struct
+import math, re, struct
 import dmsh_abi as abi, dmsh_fetch, dmsh_geometry
 
 # The NVN driver's constant segments have one layout in every game, which dm/gfx/nvn/dmsh_abi.h holds for the host and this build (through dmsh_abi.py); nvn_mtl.m fills them the same way at run time.
@@ -57,9 +57,12 @@ def far_plane(body):
 
 _U32_MASK = (1 << 32) - 1
 _I32_SIGN = 1 << 31
-def _f32(x): return struct.unpack('<f', struct.pack('<f', float(x)))[0]
+def _f32(x):
+    v = float(x)
+    try: return struct.unpack('<f', struct.pack('<f', v))[0]
+    except OverflowError: return math.copysign(math.inf, v)
 def _f2i(x): return struct.unpack('<i', struct.pack('<f', _f32(x)))[0]
-def _i2f(x): return struct.unpack('<f', struct.pack('<i', int(x) & _U32_MASK))[0]
+def _i2f(x): return struct.unpack('<f', struct.pack('<I', int(x) & _U32_MASK))[0]
 def _i32(x):
     x = int(x) & _U32_MASK
     return x - (1 << 32) if x & _I32_SIGN else x
@@ -106,8 +109,8 @@ def _eval_fs_expr(expr, env, vid):
                 if fn == 'as_type<int>': return ('i', _f2i(v) if t == 'f' else _i32(v))
                 if fn == 'as_type<uint>': return ('u', _u32(_f2i(v)) if t == 'f' else _u32(v))
                 if fn == 'float': return ('f', _f32(v))
-                if fn == 'int': return ('i', _i32(int(v)))
-                if fn == 'uint': return ('u', _u32(int(v)))
+                if fn == 'int': return ('i', _i32(int(v))) if math.isfinite(v) else None
+                if fn == 'uint': return ('u', _u32(int(v))) if math.isfinite(v) else None
     if expr.startswith('fma(') and expr.endswith(')'):
         args, cur, d = [], [], 0
         for c in expr[4:-1]:
@@ -193,14 +196,16 @@ def fullscreen_tri(src):
                 env[lhs] = val
                 if lhs == 'out.gl_Position.z': z_raw = val[1]
         px, py, pz, pw = env.get('out.gl_Position.x'), env.get('out.gl_Position.y'), env.get('out.gl_Position.z'), env.get('out.gl_Position.w')
-        if not (px and py and pz and pw) or pw[1] <= 0.0: return 0
+        if not (px and py and pz and pw) or not all(math.isfinite(v) for v in (px[1], py[1], pz[1], pw[1], z_raw)) or pw[1] <= 0.0: return 0
         w = pw[1]
-        pts.append((px[1] / w, py[1] / w))
+        x, y = px[1] / w, py[1] / w
+        if not (math.isfinite(x) and math.isfinite(y)): return 0
+        pts.append((x, y))
         if not (0.0 <= pz[1] / w <= 1.0): z_gl = False
         if not (0.0 <= z_raw / w <= 1.0): z_zero = False
     (x0, y0), (x1, y1), (x2, y2) = pts
     area2 = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
-    if abs(area2) < 8.0 - 1e-4: return 0
+    if not math.isfinite(area2) or abs(area2) < 8.0 - 1e-4: return 0
     sgn = 1.0 if area2 > 0 else -1.0
     for cx, cy in ((-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)):
         if min(((x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0)) * sgn,
@@ -208,6 +213,169 @@ def fullscreen_tri(src):
                ((x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2)) * sgn) < -1e-5:
             return 0
     return 1 | (2 if area2 > 0 else 0) | (4 if z_gl else 0) | (8 if z_zero else 0)
+
+_POS_FLOAT_RE = re.compile(r'-?\d+\.\d*(?:e[+-]?\d+)?f?')
+_POS_ATTR_RE = re.compile(r'in\.(\w+)(?:\.([xyzw]))?')
+_POS_UBO_RE = re.compile(r'\(\*spvDescriptorSet0\.vp_c(\d+)\)\._m0\[(\d+)\](?:\.([xyzw])|\[([0-3])\])')
+
+def _parse_pos_expr(expr, env, attrs):
+    expr = expr.strip()
+    if expr in env: return env[expr]
+    if _POS_FLOAT_RE.fullmatch(expr): return ('const', _f32(float(expr.rstrip('f'))))
+    m = _POS_ATTR_RE.fullmatch(expr)
+    if m and m.group(1) in attrs:
+        loc, ty = attrs[m.group(1)]
+        if m.group(2) is not None: return ('attr', loc, 'xyzw'.index(m.group(2)))
+        if ty == 'float': return ('attr', loc, 0)
+        return None
+    m = _POS_UBO_RE.fullmatch(expr)
+    if m:
+        bank, vec = int(m.group(1)), int(m.group(2))
+        comp = 'xyzw'.index(m.group(3)) if m.group(3) else int(m.group(4))
+        off = vec * 16 + comp * 4
+        if 3 <= bank <= 18 and 0 <= off <= 65532: return ('ubo', bank - 3, off)
+        return None
+    if expr.startswith('(') and expr.endswith(')'):
+        d = 0
+        for c in expr[:-1]:
+            if c == '(': d += 1
+            elif c == ')': d -= 1
+            if d == 0: break
+        else:
+            return _parse_pos_expr(expr[1:-1], env, attrs)
+    for ops in (('+', '-'), ('*',)):
+        d = 0
+        for i in range(len(expr) - 1, 0, -1):
+            c = expr[i]
+            if c == ')': d += 1
+            elif c == '(': d -= 1
+            elif d == 0 and expr[i] in ops and expr[i - 1] == ' ' and i + 1 < len(expr) and expr[i + 1] == ' ':
+                L = _parse_pos_expr(expr[:i], env, attrs)
+                R = _parse_pos_expr(expr[i + 1:], env, attrs)
+                if not L or not R: return None
+                op = expr[i]
+                if L[0] == 'const' and R[0] == 'const':
+                    return ('const', _f32(L[1] + R[1] if op == '+' else L[1] - R[1] if op == '-' else L[1] * R[1]))
+                if op == '+' and L == ('const', 0.0): return R
+                if op in ('+', '-') and R == ('const', 0.0): return L
+                if op == '*' and L == ('const', 1.0): return R
+                if op == '*' and R == ('const', 1.0): return L
+                return (op, L, R)
+    if expr.startswith('-'):
+        inner = _parse_pos_expr(expr[1:], env, attrs)
+        if not inner: return None
+        if inner[0] == 'const': return ('const', _f32(-inner[1]))
+        if inner[0] == 'neg': return inner[1]
+        return ('neg', inner)
+    if expr.startswith('fma(') and expr.endswith(')'):
+        args, cur, d = [], [], 0
+        for c in expr[4:-1]:
+            if c == ',' and d == 0: args.append(''.join(cur)); cur = []
+            else:
+                if c == '(': d += 1
+                elif c == ')': d -= 1
+                cur.append(c)
+        args.append(''.join(cur))
+        if len(args) == 3:
+            rs = [_parse_pos_expr(a, env, attrs) for a in args]
+            if all(rs):
+                if all(r[0] == 'const' for r in rs): return ('const', _f32(rs[0][1] * rs[1][1] + rs[2][1]))
+                return ('fma', rs[0], rs[1], rs[2])
+    return None
+
+def _pos_expr_attrs(node, out):
+    if node[0] == 'attr': out.add(node[1])
+    elif node[0] == 'neg': _pos_expr_attrs(node[1], out)
+    elif node[0] in ('+', '-', '*'): _pos_expr_attrs(node[1], out); _pos_expr_attrs(node[2], out)
+    elif node[0] == 'fma': _pos_expr_attrs(node[1], out); _pos_expr_attrs(node[2], out); _pos_expr_attrs(node[3], out)
+
+def _compile_pos_rpn(node, ops, depth):
+    if len(ops) >= 16: return None
+    tag = node[0]
+    if tag == 'const':
+        if depth + 1 > 8 or not math.isfinite(node[1]): return None
+        ops.append(['c', node[1]]); return depth + 1
+    if tag == 'attr':
+        if depth + 1 > 8: return None
+        ops.append(['a', node[2]]); return depth + 1
+    if tag == 'ubo':
+        if depth + 1 > 8: return None
+        ops.append(['u', node[1], node[2]]); return depth + 1
+    if tag == 'neg':
+        d = _compile_pos_rpn(node[1], ops, depth)
+        if d is None or len(ops) >= 16: return None
+        ops.append(['n']); return d
+    if tag in ('+', '-', '*'):
+        d = _compile_pos_rpn(node[1], ops, depth)
+        if d is None: return None
+        d = _compile_pos_rpn(node[2], ops, d)
+        if d is None or len(ops) >= 16: return None
+        ops.append([tag]); return d - 1
+    if tag == 'fma':
+        d = _compile_pos_rpn(node[1], ops, depth)
+        if d is None: return None
+        d = _compile_pos_rpn(node[2], ops, d)
+        if d is None: return None
+        d = _compile_pos_rpn(node[3], ops, d)
+        if d is None or len(ops) >= 16: return None
+        ops.append(['f']); return d - 2
+    return None
+
+def pos_expr(src):
+    """Compact symbolic RPN for gl_Position.{x,y,z,w} when a vertex shader's main0 computes clip position purely from one float stage_in attribute, constants, and vertex UBOs
+    (no branches affecting gl_Position, no clip distances). Used by nvn_mtl.m pass_first_draw_cover_mask to prove fullscreen coverage for stage-in/indexed post-processing passes
+    (e.g. Unreal Engine's FScreenRectangleVertexShader / FScreenPassVS)."""
+    if 'clip_distance' in src or 'ClipDistance' in src: return None
+    m = re.search(r'\bvertex\s+\w+\s+main0\s*\(.*?\)\s*\{', src, re.S)
+    if not m: return None
+    i, d = m.end(), 1
+    while i < len(src) and d > 0:
+        if src[i] == '{': d += 1
+        elif src[i] == '}': d -= 1
+        i += 1
+    body = src[m.end():i - 1]
+    if body.count('return ') != 1 or not body.rstrip().endswith('return out;'): return None
+    attrs = {am.group(2): (int(am.group(3)), am.group(1)) for am in attributes(src) if am.group(1).startswith('float') and int(am.group(3)) < 16}
+    if not attrs: return None
+    env = {'out.gl_Position.x': ('const', 0.0), 'out.gl_Position.y': ('const', 0.0), 'out.gl_Position.z': ('const', 0.0), 'out.gl_Position.w': ('const', 1.0)}
+    z_remap, depth = 0, 0
+    for line in body.splitlines():
+        s = line.strip()
+        ob, cb = s.count('{'), s.count('}')
+        if depth > 0 or ob or cb:
+            if 'out.gl_Position' in s and '=' in s: return None
+            for am in re.finditer(r'(\w+(?:\.\w+)*)\s*(?:[+\-*/&|^]|<<|>>)?=', s): env.pop(am.group(1), None)
+            depth += ob - cb
+            continue
+        if not s.endswith(';'): continue
+        s = s[:-1].strip()
+        if s == 'out.gl_Position.z = fma(out.gl_Position.z, 0.5, out.gl_Position.w * 0.5)':
+            z_remap = 1
+            continue
+        am = re.match(r'(?:(?:const\s+)?float\s+)?(out\.gl_Position\.[xyzw]|_\w+)\s*=\s*(.+)', s)
+        if not am:
+            if 'out.gl_Position' in s and '=' in s and not s.startswith('main0_out'): return None
+            continue
+        lhs, rhs = am.group(1), am.group(2)
+        node = _parse_pos_expr(rhs, env, attrs)
+        if node is None:
+            if lhs.startswith('out.gl_Position'): return None
+            env.pop(lhs, None)
+        else:
+            env[lhs] = node
+            if lhs == 'out.gl_Position.z': z_remap = 0
+    comps = [env.get(f'out.gl_Position.{c}') for c in 'xyzw']
+    if not all(comps): return None
+    used_attrs = set()
+    for node in comps: _pos_expr_attrs(node, used_attrs)
+    if len(used_attrs) != 1: return None
+    attr_loc = next(iter(used_attrs))
+    compiled = []
+    for node in comps:
+        ops = []
+        if _compile_pos_rpn(node, ops, 0) != 1: return None
+        compiled.append(ops)
+    return {'attr': attr_loc, 'z_remap': z_remap, 'ops': compiled}
 
 def raster_facts(stage, src):
     """Static facts needed for the runtime proof that the load can be skipped (full-coverage first draw) (nvn_mtl.m first_draw_covers):
@@ -230,6 +398,8 @@ def raster_facts(stage, src):
     scr: dict[str, object] = {'screen': dmsh_fetch.screen_varyings(src)}   # clip → screen varyings (dmsh_fetch.py): the vertex side of a projective sample's tile read
     ft = fullscreen_tri(src)
     if ft: scr['fs_tri'] = ft
+    pe = pos_expr(src)
+    if pe: scr['pos_expr'] = pe
     body = re.search(r'\bvertex\s+\w+\s+\w+\s*\(.*?\)\s*\{(.*)\}\s*$', src, re.S)   # the main function is the last function in the file
     if body and far_plane(body.group(1)): scr['far'] = 1
     if not body or re.search(r'\b(if|for|while|switch|do)\b|clip_distance|ClipDistance', body.group(1)): return {'pos_attr': -1, **scr}
