@@ -202,7 +202,15 @@ int main(void) {
         for (NSString *bad in @[@"[]",@"null",@"{}",@"{\"schema\":2,\"layouts\":{}}",@"{\"schema\":1,\"layouts\":[]}",@"broken"]) {
             assert(luma_parse_controller_layouts([bad dataUsingEncoding:NSUTF8StringEncoding]).count==0);
         }
-        int p=pad_slot_take(&g_slots,(__bridge const void *)c,"snapshot");assert(p==0);g_held[p]=c;
+        // Use the production connection path. Focus resume only polls controllers
+        // whose input handler is still installed, even if discovery lists them.
+        Method discovery=class_getClassMethod(GCController.class,@selector(controllers));
+        Method fixtureDiscovery=class_getClassMethod(GCController.class,@selector(luma_testControllers));
+        method_exchangeImplementations(discovery,fixtureDiscovery);
+        testControllers=@[c];
+        pads_changed(nil);
+        int p=pad_slot_of(&g_slots,(__bridge const void *)c);
+        assert(p==0 && g_held[p]==c && pad.valueChangedHandler);
         GCControllerButtonInput *buttons[]={pad.buttonA,pad.buttonB,pad.buttonX,pad.buttonY};
         for (NSString *name in @[@"Nintendo Switch Pro Controller",@"Joy-Con (L/R)",@"Pro Controller",@"Xbox Wireless Controller",@"DualSense Wireless Controller",@"DualShock 4",@"Generic USB Controller"]) {
           for (NSString *category in @[@"HID",@"Switch Pro Controller",@"Nintendo Switch Joy-Con (L/R)"]) {
@@ -228,18 +236,22 @@ int main(void) {
         NamedController *other=[NamedController new];other.testName=@"Other pad";other.testCategory=@"HID";
         IdentityPad *pad2=[IdentityPad new];pad2.identity=other;
         pad2.backing=[GCController controllerWithExtendedGamepad].extendedGamepad;other.testPad=pad2;
-        int second=pad_slot_take(&g_slots,(__bridge const void *)other,"second");assert(second==1);g_held[second]=other;
+        testControllers=@[c,other];
+        pads_changed(nil);
+        int second=pad_slot_of(&g_slots,(__bridge const void *)other);
+        assert(second==1 && g_held[second]==other && pad2.valueChangedHandler);
         [pad.buttonA setValue:1];[pad2.buttonA setValue:1];pad_read(pad);pad_read(pad2);
         assert(received[p]==DM_BTN_B && received[second]==DM_BTN_A);
-        Method discovery=class_getClassMethod(GCController.class,@selector(controllers));
-        Method fixtureDiscovery=class_getClassMethod(GCController.class,@selector(luma_testControllers));
-        method_exchangeImplementations(discovery,fixtureDiscovery);testControllers=@[other];
-        pads_changed(c);assert(received[p]==0 && received[second]==DM_BTN_A);
-        int reconnected=pad_slot_take(&g_slots,(__bridge const void *)c,"reconnected");assert(reconnected==0);g_held[reconnected]=c;
-        testControllers=@[c,other];
-        pad_read(pad);assert(received[reconnected]==DM_BTN_B);
-        c.testCategory=@"XInput";pad_read(pad);assert(received[reconnected]==DM_BTN_A);
-        c.testName=@"Unknown";c.testCategory=@"HID";pad_read(pad);assert(received[reconnected]==DM_BTN_A);
+        // A disconnect can arrive before the controller disappears from discovery.
+        pads_changed(c);
+        assert(!pad.valueChangedHandler && !g_held[p] && received[p]==0 && received[second]==DM_BTN_A);
+        set_window_focus(0);assert(received[second]==0);
+        set_window_focus(1);assert(received[p]==0 && received[second]==DM_BTN_A);
+        pads_changed(nil);
+        assert(pad_slot_of(&g_slots,(__bridge const void *)c)==p && g_held[p]==c);
+        assert(pad.valueChangedHandler && received[p]==DM_BTN_B);
+        c.testCategory=@"XInput";pad_read(pad);assert(received[p]==DM_BTN_A);
+        c.testName=@"Unknown";c.testCategory=@"HID";pad_read(pad);assert(received[p]==DM_BTN_A);
         [pad.buttonA setValue:0];[pad2.buttonA setValue:0];pad_read(pad2);
         [[NSFileManager defaultManager] removeItemAtPath:layoutPath error:NULL];
         [pad.buttonA setValue:1];[pad.buttonB setValue:1];[pad.leftTrigger setValue:1];[pad.rightShoulder setValue:1];
@@ -259,7 +271,11 @@ int main(void) {
 #if __has_include("motion_pro_mac.h")
         assert(hid_motion_clears[p]==clearsBeforeRelease+1);
 #endif
-        set_window_focus(1);assert(received[p]&DM_BTN_A);
+        // A release while unfocused must be reflected by the resume poll.
+        [pad.buttonB setValue:0];
+        set_window_focus(1);
+        assert(received[p]==(DM_BTN_A|DM_BTN_ZL|DM_BTN_R));
+        assert(axes[p][0]>0 && axes[p][1]<0);
         testControllers=@[other];
         pads_changed(c);assert(received[p]==0&&axes[p][0]==0);assert(g_held[p]==nil);
 #if __has_include("motion_pro_mac.h")
